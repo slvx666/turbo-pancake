@@ -29,7 +29,9 @@ Status legend: **implemented** (code + tests exist), **planned** (stage in brack
 | GET | `/v1/conversations` | implemented (S5) | → `ConversationList` |
 | POST | `/v1/conversations/direct` | implemented (S5) | `CreateDirectRequest{user_id}` → `Conversation` (one per pair, idempotent) |
 | GET | `/v1/conversations/{id}/messages?before=&limit=` | implemented (S5) | → `MessagePage`, newest first below `before` (≤ 100) |
-| POST | `/v1/conversations/{id}/messages` | implemented (S5) | `SendMessageRequest` → `201 ChatMessage`; `200` with the stored message for a repeated `client_nonce`; `403` block |
+| POST | `/v1/conversations/{id}/messages` | implemented (S5) | `SendMessageRequest` → `201 ChatMessage`; `200` with the stored message for a repeated `client_nonce`; `403` block; optional `attachment_id` |
+| PUT | `/v1/conversations/{id}/attachments?id=&name=` | implemented | authenticated raw `application/octet-stream`, streamed, default limit 25 MiB → `Attachment`; the client UUID makes retries idempotent; `413` above limit/quota |
+| GET | `/v1/attachments/{id}` | implemented | authorized current members (or the uploader before sending); streamed bytes, verified length, `nosniff` + attachment disposition |
 | PATCH / DELETE | `/v1/conversations/{id}/messages/{message_id}` | implemented (S5) | `EditMessageRequest` → `ChatMessage`; DELETE → tombstone; author only (`403`) |
 | GET | `/v1/conversations/{id}/changes?after=&limit=` | implemented (S5) | → `MessagePage` of changes after a `change_seq` (≤ 500), tombstones included |
 | POST | `/v1/conversations/{id}/read` | implemented (S5) | `MarkReadRequest` → `Receipt` (only goes up, clamped to the newest message) |
@@ -59,7 +61,9 @@ skip verification. Setup and rotation: `docs/DEPLOY-TLS.md`.
 ### Messenger API conventions (S5, ADR 0013)
 
 * Bodies are protobuf (`proto/turbo_pancake/v1/api.proto`), `Content-Type:
-  application/x-protobuf`, ≤ 64 KiB (`413` above). Authenticated calls send
+  application/x-protobuf`, ≤ 64 KiB (`413` above). File upload is the separate raw
+  `application/octet-stream` endpoint above (streamed, 25 MiB default), not a protobuf body.
+  Authenticated calls send
   `Authorization: Bearer <token>`; a missing, unknown, expired or revoked token is `401`.
 * Every error is an HTTP status plus `ApiError{code, message}`: `BAD_REQUEST` 400,
   `UNAUTHENTICATED` 401, `FORBIDDEN` 403, `NOT_FOUND` 404, `CONFLICT` 409,
@@ -69,7 +73,8 @@ skip verification. Setup and rotation: `docs/DEPLOY-TLS.md`.
 * `503 UNAVAILABLE` always carries `Retry-After: 2` and means "the server's state, retry
   later", never a verdict on the request (S8 step 4): server without a database; database
   busy (pool exhausted for 3 s), unavailable (connection failures, PostgreSQL shutting
-  down) or out of resources (SQLSTATE class 53, e.g. disk full); password hashing
+  down) or out of resources (SQLSTATE class 53, e.g. disk full); file upload has a five-minute
+  upper bound instead of the normal 30 s request timeout; password hashing
   saturated (`server busy`: register, login and password change are bounded, a correct
   password is never answered `401` because of load); a handler running longer than 30 s
   (`request timed out`, its transaction is rolled back).

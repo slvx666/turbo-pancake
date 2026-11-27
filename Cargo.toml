@@ -35,7 +35,7 @@ publish = false
 turbo-pancake-protocol = { path = "crates/protocol" }
 anyhow = "1"
 thiserror = "2"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util", "fs"] }
 axum = { version = "0.8", features = ["ws"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # TLS support without bundled roots: clients pass their own rustls config (ADR 0014).
@@ -62,7 +62,7 @@ turbo-pancake-update = { path = "crates/update" }
 turbo-pancake-setup = { path = "crates/setup" }
 turbo-pancake-win-icon = { path = "crates/win-icon" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 
 # WebRTC APM build fixes for Windows/MSVC (third_party/webrtc-audio-processing-sys/README.md).
 [patch.crates-io]

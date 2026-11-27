@@ -12,7 +12,46 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use turbo_pancake_protocol::v1;
+
+#[derive(Serialize, Deserialize)]
+struct AttachmentJson {
+    attachment_id: String,
+    file_name: String,
+    content_type: String,
+    size_bytes: u64,
+    sha256: String,
+    image: bool,
+}
+
+fn attachment_json(a: Option<&v1::Attachment>) -> String {
+    a.and_then(|a| {
+        serde_json::to_string(&AttachmentJson {
+            attachment_id: a.attachment_id.clone(),
+            file_name: a.file_name.clone(),
+            content_type: a.content_type.clone(),
+            size_bytes: a.size_bytes,
+            sha256: a.sha256.clone(),
+            image: a.image,
+        })
+        .ok()
+    })
+    .unwrap_or_default()
+}
+
+fn read_attachment(text: &str) -> Option<v1::Attachment> {
+    serde_json::from_str::<AttachmentJson>(text)
+        .ok()
+        .map(|a| v1::Attachment {
+            attachment_id: a.attachment_id,
+            file_name: a.file_name,
+            content_type: a.content_type,
+            size_bytes: a.size_bytes,
+            sha256: a.sha256,
+            image: a.image,
+        })
+}
 
 /// Ordered migrations; index + 1 is the schema version they produce.
 const MIGRATIONS: &[&str] = &[
@@ -75,6 +114,9 @@ CREATE TABLE drafts (
     "ALTER TABLE members ADD COLUMN membership_revision INTEGER NOT NULL DEFAULT 1;",
     "ALTER TABLE messages ADD COLUMN author_display_name TEXT NOT NULL DEFAULT '';
      UPDATE conversations SET applied_change_seq = 0 WHERE kind = 2;",
+    "ALTER TABLE messages ADD COLUMN attachment TEXT NOT NULL DEFAULT '';
+     ALTER TABLE pending ADD COLUMN attachment TEXT NOT NULL DEFAULT '';
+     ALTER TABLE pending ADD COLUMN attachment_path TEXT NOT NULL DEFAULT '';",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -119,6 +161,9 @@ pub struct PendingOp {
     pub created_at_ms: i64,
     /// The server refused it with this reason; it is not retried.
     pub failed: Option<String>,
+    pub attachment: Option<v1::Attachment>,
+    /// Local source of a file not yet confirmed by the server; never sent as a path.
+    pub attachment_path: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -435,11 +480,12 @@ impl Cache {
         }
         let changed = self.conn.execute(
             "INSERT INTO messages (id, conversation_id, server_sequence, change_seq, author_id,
-                                   body, reply_to_id, created_at, edited_at, deleted, author_display_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                                   body, reply_to_id, created_at, edited_at, deleted, author_display_name, attachment)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT (id) DO UPDATE SET change_seq = excluded.change_seq,
                  body = excluded.body, edited_at = excluded.edited_at,
-                 deleted = excluded.deleted, author_display_name = excluded.author_display_name
+                 deleted = excluded.deleted, author_display_name = excluded.author_display_name,
+                 attachment = excluded.attachment
              WHERE excluded.change_seq > messages.change_seq OR
                  (excluded.change_seq = messages.change_seq AND messages.author_display_name = '' AND excluded.author_display_name <> '')",
             params![
@@ -453,7 +499,8 @@ impl Cache {
                 m.created_at_ms,
                 m.edited_at_ms,
                 m.deleted,
-                m.author_display_name
+                m.author_display_name,
+                attachment_json(m.attachment.as_ref())
             ],
         )? > 0;
         if changed {
@@ -476,7 +523,7 @@ impl Cache {
     ) -> Result<Vec<v1::ChatMessage>> {
         let mut st = self.conn.prepare(
             "SELECT id, conversation_id, server_sequence, change_seq, author_id, body,
-                    reply_to_id, created_at, edited_at, deleted, author_display_name
+                    reply_to_id, created_at, edited_at, deleted, author_display_name, attachment
                FROM messages WHERE conversation_id = ?1 AND server_sequence < ?2
               ORDER BY server_sequence DESC LIMIT ?3",
         )?;
@@ -494,7 +541,7 @@ impl Cache {
             .conn
             .query_row(
                 "SELECT id, conversation_id, server_sequence, change_seq, author_id, body,
-                        reply_to_id, created_at, edited_at, deleted, author_display_name
+                        reply_to_id, created_at, edited_at, deleted, author_display_name, attachment
                    FROM messages WHERE id = ?1",
                 [id],
                 Self::msg_row,
@@ -533,6 +580,7 @@ impl Cache {
             created_at_ms: r.get(7)?,
             edited_at_ms: r.get(8)?,
             deleted: r.get(9)?,
+            attachment: read_attachment(&r.get::<_, String>(11)?),
         })
     }
 
@@ -541,8 +589,8 @@ impl Cache {
     pub fn add_pending(&self, p: &PendingOp) -> Result<()> {
         self.conn.execute(
             "INSERT INTO pending (nonce, conversation_id, op, message_id, body, reply_to_id,
-                                  created_at, failed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                  created_at, failed, attachment, attachment_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 p.nonce,
                 p.conversation_id,
@@ -551,7 +599,9 @@ impl Cache {
                 p.body,
                 p.reply_to_id,
                 p.created_at_ms,
-                p.failed
+                p.failed,
+                attachment_json(p.attachment.as_ref()),
+                p.attachment_path
             ],
         )?;
         Ok(())
@@ -560,7 +610,8 @@ impl Cache {
     /// All pending operations, oldest first.
     pub fn pending(&self) -> Result<Vec<PendingOp>> {
         let mut st = self.conn.prepare(
-            "SELECT nonce, conversation_id, op, message_id, body, reply_to_id, created_at, failed
+            "SELECT nonce, conversation_id, op, message_id, body, reply_to_id, created_at, failed,
+                    attachment, attachment_path
                FROM pending ORDER BY rowid",
         )?;
         let rows = st.query_map([], |r| {
@@ -573,9 +624,19 @@ impl Cache {
                 reply_to_id: r.get(5)?,
                 created_at_ms: r.get(6)?,
                 failed: r.get(7)?,
+                attachment: read_attachment(&r.get::<_, String>(8)?),
+                attachment_path: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_pending_attachment(&self, nonce: &str, attachment: &v1::Attachment) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pending SET attachment = ?2 WHERE nonce = ?1",
+            params![nonce, attachment_json(Some(attachment))],
+        )?;
+        Ok(())
     }
 
     pub fn remove_pending(&self, nonce: &str) -> Result<()> {
@@ -703,6 +764,22 @@ mod tests {
             !c.apply_message(&msg("m1", 1, 1, "a")).unwrap(),
             "duplicate"
         );
+        let mut with_file = msg("file", 2, 2, "");
+        with_file.attachment = Some(v1::Attachment {
+            attachment_id: "file".into(),
+            file_name: "photo.png".into(),
+            ..Default::default()
+        });
+        c.apply_message(&with_file).unwrap();
+        assert_eq!(
+            c.message("file")
+                .unwrap()
+                .unwrap()
+                .attachment
+                .unwrap()
+                .file_name,
+            "photo.png"
+        );
         assert!(c.apply_message(&msg("m1", 1, 3, "edited")).unwrap());
         assert!(
             !c.apply_message(&msg("m1", 1, 2, "older")).unwrap(),
@@ -729,6 +806,8 @@ mod tests {
         c.upsert_conversation(&conv("c")).unwrap();
         for n in ["a", "b"] {
             c.add_pending(&PendingOp {
+                attachment: None,
+                attachment_path: String::new(),
                 nonce: n.into(),
                 conversation_id: "c".into(),
                 op: Op::Send,

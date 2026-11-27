@@ -51,6 +51,7 @@
 //!       never on the command line); `--register` creates the account instead.
 //!   `--chat-with <username>` — open the direct conversation with this user.
 //!   `--send <text>` — send this message once the conversation is open (repeatable).
+//!   `--send-file <path>` — send one file through the same queue as the attach button.
 //!   `--block` — block the `--chat-with` user once the conversation is open.
 //!   `--chat-log` — print `TURBO_PANCAKE_CHAT …` lines on every messenger update.
 //!   Window lifecycle (S7): closing the window hides it to the tray icon when the
@@ -288,6 +289,7 @@ fn parse_args() -> Args {
             "--register" => out.chat.register = true,
             "--chat-with" => out.chat.chat_with = args.next(),
             "--send" => out.chat.send.extend(args.next()),
+            "--send-file" => out.chat.send_file = args.next().map(std::path::PathBuf::from),
             "--chat-log" => out.chat.chat_log = true,
             "--block" => out.chat.block = true,
             "--test-recv-loss" => {
@@ -960,6 +962,15 @@ fn window_lifecycle(window: &MainWindow, args: &Args, loaded: AppSettings) -> Op
     // Regaining the focus is the cheapest moment to make sure the picture is whole.
     let weak_focus = window.as_weak();
     window.window().on_winit_window_event(move |_, event| {
+        if let WindowEvent::DroppedFile(path) = event {
+            let path = path.to_string_lossy().into_owned();
+            let weak = weak_focus.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                if let Some(w) = weak.upgrade() {
+                    w.invoke_send_file(path.into());
+                }
+            });
+        }
         if matches!(event, WindowEvent::Focused(true)) {
             let weak = weak_focus.clone();
             slint::Timer::single_shot(Duration::ZERO, move || {

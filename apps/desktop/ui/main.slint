@@ -1670,6 +1670,14 @@ export component MainWindow inherits Window {
     callback cancel-compose();
     callback toggle-block();
     callback draft-changed(string);
+    callback choose-file();
+    callback send-file(string);
+    callback download-attachment(string);
+    callback preview-attachment(string);
+    callback load-older();
+    in property <bool> history-more;
+    in property <int> history-tick;
+    in property <string> chat-notice;
 
     in-out property <string> room-text;
     in property <bool> in-room;
@@ -1973,6 +1981,13 @@ export component MainWindow inherits Window {
             cancel-compose => { root.cancel-compose(); }
             toggle-block => { root.toggle-block(); }
             draft-changed(t) => { root.draft-changed(t); }
+            attach => { root.choose-file(); }
+            download-attachment(id) => { root.download-attachment(id); }
+            preview-attachment(id) => { root.preview-attachment(id); }
+            load-older => { root.load-older(); }
+            history-more: root.history-more;
+            history-tick: root.history-tick;
+            notice: root.chat-notice;
         }
         if root.voice-selected: CallView {
             width: parent.width;

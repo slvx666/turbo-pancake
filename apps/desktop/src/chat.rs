@@ -135,6 +135,7 @@ pub struct MessageRowData {
     /// A date separator above this message ("Сегодня", "Вчера", "12 ноября 2026") when it
     /// is the first one of its local day, else "".
     pub day: String,
+    pub attachment: Option<turbo_pancake_protocol::v1::Attachment>,
 }
 
 /// Messages from one author within this window are shown without a new header.
@@ -218,6 +219,7 @@ pub fn message_rows(list: &[MessageView], utc_offset_s: i32, now_ms: i64) -> Vec
             } else {
                 String::new()
             },
+            attachment: m.attachment.clone(),
         });
     }
     out
@@ -383,6 +385,15 @@ pub fn error_text(e: &str) -> String {
             "Сообщение пустое или длиннее 4000 символов".into()
         }
         e if e.starts_with("display name") => "Отображаемое имя: 1–64 символа".into(),
+        e if e.starts_with("file transfer failed:") => {
+            "Не удалось передать файл. Проверьте соединение и попробуйте снова.".into()
+        }
+        "attachment storage is not configured" => "На сервере не включены файлы".into(),
+        "attachment storage quota is full" => "На сервере закончилось место для файлов".into(),
+        "attachment exceeds the size limit" | "file exceeds the 25 MiB limit" => {
+            "Файл больше 25 МиБ".into()
+        }
+        "upload cancelled" => "Отправка файла отменена".into(),
         e => e.to_owned(),
     }
 }
@@ -486,6 +497,7 @@ mod tests {
             state,
             server_sequence: 1,
             pending_nonce: String::new(),
+            attachment: None,
         }
     }
 

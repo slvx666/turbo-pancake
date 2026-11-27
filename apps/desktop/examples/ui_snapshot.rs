@@ -118,6 +118,7 @@ fn message(
         state,
         server_sequence: 1,
         pending_nonce: String::new(),
+        attachment: None,
     }
 }
 
@@ -208,6 +209,14 @@ fn direct_messages() -> Vec<MessageView> {
         deleted: false,
     });
     list[9].server_sequence = 0;
+    list[2].attachment = Some(turbo_pancake_protocol::v1::Attachment {
+        attachment_id: "file-1".into(),
+        file_name: "Макет интерфейса.pdf".into(),
+        content_type: "application/octet-stream".into(),
+        size_bytes: 2_400_000,
+        sha256: String::new(),
+        image: false,
+    });
     list
 }
 
@@ -268,6 +277,14 @@ fn group_messages() -> Vec<MessageView> {
         deleted: false,
     });
     list[5].server_sequence = 0;
+    list[0].attachment = Some(turbo_pancake_protocol::v1::Attachment {
+        attachment_id: "image-1".into(),
+        file_name: "Макет.png".into(),
+        content_type: "image/png".into(),
+        size_bytes: 1_200_000,
+        sha256: String::new(),
+        image: true,
+    });
     list
 }
 
@@ -293,6 +310,24 @@ fn rows(list: &[MessageView]) -> ModelRc<MessageRow> {
             avatar: r.avatar,
             clock: r.clock.into(),
             day: r.day.into(),
+            attachment_id: r
+                .attachment
+                .as_ref()
+                .map_or("".into(), |a| a.attachment_id.clone().into()),
+            attachment_name: r
+                .attachment
+                .as_ref()
+                .map_or("".into(), |a| a.file_name.clone().into()),
+            attachment_size: r.attachment.as_ref().map_or("".into(), |a| {
+                format!("{:.1} МБ", a.size_bytes as f64 / 1048576.0).into()
+            }),
+            attachment_is_image: r.attachment.as_ref().is_some_and(|a| a.image),
+            attachment_image: if r.attachment.as_ref().is_some_and(|a| a.image) {
+                fake_screen(320, 180)
+            } else {
+                Image::default()
+            },
+            attachment_image_ready: r.attachment.as_ref().is_some_and(|a| a.image),
         })
         .collect();
     ModelRc::new(VecModel::from(rows))

@@ -49,6 +49,12 @@ export struct MessageRow {
     avatar: int,
     clock: string,
     day: string,
+    attachment-id: string,
+    attachment-name: string,
+    attachment-size: string,
+    attachment-is-image: bool,
+    attachment-image: image,
+    attachment-image-ready: bool,
 }
 
 component ConversationItem inherits Rectangle {
@@ -723,7 +729,14 @@ component MessageItem inherits Rectangle {
     callback delete;
     callback retry;
     callback discard;
-    property <bool> busy: root.msg.state == "отправляется";
+    callback download(string);
+    callback preview(string);
+    property <bool> busy: root.msg.state == "отправляется…";
+    init => {
+        if root.msg.attachment-is-image && !root.msg.attachment-image-ready {
+            root.preview(root.msg.attachment-id);
+        }
+    }
     property <length> day-height: root.msg.day != "" ? 40px : 0px;
     hover := TouchArea {
     VerticalLayout {
@@ -843,13 +856,73 @@ component MessageItem inherits Rectangle {
                             }
                         }
                         // Read-only text input: the text can be selected and copied (Ctrl+C).
-                        if !root.msg.deleted: TextInput {
+                        if !root.msg.deleted && root.msg.body != "": TextInput {
                             text: root.msg.body;
                             read-only: true;
                             wrap: word-wrap;
                             color: root.busy ? Theme.text-muted : Theme.text-normal;
                             selection-background-color: Theme.accent.with-alpha(0.45);
                             single-line: false;
+                        }
+                        if root.msg.attachment-id != "" && !root.msg.deleted: Rectangle {
+                            width: 340px;
+                            height: root.msg.attachment-image-ready ? 220px : 62px;
+                            border-radius: 8px;
+                            background: Theme.bg-input;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            clip: true;
+                            accessible-role: button;
+                            accessible-label: "Скачать " + root.msg.attachment-name;
+                            accessible-action-default => { root.download(root.msg.attachment-id); }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.download(root.msg.attachment-id); }
+                            }
+                            if root.msg.attachment-image-ready: VerticalLayout {
+                                Image {
+                                    vertical-stretch: 1;
+                                    source: root.msg.attachment-image;
+                                    image-fit: contain;
+                                    accessible-role: image;
+                                    accessible-label: root.msg.attachment-name;
+                                }
+                                Text {
+                                    height: 28px;
+                                    x: 8px;
+                                    width: parent.width - 8px;
+                                    text: root.msg.attachment-name + " · " + root.msg.attachment-size;
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            if !root.msg.attachment-image-ready: HorizontalLayout {
+                                padding: 10px;
+                                spacing: 10px;
+                                Icon {
+                                    icon: root.msg.attachment-is-image ? Icons.download : Icons.paperclip;
+                                    tint: Theme.accent-text;
+                                    size: 24px;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: root.msg.attachment-name;
+                                        color: Theme.text-strong;
+                                        font-size: 13px;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: root.msg.attachment-is-image ? root.msg.attachment-size + " · загрузка превью" : root.msg.attachment-size + " · нажмите, чтобы скачать";
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
                         }
                         if (root.msg.edited && !root.msg.deleted) || (root.msg.state != "" && !root.msg.failed): HorizontalLayout {
                             spacing: 6px;
@@ -933,6 +1006,7 @@ component MessageItem inherits Rectangle {
             spacing: 0px;
             if root.msg.failed: IconButton { icon: Icons.retry; tooltip: "Отправить снова"; clicked => { root.retry(); } }
             if root.msg.failed: IconButton { icon: Icons.close; tooltip: "Убрать"; danger: true; clicked => { root.discard(); } }
+            if root.busy && root.msg.attachment-id != "": IconButton { icon: Icons.close; tooltip: "Отменить отправку"; danger: true; clicked => { root.discard(); } }
             if !root.msg.failed && !root.busy && root.can-write: IconButton { icon: Icons.reply; tooltip: "Ответить"; clicked => { root.reply(); } }
             if root.msg.mine && !root.msg.failed && !root.busy && root.can-write: IconButton { icon: Icons.edit; tooltip: "Изменить"; clicked => { root.edit(); } }
             if root.msg.mine && !root.msg.failed && !root.busy: IconButton { icon: Icons.trash; tooltip: "Удалить для всех"; danger: true; clicked => { root.delete(); } }
@@ -1052,6 +1126,16 @@ export component ChatPanel inherits Rectangle {
     callback cancel-compose;
     callback toggle-block;
     callback draft-changed(string);
+    callback attach();
+    callback download-attachment(string);
+    callback preview-attachment(string);
+    callback load-older();
+    in property <bool> history-more;
+    in property <int> history-tick;
+    in property <string> notice;
+    property <bool> loading-history;
+    property <length> restore-y;
+    property <length> restore-height;
     // New content: show the newest message (after the list has laid it out).
     // The list itself is updated in place (receipts, edits and older history must not
     // move it); `scroll-tick` changes when a message was added at the end.
@@ -1059,11 +1143,19 @@ export component ChatPanel inherits Rectangle {
     property <bool> scroll-pending: true;
     changed messages => { root.scroll-pending = true; }
     changed scroll-tick => { root.scroll-pending = true; }
+    changed history-tick => {
+        if root.loading-history { root.scroll-pending = true; }
+    }
     Timer {
         interval: 30ms;
         running: root.scroll-pending;
         triggered => {
-            list.content-y = min(0px, list.visible-height - list.content-height);
+            if root.loading-history {
+                list.content-y = root.restore-y - (list.content-height - root.restore-height);
+                root.loading-history = false;
+            } else {
+                list.content-y = min(0px, list.visible-height - list.content-height);
+            }
             root.scroll-pending = false;
         }
     }
@@ -1181,8 +1273,18 @@ export component ChatPanel inherits Rectangle {
                     list := ListView {
                         width: 100%;
                         height: 100%;
+                        changed content-y => {
+                            if root.history-more && !root.loading-history && self.content-y >= -4px {
+                                root.restore-y = self.content-y;
+                                root.restore-height = self.content-height;
+                                root.loading-history = true;
+                                root.load-older();
+                            }
+                        }
                         for m in root.messages: MessageItem {
                             msg: m;
+                            download(id) => { root.download-attachment(id); }
+                            preview(id) => { root.preview-attachment(id); }
                             can-write: root.can-send;
                             reply => { root.reply-to(m.key); }
                             edit => { root.edit-message(m.key); }
@@ -1252,6 +1354,12 @@ export component ChatPanel inherits Rectangle {
                             }
                         }
                     }
+                }
+                if root.notice != "": Text {
+                    text: root.notice;
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    overflow: elide;
                 }
                 // Composer.
                 VerticalLayout {
@@ -1328,6 +1436,14 @@ export component ChatPanel inherits Rectangle {
                             padding-left: 14px;
                             padding-right: 6px;
                             spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    icon: Icons.paperclip;
+                                    tooltip: "Прикрепить фото или файл (до 25 МиБ)";
+                                    clicked => { root.attach(); }
+                                }
+                            }
                             flick := Flickable {
                                 horizontal-stretch: 1;
                                 height: min(max(input.preferred-height, 22px), 160px) + 24px;

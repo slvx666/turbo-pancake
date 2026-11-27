@@ -3,6 +3,8 @@
 //! thread never touches the UI and the UI never waits on the network.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -38,6 +40,7 @@ pub struct Script {
     pub trial_switch: bool,
     /// `--trial-input`: unsent text typed once the scripted conversation is open.
     pub trial_input: Option<String>,
+    pub send_file: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -60,6 +63,9 @@ struct UiState {
     /// The server link is up: peers' presence is current only then (offline, the
     /// cached "в сети" would be a stale claim, spec §8).
     server_online: bool,
+    previews: HashMap<String, slint::Image>,
+    preview_requested: HashSet<String>,
+    history_known: HashSet<String>,
 }
 
 thread_local! {
@@ -123,10 +129,19 @@ pub fn start(
                 std::env::consts::OS
             ),
             cache_dir: cache_dir(&script.profile),
-            view_limit: 300,
+            view_limit: 50,
             tls: Some(tls),
         },
         move |u| {
+            if let Update::AttachmentReady { id, path } = &u {
+                queue_thumbnail(weak.clone(), id.clone(), path.clone());
+                return;
+            }
+            if let Update::Downloaded { id, path, image } = &u
+                && *image
+            {
+                queue_thumbnail(weak.clone(), id.clone(), path.clone());
+            }
             // Secrets are stored here, on the service thread, never passed to the UI.
             match &u {
                 Update::SignedIn { user, token } => {
@@ -399,6 +414,51 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
         send(&w, &s, text.as_str());
     });
     let weak = window.as_weak();
+    window.on_choose_file(move || {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Отправить файл")
+            .pick_file()
+            && let Some(w) = weak.upgrade()
+        {
+            w.invoke_send_file(path.to_string_lossy().into_owned().into());
+        }
+    });
+    let (s, weak) = (service.clone(), window.as_weak());
+    window.on_send_file(move |path| {
+        if let Some(w) = weak.upgrade() {
+            send_file(&w, &s, PathBuf::from(path.as_str()));
+        }
+    });
+    let s = service.clone();
+    window.on_preview_attachment(move |id| {
+        let request = STATE.with_borrow_mut(|state| {
+            !state.previews.contains_key(id.as_str())
+                && state.preview_requested.insert(id.to_string())
+        });
+        if request && let Some(attachment) = find_attachment(id.as_str()) {
+            s.send(Command::FetchAttachment {
+                attachment,
+                save_as: None,
+            });
+        }
+    });
+    let s = service.clone();
+    window.on_download_attachment(move |id| {
+        if let Some(attachment) = find_attachment(id.as_str()) {
+            let target = download_target(&attachment.file_name);
+            s.send(Command::FetchAttachment {
+                attachment,
+                save_as: Some(target),
+            });
+        }
+    });
+    let s = service.clone();
+    window.on_load_older(move || {
+        if let Some(conversation_id) = current() {
+            s.send(Command::LoadOlder { conversation_id });
+        }
+    });
+    let weak = window.as_weak();
     window.on_reply_to(move |key| {
         let Some(w) = weak.upgrade() else { return };
         let Some(m) = find_message(key.as_str()) else {
@@ -518,6 +578,146 @@ fn find_message(key: &str) -> Option<MessageView> {
     STATE.with_borrow(|s| s.messages.iter().find(|m| m.key == key).cloned())
 }
 
+fn find_attachment(id: &str) -> Option<v1::Attachment> {
+    STATE.with_borrow(|s| {
+        s.messages.iter().find_map(|m| {
+            m.attachment
+                .as_ref()
+                .filter(|a| a.attachment_id == id)
+                .cloned()
+        })
+    })
+}
+
+fn file_size(size: u64) -> String {
+    if size >= 1024 * 1024 {
+        format!("{:.1} МБ", size as f64 / (1024.0 * 1024.0))
+    } else if size >= 1024 {
+        format!("{} КБ", size.div_ceil(1024))
+    } else {
+        format!("{size} Б")
+    }
+}
+
+struct ThumbnailJob {
+    window: slint::Weak<MainWindow>,
+    id: String,
+    path: PathBuf,
+}
+
+fn queue_thumbnail(window: slint::Weak<MainWindow>, id: String, path: PathBuf) {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<ThumbnailJob>> =
+        std::sync::OnceLock::new();
+    let tx = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ThumbnailJob>();
+        std::thread::Builder::new()
+            .name("tp-thumbnails".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let result = image::ImageReader::open(&job.path)
+                        .and_then(|r| r.with_guessed_format())
+                        .ok()
+                        .and_then(|r| r.decode().ok())
+                        .map(|image| {
+                            let image =
+                                image.resize(480, 240, image::imageops::FilterType::Triangle);
+                            let image = image.to_rgba8();
+                            (image.width(), image.height(), image.into_raw())
+                        });
+                    let _ = job.window.upgrade_in_event_loop(move |w| {
+                        if let Some((width, height, pixels)) = result {
+                            let buffer =
+                                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                                    &pixels, width, height,
+                                );
+                            let image = slint::Image::from_rgba8(buffer);
+                            STATE.with_borrow_mut(|s| {
+                                s.previews.insert(job.id.clone(), image.clone());
+                            });
+                            if let Some(model) = w
+                                .get_messages()
+                                .as_any()
+                                .downcast_ref::<VecModel<MessageRow>>()
+                            {
+                                for i in 0..model.row_count() {
+                                    if let Some(mut row) = model.row_data(i)
+                                        && row.attachment_id == job.id
+                                    {
+                                        row.attachment_image = image.clone();
+                                        row.attachment_image_ready = true;
+                                        model.set_row_data(i, row);
+                                    }
+                                }
+                            }
+                        } else {
+                            w.set_chat_notice("Не удалось показать превью изображения".into());
+                        }
+                    });
+                }
+            })
+            .expect("thumbnail worker");
+        tx
+    });
+    let _ = tx.send(ThumbnailJob { window, id, path });
+}
+
+fn send_file(w: &MainWindow, service: &Service, path: PathBuf) {
+    let Some(conversation_id) = current() else {
+        return;
+    };
+    if !w.get_chat_can_send() {
+        return;
+    }
+    if !std::fs::metadata(&path).is_ok_and(|m| {
+        m.is_file() && m.len() <= turbo_pancake_protocol::MAX_ATTACHMENT_BYTES as u64
+    }) {
+        w.set_chat_notice("Выберите обычный файл размером до 25 МиБ".into());
+        return;
+    }
+    let reply_to_id = STATE.with_borrow(|s| s.compose.reply_to().to_owned());
+    let body = w.get_compose_text().to_string();
+    set_compose(w, Compose::New);
+    w.set_compose_text("".into());
+    w.set_chat_notice("".into());
+    service.send(Command::SendFile {
+        conversation_id,
+        path,
+        body,
+        reply_to_id,
+    });
+}
+
+fn download_target(name: &str) -> PathBuf {
+    let base = std::env::var_os("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Downloads"))
+        .or_else(|| cache_dir("default").map(|p| p.join("downloads")))
+        .unwrap_or_else(std::env::temp_dir);
+    let name = Path::new(name)
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("file"));
+    let mut candidate = base.join(name);
+    let stem = Path::new(name)
+        .file_stem()
+        .unwrap_or(name)
+        .to_string_lossy();
+    let extension = Path::new(name)
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy();
+    for i in 1..1000 {
+        if !candidate.exists() {
+            return candidate;
+        }
+        let suffix = if extension.is_empty() {
+            format!(" ({i})")
+        } else {
+            format!(" ({i}).{extension}")
+        };
+        candidate = base.join(format!("{stem}{suffix}"));
+    }
+    base.join(format!("turbo-pancake-{}.bin", uuid::Uuid::new_v4()))
+}
+
 fn set_compose(w: &MainWindow, c: Compose) {
     w.set_compose_mode(c.mode().into());
     w.set_compose_label(c.label().into());
@@ -533,10 +733,14 @@ fn open(w: &MainWindow, service: &Service, id: &str) {
         s.current = Some(id.to_owned());
         s.messages.clear();
         s.compose = Compose::New;
+        s.history_known.remove(id);
+        s.preview_requested.clear();
         s.conversations.iter().find(|c| c.id == id).cloned()
     });
     w.set_voice_selected(false);
     w.set_current_conversation(id.into());
+    w.set_history_more(false);
+    w.set_chat_notice("".into());
     w.set_messages(ModelRc::new(VecModel::<MessageRow>::default()));
     w.set_compose_mode("".into());
     w.set_compose_label("".into());
@@ -1005,6 +1209,9 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             if current().as_deref() != Some(conversation_id.as_str()) {
                 return;
             }
+            if !STATE.with_borrow(|s| s.history_known.contains(&conversation_id)) {
+                w.set_history_more(messages.len() >= 50);
+            }
             let rows = chat::message_rows(&messages, local_offset_s(), now_ms());
             STATE.with_borrow_mut(|s| s.messages = messages);
             if log {
@@ -1038,6 +1245,34 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                     avatar: r.avatar,
                     clock: r.clock.into(),
                     day: r.day.into(),
+                    attachment_id: r
+                        .attachment
+                        .as_ref()
+                        .map_or(SharedString::default(), |a| a.attachment_id.clone().into()),
+                    attachment_name: r
+                        .attachment
+                        .as_ref()
+                        .map_or(SharedString::default(), |a| a.file_name.clone().into()),
+                    attachment_size: file_size(r.attachment.as_ref().map_or(0, |a| a.size_bytes))
+                        .into(),
+                    attachment_is_image: r
+                        .attachment
+                        .as_ref()
+                        .is_some_and(|a| a.image || a.content_type.starts_with("image/")),
+                    attachment_image: STATE
+                        .with_borrow(|s| {
+                            s.previews
+                                .get(
+                                    &r.attachment
+                                        .as_ref()
+                                        .map_or(String::new(), |a| a.attachment_id.clone()),
+                                )
+                                .cloned()
+                        })
+                        .unwrap_or_default(),
+                    attachment_image_ready: r.attachment.as_ref().is_some_and(|a| {
+                        STATE.with_borrow(|s| s.previews.contains_key(&a.attachment_id))
+                    }),
                 })
                 .collect();
             sync_messages(w, model);
@@ -1059,11 +1294,35 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                 w.set_chat_can_send(false);
             }
         }
+        Update::History {
+            conversation_id,
+            has_more,
+        } => {
+            STATE.with_borrow_mut(|s| {
+                s.history_known.insert(conversation_id.clone());
+            });
+            if current().as_deref() == Some(conversation_id.as_str()) {
+                w.set_history_more(has_more);
+                w.set_history_tick(w.get_history_tick().wrapping_add(1));
+            }
+        }
+        Update::Downloaded { path, .. } => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
+            w.set_chat_notice(format!("Файл сохранён: {name}").into());
+        }
+        Update::AttachmentReady { .. } => {}
         Update::Incoming(m) => alert_message(w, m),
         Update::Error(e) => {
             let text: SharedString = chat::error_text(&e).into();
             if STATE.with_borrow(|s| s.signed_in) {
-                w.set_find_error(text);
+                if current().is_some() {
+                    w.set_chat_notice(text);
+                } else {
+                    w.set_find_error(text);
+                }
             } else {
                 w.set_auth_busy(false);
                 w.set_auth_error(text);
@@ -1113,6 +1372,9 @@ fn open_from_service(w: &MainWindow, id: &str) {
     w.set_current_conversation(id.into());
     w.set_compose_mode("".into());
     show_header(w);
+    if let Some(path) = STATE.with_borrow_mut(|s| s.script.send_file.take()) {
+        w.invoke_send_file(path.to_string_lossy().into_owned().into());
+    }
     if STATE.with_borrow_mut(|s| std::mem::take(&mut s.script.call)) {
         let weak = w.as_weak();
         slint::Timer::single_shot(std::time::Duration::from_millis(300), move || {

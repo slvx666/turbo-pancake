@@ -440,6 +440,7 @@ async fn run(
             client_nonce: format!("lt-{run_tag}-{k}"),
             body: body.clone(),
             reply_to_id: String::new(),
+            attachment_id: String::new(),
         };
         let t0 = Instant::now();
         let _: v1::ChatMessage = http

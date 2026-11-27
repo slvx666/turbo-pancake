@@ -10,7 +10,9 @@
 //!   failed with the server's reason) and retried after reconnects and restarts; the
 //!   `client_nonce` makes a retried send idempotent on the server.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use turbo_pancake_protocol::{self as proto, v1};
 use v1::server_envelope::Body as S;
@@ -132,6 +134,7 @@ pub struct MessageView {
     pub server_sequence: i64,
     /// Nonce of the pending operation shown on this message (retry / discard), or "".
     pub pending_nonce: String,
+    pub attachment: Option<v1::Attachment>,
 }
 
 /// Feed page size used for catching up.
@@ -144,6 +147,7 @@ pub struct Engine {
     pub calls: Vec<v1::ConversationCall>,
     /// The conversation on screen: its new messages count as read.
     open: Option<String>,
+    upload_cancel: HashMap<String, Arc<AtomicBool>>,
 }
 
 fn now_ms() -> i64 {
@@ -161,6 +165,7 @@ impl Engine {
             me,
             calls: Vec::new(),
             open: None,
+            upload_cancel: HashMap::new(),
         }
     }
 
@@ -407,6 +412,8 @@ impl Engine {
             reply_to_id: reply_to.into(),
             created_at_ms: now_ms(),
             failed: None,
+            attachment: None,
+            attachment_path: String::new(),
         })?;
         Ok(nonce)
     }
@@ -416,6 +423,68 @@ impl Engine {
         proto::validate_message_body(body).map_err(|e| Error::Invalid(e.to_string()))?;
         let nonce = self.queue(Op::Send, conv, "", body, reply_to)?;
         self.cache.set_draft(conv, "", "")?;
+        Ok(nonce)
+    }
+
+    pub fn queue_file(
+        &mut self,
+        conv: &str,
+        body: &str,
+        reply_to: &str,
+        path: &std::path::Path,
+    ) -> Result<String> {
+        if !body.is_empty() {
+            proto::validate_message_body(body).map_err(|e| Error::Invalid(e.to_string()))?;
+        }
+        if self.cache.conversation(conv)?.is_none() {
+            return Err(Error::Invalid("unknown conversation".into()));
+        }
+        let metadata = std::fs::metadata(path)
+            .map_err(|e| Error::Invalid(format!("cannot read the file: {e}")))?;
+        if !metadata.is_file() || metadata.len() > proto::MAX_ATTACHMENT_BYTES as u64 {
+            return Err(Error::Invalid(
+                "file is not regular or exceeds 25 MiB".into(),
+            ));
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| Error::Invalid("invalid file name".into()))?;
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let image = matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
+        let attachment = v1::Attachment {
+            attachment_id: uuid::Uuid::new_v4().to_string(),
+            file_name: name,
+            content_type: if image {
+                format!("image/{extension}")
+            } else {
+                "application/octet-stream".into()
+            },
+            size_bytes: metadata.len(),
+            sha256: String::new(),
+            image,
+        };
+        let nonce = uuid::Uuid::new_v4().to_string();
+        self.cache.add_pending(&PendingOp {
+            nonce: nonce.clone(),
+            conversation_id: conv.into(),
+            op: Op::Send,
+            message_id: String::new(),
+            body: body.into(),
+            reply_to_id: reply_to.into(),
+            created_at_ms: now_ms(),
+            failed: None,
+            attachment: Some(attachment),
+            attachment_path: path.to_string_lossy().into_owned(),
+        })?;
+        self.cache.set_draft(conv, "", "")?;
+        self.upload_cancel
+            .insert(nonce.clone(), Arc::new(AtomicBool::new(false)));
         Ok(nonce)
     }
 
@@ -436,38 +505,68 @@ impl Engine {
             if p.failed.is_some() {
                 continue;
             }
-            let result = match p.op {
-                Op::Send => {
-                    self.api
-                        .send_message(
+            let result: Result<v1::ChatMessage> = async {
+                let mut attachment_id = p
+                    .attachment
+                    .as_ref()
+                    .map(|a| a.attachment_id.clone())
+                    .unwrap_or_default();
+                if let Some(file) = &p.attachment
+                    && !p.attachment_path.is_empty()
+                {
+                    let cancel = self
+                        .upload_cancel
+                        .entry(p.nonce.clone())
+                        .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                        .clone();
+                    let uploaded = self
+                        .api
+                        .upload_attachment(
                             &p.conversation_id,
-                            &v1::SendMessageRequest {
-                                client_nonce: p.nonce.clone(),
-                                body: p.body.clone(),
-                                reply_to_id: p.reply_to_id.clone(),
-                            },
+                            &file.attachment_id,
+                            std::path::Path::new(&p.attachment_path),
+                            Some(&cancel),
                         )
-                        .await
+                        .await?;
+                    self.cache.set_pending_attachment(&p.nonce, &uploaded)?;
+                    attachment_id = uploaded.attachment_id;
                 }
-                Op::Edit => {
-                    self.api
-                        .edit_message(&p.conversation_id, &p.message_id, &p.body)
-                        .await
-                }
-                Op::Delete => {
-                    self.api
-                        .delete_message(&p.conversation_id, &p.message_id)
-                        .await
-                }
-            };
+                self.upload_cancel.remove(&p.nonce);
+                Ok(match p.op {
+                    Op::Send => {
+                        self.api
+                            .send_message(
+                                &p.conversation_id,
+                                &v1::SendMessageRequest {
+                                    client_nonce: p.nonce.clone(),
+                                    body: p.body.clone(),
+                                    reply_to_id: p.reply_to_id.clone(),
+                                    attachment_id,
+                                },
+                            )
+                            .await?
+                    }
+                    Op::Edit => {
+                        self.api
+                            .edit_message(&p.conversation_id, &p.message_id, &p.body)
+                            .await?
+                    }
+                    Op::Delete => {
+                        self.api
+                            .delete_message(&p.conversation_id, &p.message_id)
+                            .await?
+                    }
+                })
+            }
+            .await;
             match result {
                 Ok(m) => {
                     self.cache.apply_message(&m)?;
                     self.cache.remove_pending(&p.nonce)?;
                     ch.conv(&p.conversation_id);
                 }
-                Err(e) if e.is_unauthenticated() => return Err(e.into()),
-                Err(e) if e.is_transient() => break,
+                Err(e) if e.is_unauthenticated() => return Err(e),
+                Err(Error::Api(e)) if e.is_transient() => break,
                 Err(e) => {
                     self.cache.fail_pending(&p.nonce, &e.to_string())?;
                     ch.conv(&p.conversation_id);
@@ -478,11 +577,20 @@ impl Engine {
     }
 
     pub fn retry(&mut self, nonce: &str) -> Result<bool> {
+        if let Some(cancel) = self.upload_cancel.get(nonce) {
+            cancel.store(false, Ordering::Relaxed);
+        }
         Ok(self.cache.retry_pending(nonce)?)
     }
 
     pub fn discard(&mut self, nonce: &str) -> Result<()> {
-        Ok(self.cache.remove_pending(nonce)?)
+        self.upload_cancel
+            .entry(nonce.into())
+            .or_default()
+            .store(true, Ordering::Relaxed);
+        self.cache.remove_pending(nonce)?;
+        self.upload_cancel.remove(nonce);
+        Ok(())
     }
 
     /// Marks `conv` as the one on screen (its messages become read).
@@ -592,7 +700,21 @@ impl Engine {
                 peer_username: peer.map(|p| p.username.clone()).unwrap_or_default(),
                 online: peer.is_some_and(|p| p.online),
                 unread,
-                last_text: last.map(|m| first_line(&m.body)).unwrap_or_default(),
+                last_text: last
+                    .map(|m| {
+                        if m.body.is_empty() && !m.deleted {
+                            m.attachment.as_ref().map_or(String::new(), |a| {
+                                if a.image {
+                                    "Фото".into()
+                                } else {
+                                    "Файл".into()
+                                }
+                            })
+                        } else {
+                            first_line(&m.body)
+                        }
+                    })
+                    .unwrap_or_default(),
                 last_at_ms: last.map_or(c.created_at_ms, |m| m.created_at_ms),
                 can_send: c.can_send,
                 blocked_by_me: c.blocked_by_me,
@@ -688,6 +810,7 @@ impl Engine {
                 },
                 server_sequence: m.server_sequence,
                 pending_nonce: String::new(),
+                attachment: m.attachment.clone(),
             };
             // A queued edit or delete shows its result, marked pending/failed.
             for p in pending.iter().filter(|p| p.message_id == m.message_id) {
@@ -732,6 +855,7 @@ impl Engine {
                     .map_or(MessageState::Pending, MessageState::Failed),
                 server_sequence: 0,
                 pending_nonce: p.nonce.clone(),
+                attachment: p.attachment.clone(),
             });
         }
         Ok(out)

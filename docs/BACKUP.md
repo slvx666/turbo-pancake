@@ -8,7 +8,13 @@ survive in backups (spec §7, §12). Scripts: `deploy/linux/backup.sh`,
 
 The PostgreSQL database of the messenger: accounts (Argon2id hashes, never passwords),
 session token hashes, conversations, members and receipts, messages (deleted ones as
-tombstones without text), blocks. Not in the database and therefore not in a backup:
+tombstones without text), attachment metadata and blocks. **File contents are not in
+PostgreSQL or its dumps.** Back up the configured `TURBO_PANCAKE_ATTACHMENTS_DIR`
+separately, with the same retention policy; a database-only restore leaves missing files
+and the server explicitly answers 404 for them. Unattached uploads expire after 24 hours;
+deleting a message removes its file immediately (failed removals are retried, orphans are
+checked at startup and hourly). Existing older dumps stay within the same 14-day policy;
+the administrator must apply it to external file copies too. Not in the database and therefore not in a backup:
 live calls (ephemeral by design, ADR 0015), presence, media. Keep separately and offline:
 `/etc/turbo-pancake` (server certificate and key, `server.env`, database password) and
 the CA key (never on the server, docs/DEPLOY-TLS.md).
