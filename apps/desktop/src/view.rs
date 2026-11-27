@@ -116,6 +116,7 @@ fn member_view(m: &Member) -> MemberView {
 
 pub fn render(s: &Snapshot) -> CallView {
     let connection = match &s.server {
+        ServerStatus::Idle => "Готов к звонку".to_string(),
         ServerStatus::Connecting => "Подключение к серверу…".to_string(),
         ServerStatus::Connected => match s.signaling_rtt_ms {
             Some(rtt) => format!("В сети · {rtt:.0} мс"),
@@ -382,6 +383,7 @@ pub fn call_link(s: &Snapshot) -> CallLink {
 /// One `TURBO_PANCAKE_CALL key=value …` line for logs and scripted trials.
 pub fn log_line(s: &Snapshot, elapsed_ms: u128) -> String {
     let server = match &s.server {
+        ServerStatus::Idle => "idle",
         ServerStatus::Connecting => "connecting",
         ServerStatus::Connected => "connected",
         ServerStatus::Disconnected(_) => "disconnected",

@@ -37,6 +37,7 @@ struct Opts {
     transport: TransportPref,
     block_udp: bool,
     voice_gate: Option<f32>,
+    defer_signaling: bool,
 }
 
 impl Default for Opts {
@@ -47,6 +48,7 @@ impl Default for Opts {
             transport: TransportPref::Auto,
             block_udp: false,
             voice_gate: None,
+            defer_signaling: false,
         }
     }
 }
@@ -74,6 +76,7 @@ impl Client {
         cfg.transport = o.transport;
         cfg.block_udp = o.block_udp;
         cfg.engine.voice_gate = o.voice_gate;
+        cfg.defer_signaling = o.defer_signaling;
         cfg.udp_attempt_timeout = Duration::from_secs(2);
         cfg.status_interval = Duration::from_millis(50);
         // Each engine start gets the same simulated devices (shared state).
@@ -266,6 +269,7 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
         Opts {
             mic_on: true,
             transport: TransportPref::Tunnel,
+            defer_signaling: true,
             ..Default::default()
         },
     );
@@ -275,6 +279,7 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
         Opts {
             mic_on: true,
             transport: TransportPref::Tunnel,
+            defer_signaling: true,
             ..Default::default()
         },
     );
@@ -310,6 +315,7 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
         Opts {
             mic_on: true,
             transport: TransportPref::Tunnel,
+            defer_signaling: true,
             ..Default::default()
         },
     );
@@ -459,6 +465,36 @@ fn talking(o: Opts) -> Opts {
 }
 
 #[test]
+fn idle_opens_signaling_only_for_a_call() {
+    let _serial = serial();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut client = Client::start(
+        addr,
+        "idle",
+        Opts {
+            defer_signaling: true,
+            ..Opts::default()
+        },
+    );
+    client.wait("idle", 3, |s| s.server == ServerStatus::Idle);
+    assert!(listener.accept().is_err(), "idle client opened a socket");
+    drop(listener);
+    let (_addr, _server) = server(Some(addr), Config::default());
+    client.send(Command::Join("idle-call".into()));
+    client.wait("joined on demand", 10, |s| {
+        s.joined && s.server == ServerStatus::Connected
+    });
+    client.send(Command::Leave);
+    client.wait("idle again", 10, |s| {
+        s.room.is_none() && s.engine.is_none() && s.server == ServerStatus::Idle
+    });
+    assert!(client.released());
+    client.quit();
+}
+
+#[test]
 fn two_sessions_call_through_the_server() {
     let _serial = serial();
     let (addr, _server) = server(None, Config::default());
@@ -468,9 +504,13 @@ fn two_sessions_call_through_the_server() {
         "s1-room",
         talking(Opts {
             send_loss: 0.05,
+            defer_signaling: true,
             ..Opts::default()
         }),
-        Opts::default(),
+        Opts {
+            defer_signaling: true,
+            ..Opts::default()
+        },
     );
     assert_eq!(b.last.member_names(), vec!["Алиса".to_string()]);
     assert_eq!(a.last.member_names(), vec!["Боб".to_string()]);
@@ -521,7 +561,9 @@ fn two_sessions_call_through_the_server() {
     // A leaves: devices and threads released; B is told at once and stays connected.
     a.send(Command::Leave);
     let t = Instant::now();
-    a.wait("a left", 10, |s| s.room.is_none() && s.engine.is_none());
+    a.wait("a left and disconnected", 10, |s| {
+        s.room.is_none() && s.engine.is_none() && s.server == ServerStatus::Idle
+    });
     b.wait("b sees a leave", 10, |s| s.joined && s.members.is_empty());
     let noticed = t.elapsed();
     assert!(a.released(), "a still holds devices");

@@ -136,6 +136,8 @@ pub struct SessionConfig {
     pub max_previews: usize,
     /// Certificate trust for `wss://` (`None` = the public web PKI). Always verified.
     pub tls: Option<turbo_pancake_messenger_client::api::TlsConfig>,
+    /// Wait for Join before opening signaling. Chat events use the messenger's own socket.
+    pub defer_signaling: bool,
 }
 
 impl SessionConfig {
@@ -161,6 +163,7 @@ impl SessionConfig {
             status_interval: Duration::from_millis(250),
             max_previews: 24,
             tls: None,
+            defer_signaling: false,
         }
     }
 }
@@ -225,6 +228,7 @@ pub struct LayerState {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum ServerStatus {
     #[default]
+    Idle,
     Connecting,
     Connected,
     /// Reason of the last failure; a reconnect is pending.
@@ -662,6 +666,21 @@ impl Core {
         let mut backoff = Duration::from_millis(500);
         while !self.quit {
             self.flush_leaves().await;
+            if self.cfg.defer_signaling && self.want_room.is_none() {
+                self.disconnected();
+                self.snap.server = ServerStatus::Idle;
+                self.publish();
+                while !self.quit && self.want_room.is_none() {
+                    match cmds.recv().await {
+                        Some(c) => self.command(c),
+                        None => self.command(Command::Quit),
+                    }
+                    if std::mem::take(&mut self.dirty) {
+                        self.publish();
+                    }
+                }
+                continue;
+            }
             self.snap.server = ServerStatus::Connecting;
             self.publish();
             let reason = match self.connect().await {
@@ -984,6 +1003,7 @@ impl Core {
                 self.leave_room();
                 self.want_room = None;
                 self.stop_audio();
+                self.auth_changed = true;
             }
             Command::SetMuted(m) => {
                 if m != self.cfg.engine.muted {

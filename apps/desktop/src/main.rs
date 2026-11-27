@@ -1050,6 +1050,7 @@ fn start_session(
     let server = server_url(args);
     let mut cfg = SessionConfig::new(server, name);
     cfg.tls = tls;
+    cfg.defer_signaling = args.room.is_none() && args.share.is_none();
     cfg.engine.muted = args.mute;
     cfg.engine.voice_gate = args.voice_gate;
     cfg.send_loss = args.send_loss;
