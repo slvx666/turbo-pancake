@@ -580,6 +580,18 @@ fn refresh_share(w: &ShareWindow) {
 /// The watched share in its own window (spec §5.1), created on demand.
 type ShareWindowSlot = Rc<std::cell::RefCell<Option<ShareWindow>>>;
 
+thread_local! {
+    static PICTURE_CLOCK: std::cell::RefCell<Option<Rc<PictureClock>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn sync_picture_clock() {
+    PICTURE_CLOCK.with_borrow(|clock| {
+        if let Some(clock) = clock {
+            clock.sync();
+        }
+    });
+}
+
 fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool) {
     let mut cell = slot.borrow_mut();
     if cell.is_none() {
@@ -624,29 +636,51 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
     main.set_share_window_open(true);
 }
 
-/// Shows the newest picture of the watched share (UI thread, ~60 times a second; the
-/// viewer thread decodes and converts, the UI only uploads).
+fn frame_clock_needed(
+    watching: bool,
+    previews: bool,
+    main_visible: bool,
+    share_visible: bool,
+) -> bool {
+    (watching && (main_visible || share_visible)) || (previews && main_visible)
+}
+
+struct PictureClock {
+    _timer: Rc<slint::Timer>,
+    running: std::cell::Cell<bool>,
+    sync: Box<dyn Fn()>,
+}
+
+impl PictureClock {
+    fn sync(&self) {
+        (self.sync)();
+    }
+}
+
+/// Runs only while a visible picture can arrive. The viewer retains just the newest
+/// picture, so a hidden window never builds a frame queue.
 fn show_pictures(
     window: &MainWindow,
     slot: PictureSlot,
     previews: PreviewSlots,
     share_window: ShareWindowSlot,
     target: std::sync::Arc<PresentTarget>,
-) -> slint::Timer {
-    let timer = slint::Timer::default();
+) -> Rc<PictureClock> {
     let weak = window.as_weak();
-    let mut surface: Option<VideoSurface> = None;
-    let mut last_serial = 0;
-    let mut preview_serials: std::collections::HashMap<i32, u64> = Default::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(16),
-        move || {
-            let Some(w) = weak.upgrade() else {
+    Rc::new_cyclic(|clock: &std::rc::Weak<PictureClock>| {
+        let timer = Rc::new(slint::Timer::default());
+        let mut surface: Option<VideoSurface> = None;
+        let mut last_serial = 0;
+        let mut preview_serials: std::collections::HashMap<i32, u64> = Default::default();
+        let (tick_slot, tick_previews) = (slot.clone(), previews.clone());
+        let (tick_share, tick_window) = (share_window.clone(), weak.clone());
+        let tick_clock = clock.clone();
+        let tick = move || {
+            let Some(w) = tick_window.upgrade() else {
                 return;
             };
-            let picture = slot.lock().unwrap().take();
-            let sw = share_window.borrow();
+            let picture = tick_slot.lock().unwrap().take();
+            let sw = tick_share.borrow();
             match picture {
                 Some(p) if p.serial != last_serial => {
                     last_serial = p.serial;
@@ -671,17 +705,15 @@ fn show_pictures(
             }
             sync_video_surface(&w, sw.as_ref(), &mut surface, &target);
             drop(sw);
-            // The watched share ended: its window closes.
             if w.get_watching().is_empty() && w.get_share_window_open() {
-                if let Some(sw) = share_window.borrow_mut().take() {
+                if let Some(sw) = tick_share.borrow_mut().take() {
                     let _ = sw.hide();
                 }
                 w.set_share_window_open(false);
             }
-            // New preview pictures go into their rows.
             let model = w.get_shares();
             if let Some(list) = model.as_any().downcast_ref::<slint::VecModel<ShareRow>>() {
-                let slots = previews.lock().unwrap();
+                let slots = tick_previews.lock().unwrap();
                 for i in 0..list.row_count() {
                     let Some(mut row) = list.row_data(i) else {
                         continue;
@@ -704,9 +736,55 @@ fn show_pictures(
                     list.set_row_data(i, row);
                 }
             }
-        },
-    );
-    timer
+            if let Some(clock) = tick_clock.upgrade() {
+                clock.sync();
+            }
+        };
+        let tick: Rc<std::cell::RefCell<Box<dyn FnMut()>>> =
+            Rc::new(std::cell::RefCell::new(Box::new(tick)));
+        let (sync_slot, sync_share, sync_window) = (slot, share_window, weak);
+        let sync_timer = timer.clone();
+        let sync_clock = clock.clone();
+        let sync = move || {
+            let Some(w) = sync_window.upgrade() else {
+                return;
+            };
+            let watching = !w.get_watching().is_empty();
+            let share_visible = sync_share.borrow().is_some();
+            let previews = w.get_previews_visible()
+                && (0..w.get_shares().row_count()).any(|i| {
+                    w.get_shares()
+                        .row_data(i)
+                        .is_some_and(|r: ShareRow| r.preview_ssrc != 0)
+                });
+            let active =
+                frame_clock_needed(watching, previews, w.window().is_visible(), share_visible);
+            let Some(clock) = sync_clock.upgrade() else {
+                return;
+            };
+            if active != clock.running.get() {
+                if active {
+                    let tick = tick.clone();
+                    sync_timer.start(
+                        slint::TimerMode::Repeated,
+                        Duration::from_millis(16),
+                        move || (tick.borrow_mut())(),
+                    );
+                } else {
+                    sync_timer.stop();
+                }
+                clock.running.set(active);
+            }
+            if !active {
+                sync_slot.lock().unwrap().take();
+            }
+        };
+        PictureClock {
+            _timer: timer,
+            running: std::cell::Cell::new(false),
+            sync: Box::new(sync),
+        }
+    })
 }
 
 /// The profile's settings, the tray icon and what closing the window does (spec §9):
@@ -1065,6 +1143,7 @@ fn start_session(
             w.set_preview_page(v.preview_page as i32);
             w.set_preview_pages(v.preview_pages as i32);
             show_shares(&w, v.shares);
+            sync_picture_clock();
         });
     };
     let started_session = if args.simulate_audio {
@@ -1379,13 +1458,16 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     let share_window: ShareWindowSlot = Rc::default();
     let _pictures = session.as_ref().map(|s| {
-        show_pictures(
+        let clock = show_pictures(
             &window,
             s.picture(),
             s.previews(),
             share_window.clone(),
             s.present_target(),
-        )
+        );
+        PICTURE_CLOCK.with_borrow_mut(|current| *current = Some(clock.clone()));
+        clock.sync();
+        clock
     });
     {
         let (weak, slot) = (window.as_weak(), share_window.clone());
@@ -1510,4 +1592,19 @@ fn main() -> Result<(), slint::PlatformError> {
         println!("TURBO_PANCAKE_EXIT");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod frame_clock_tests {
+    use super::frame_clock_needed;
+
+    #[test]
+    fn no_video_or_hidden_windows_do_not_run_the_clock() {
+        assert!(!frame_clock_needed(false, false, true, false));
+        assert!(!frame_clock_needed(true, false, false, false));
+        assert!(!frame_clock_needed(false, true, false, false));
+        assert!(frame_clock_needed(true, false, true, false));
+        assert!(frame_clock_needed(true, false, false, true));
+        assert!(frame_clock_needed(false, true, true, false));
+    }
 }
