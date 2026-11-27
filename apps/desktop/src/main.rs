@@ -536,6 +536,7 @@ fn sync_video_surface(
 /// opaque mode on the (possibly new) native window and one full repaint. Repeated a
 /// moment later, when a window created by this very call exists.
 fn refresh_main(w: &MainWindow) {
+    sync_picture_clock();
     make_opaque(w.window());
     // Taskbar flash and badge follow the live native window.
     if let Some(h) = native_handle(w.window()) {
@@ -787,6 +788,39 @@ fn show_pictures(
     })
 }
 
+thread_local! {
+    static AUDIO_SETTINGS: std::cell::RefCell<Option<Rc<std::cell::RefCell<AppSettings>>>> = const { std::cell::RefCell::new(None) };
+    static AUDIO_SAVE: std::cell::RefCell<Option<Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    static AUDIO_SAVE_TIMER: std::cell::RefCell<Option<slint::Timer>> = const { std::cell::RefCell::new(None) };
+}
+
+fn audio_setting(change: impl FnOnce(&mut AppSettings)) {
+    AUDIO_SETTINGS.with_borrow(|settings| {
+        if let Some(settings) = settings {
+            change(&mut settings.borrow_mut());
+        }
+    });
+    AUDIO_SAVE_TIMER.with_borrow_mut(|slot| {
+        if slot.is_some() {
+            return;
+        }
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(250),
+            || {
+                AUDIO_SAVE_TIMER.with_borrow_mut(|slot| slot.take());
+                AUDIO_SAVE.with_borrow(|save| {
+                    if let Some(save) = save {
+                        save();
+                    }
+                });
+            },
+        );
+        *slot = Some(timer);
+    });
+}
+
 /// The profile's settings, the tray icon and what closing the window does (spec §9):
 /// hidden to the tray while the user can bring it back, otherwise the app exits.
 fn window_lifecycle(window: &MainWindow, args: &Args, loaded: AppSettings) -> Option<Rc<Tray>> {
@@ -802,6 +836,8 @@ fn window_lifecycle(window: &MainWindow, args: &Args, loaded: AppSettings) -> Op
             }
         }
     };
+    AUDIO_SETTINGS.with_borrow_mut(|current| *current = Some(settings.clone()));
+    AUDIO_SAVE.with_borrow_mut(|current| *current = Some(Rc::new(save.clone())));
     window.invoke_apply_theme(settings.borrow().dark_theme);
     window.set_close_to_tray(settings.borrow().close_to_tray);
     window.set_ui_scale_index(((settings.borrow().ui_scale - 100) / 25) as i32);
@@ -1044,6 +1080,7 @@ fn start_session(
     args: &Args,
     started: Instant,
     tls: Option<turbo_pancake_messenger_client::api::TlsConfig>,
+    loaded: &AppSettings,
 ) -> Option<Session> {
     let name = args.name.clone().unwrap_or_else(default_name);
     window.set_user_name(name.as_str().into());
@@ -1052,7 +1089,13 @@ fn start_session(
     cfg.tls = tls;
     cfg.defer_signaling = args.room.is_none() && args.share.is_none();
     cfg.engine.muted = args.mute;
-    cfg.engine.voice_gate = args.voice_gate;
+    cfg.engine.input = (!loaded.input_device.is_empty()).then(|| loaded.input_device.clone());
+    cfg.engine.output = (!loaded.output_device.is_empty()).then(|| loaded.output_device.clone());
+    cfg.engine.dsp.noise_suppression = loaded.noise_suppression;
+    cfg.engine.dsp.echo_cancellation = loaded.echo_cancellation;
+    cfg.engine.voice_gate = args.voice_gate.or(loaded
+        .voice_activation
+        .then_some(loaded.vad_threshold as f32));
     cfg.send_loss = args.send_loss;
     cfg.recv_loss = args.recv_loss;
     cfg.transport = args.media.unwrap_or(TransportPref::Auto);
@@ -1065,7 +1108,8 @@ fn start_session(
     window.set_muted(args.mute);
     window.set_ns(cfg.engine.dsp.noise_suppression);
     window.set_aec(cfg.engine.dsp.echo_cancellation);
-    window.set_voice_activation(args.voice_gate.is_some());
+    window.set_voice_activation(cfg.engine.voice_gate.is_some());
+    window.set_vad_threshold(loaded.vad_threshold as f32);
     if let Some(g) = args.voice_gate {
         window.set_vad_threshold(g);
     }
@@ -1190,18 +1234,28 @@ fn start_session(
             echo_cancellation: aec,
             auto_gain: false,
         }));
+        audio_setting(move |s| {
+            s.noise_suppression = ns;
+            s.echo_cancellation = aec;
+        });
     });
     let (tx, map) = (session.sender(), ids.clone());
     window.on_input_selected(move |i| {
-        tx.send(Command::SetInput(pick(&map.lock().unwrap().inputs, i)));
+        let id = pick(&map.lock().unwrap().inputs, i);
+        tx.send(Command::SetInput(id.clone()));
+        audio_setting(move |s| s.input_device = id.unwrap_or_default());
     });
     let (tx, map) = (session.sender(), ids.clone());
     window.on_output_selected(move |i| {
-        tx.send(Command::SetOutput(pick(&map.lock().unwrap().outputs, i)));
+        let id = pick(&map.lock().unwrap().outputs, i);
+        tx.send(Command::SetOutput(id.clone()));
+        audio_setting(move |s| s.output_device = id.unwrap_or_default());
     });
     let tx = session.sender();
     window.on_remote_volume_changed(move |v| {
-        tx.send(Command::SetRemoteVolume(v / 100.0));
+        let volume = v.clamp(0.0, 200.0);
+        tx.send(Command::SetRemoteVolume(volume / 100.0));
+        audio_setting(move |s| s.remote_volume = volume.round() as u8);
     });
     let tx = session.sender();
     window.on_member_volume_changed(move |peer, v| {
@@ -1209,7 +1263,12 @@ fn start_session(
     });
     let tx = session.sender();
     window.on_vad_changed(move |on, threshold| {
+        let threshold = threshold.clamp(-60.0, 0.0);
         tx.send(Command::SetVoiceGate(on.then_some(threshold)));
+        audio_setting(move |s| {
+            s.voice_activation = on;
+            s.vad_threshold = threshold.round() as i32;
+        });
     });
     let tx = session.sender();
     let indexes: Vec<usize> = monitors.iter().map(|m| m.index).collect();
@@ -1261,6 +1320,8 @@ fn start_session(
     }
 
     // Device enumeration can take a while (WASAPI, PulseAudio): keep it off the UI thread.
+    let saved_input = loaded.input_device.clone();
+    let saved_output = loaded.output_device.clone();
     let weak = window.as_weak();
     let _ = std::thread::Builder::new()
         .name("tp-devices".into())
@@ -1271,6 +1332,14 @@ fn start_session(
                     .chain(v.iter().map(|d| d.name.clone()))
                     .collect::<Vec<_>>()
             };
+            let selected = |devices: &[device::DeviceInfo], saved: &str| {
+                devices
+                    .iter()
+                    .position(|d| d.id == saved)
+                    .map_or(0, |i| i as i32 + 1)
+            };
+            let input = selected(&list.inputs, &saved_input);
+            let output = selected(&list.outputs, &saved_output);
             let (inputs, outputs) = (names(&list.inputs), names(&list.outputs));
             *ids.lock().unwrap() = DeviceIds {
                 inputs: list.inputs.into_iter().map(|d| d.id).collect(),
@@ -1283,14 +1352,17 @@ fn start_session(
                 };
                 w.set_inputs(model(inputs));
                 w.set_outputs(model(outputs));
+                w.set_input_index(input);
+                w.set_output_index(output);
             });
         });
 
-    if let Some(v) = args.remote_volume {
-        let v = v.clamp(0.0, 200.0);
-        window.set_remote_volume(v);
-        session.send(Command::SetRemoteVolume(v / 100.0));
-    }
+    let volume = args
+        .remote_volume
+        .unwrap_or(f32::from(loaded.remote_volume))
+        .clamp(0.0, 200.0);
+    window.set_remote_volume(volume);
+    session.send(Command::SetRemoteVolume(volume / 100.0));
     if let Some(room) = &args.room {
         window.set_room_text(room.as_str().into());
         session.send(Command::Join(room.clone()));
@@ -1430,7 +1502,7 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     let session = tls
         .clone()
-        .and_then(|t| start_session(&window, &args, started, Some(t)));
+        .and_then(|t| start_session(&window, &args, started, Some(t), &settings));
     // A scripted call opens on the voice room; otherwise sign-in / conversations first.
     window.set_voice_selected(args.room.is_some() || args.share.is_some());
     let server = server_url(&args);
@@ -1576,6 +1648,11 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     slint::run_event_loop_until_quit()?;
+    AUDIO_SAVE.with_borrow(|save| {
+        if let Some(save) = save {
+            save();
+        }
+    });
     drop(tray);
     if let Some(w) = share_window.borrow_mut().take() {
         let _ = w.hide();
