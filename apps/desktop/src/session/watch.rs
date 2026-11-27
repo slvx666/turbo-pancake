@@ -87,9 +87,8 @@ impl Core {
                 // System audio is sent in stereo (voice streams are mono).
                 let _ = a.engine.set_peer_stereo(PeerId::from(ssrc), true);
                 a.accepted.lock().unwrap().insert(ssrc);
-                let _ = a
-                    .engine
-                    .set_peer_volume(PeerId::from(ssrc), self.remote_volume);
+                let volume = self.watching.as_deref().map_or(0.0, |p| self.gain(p));
+                let _ = a.engine.set_peer_volume(PeerId::from(ssrc), volume);
             }
             self.watched_audio = audio;
         }

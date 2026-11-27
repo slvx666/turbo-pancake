@@ -72,6 +72,7 @@ pub struct CallView {
     pub mic_level: f32,
     /// Own speaking indicator.
     pub speaking: bool,
+    pub deafened: bool,
     pub dsp_available: bool,
     pub members: Vec<MemberView>,
     pub sharing: bool,
@@ -344,6 +345,7 @@ pub fn render(s: &Snapshot) -> CallView {
         error,
         mic_level,
         speaking,
+        deafened: s.deafened,
         dsp_available,
         members: s.members.iter().map(member_view).collect(),
         sharing: s.sharing.is_some(),

@@ -854,6 +854,32 @@ fn speaking_indicators_member_volume_and_voice_activation() {
                 .is_some_and(|p| p.volume == 0.0)
     });
 
+    v.send(Command::SetDeafened(true));
+    v.wait(
+        "deafen silences everybody without losing their levels",
+        10,
+        |s| {
+            s.deafened
+                && s.members.iter().all(|m| {
+                    m.stream
+                        .as_ref()
+                        .is_some_and(|p| p.volume == 0.0 && p.stats.last_peak < 0.01)
+                })
+        },
+    );
+    v.send(Command::SetDeafened(false));
+    v.wait("undeafen restores the previous levels", 10, |s| {
+        !s.deafened
+            && member(s, "Боб")
+                .stream
+                .as_ref()
+                .is_some_and(|p| p.volume == 0.5 && p.stats.last_peak > 0.1)
+            && member(s, "Алиса")
+                .stream
+                .as_ref()
+                .is_some_and(|p| p.volume == 0.0)
+    });
+
     for mut x in [a, b, v] {
         x.quit();
         assert!(x.released());

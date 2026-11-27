@@ -91,7 +91,7 @@ impl Scene {
             Scene::CallSettings => "call-voice-panel",
             Scene::Incoming => "incoming",
             Scene::SettingsLook => "settings-appearance",
-            Scene::SettingsAlerts => "settings-notifications",
+            Scene::SettingsAlerts => "settings-general",
             Scene::SettingsVoice => "settings-voice",
         }
     }
@@ -560,7 +560,11 @@ fn fill(ui: &MainWindow, scene: Scene) {
         | Scene::CallMuted
         | Scene::CallShares
         | Scene::CallSettings => {
-            ui.set_voice_selected(true);
+            ui.set_voice_selected(false);
+            ui.set_current_conversation("c-team".into());
+            ui.set_chat_title("Команда проекта".into());
+            ui.set_chat_group(true);
+            ui.set_messages(rows(&group_messages()));
             ui.set_in_room(true);
             ui.set_has_participation(true);
             ui.set_call_stats("RTT 38 мс · потери 0,1 % · джиттер 4 мс · 64 кбит/с".into());
@@ -577,7 +581,8 @@ fn fill(ui: &MainWindow, scene: Scene) {
             ui.set_voice_activation(true);
             ui.set_self_speaking(scene == Scene::CallSettings);
             if scene == Scene::CallSettings {
-                ui.set_voice_panel_open(true);
+                ui.set_app_settings_open(true);
+                ui.set_settings_section(1);
             }
             if scene == Scene::CallShares {
                 let shares = vec![
@@ -620,8 +625,8 @@ fn fill(ui: &MainWindow, scene: Scene) {
             ui.set_app_settings_open(true);
             ui.set_settings_section(match scene {
                 Scene::SettingsLook => 0,
-                Scene::SettingsAlerts => 1,
-                _ => 2,
+                Scene::SettingsAlerts => 0,
+                _ => 1,
             });
         }
         Scene::SignIn | Scene::Empty => {}
@@ -649,6 +654,7 @@ fn render(
     ui.invoke_apply_theme(dark);
     fill(&ui, scene);
     ui.show()?;
+    ui.window().set_size(PhysicalSize::new(pw, ph));
     advance(600);
     if let Some((x, y)) = pointer {
         window.dispatch_event(WindowEvent::PointerMoved {

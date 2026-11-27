@@ -148,6 +148,7 @@ struct Args {
     trial_tray: bool,
     single_instance: bool,
     multi_instance: bool,
+    dev_room: bool,
     trial_close_after_ms: Option<u64>,
     window_size: Option<(u32, u32)>,
     open_settings: bool,
@@ -191,6 +192,7 @@ fn parse_args() -> Args {
             "--trial-tray" => out.trial_tray = true,
             "--single-instance" => out.single_instance = true,
             "--multi-instance" => out.multi_instance = true,
+            "--dev-room" => out.dev_room = true,
             "--trial-close-after-ms" => {
                 out.trial_close_after_ms = args.next().and_then(|v| v.parse().ok())
             }
@@ -608,6 +610,7 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
             }
             if let Some(m) = weak_main.upgrade() {
                 m.set_share_window_open(false);
+                m.invoke_watch("".into());
             }
         };
         let close2 = close.clone();
@@ -1122,7 +1125,9 @@ fn start_session(
     window.set_shares(slint::ModelRc::new(slint::VecModel::<ShareRow>::default()));
     window.set_quality_index(args.share_quality);
     window.set_adaptive(!args.fixed_quality);
-    window.set_previews_visible(!args.no_previews);
+    window.set_previews_visible(
+        !args.no_previews && (!cfg.defer_signaling || args.max_previews.is_some()),
+    );
     window.set_layer_index(match args.watch_layer {
         Some(WatchLayer::High) => 1,
         Some(WatchLayer::Low) => 2,
@@ -1170,6 +1175,7 @@ fn start_session(
             w.set_call_error(v.error.into());
             w.set_mic_level(v.mic_level);
             w.set_self_speaking(v.speaking);
+            w.set_deafened(v.deafened);
             w.set_dsp_available(v.dsp_available);
             show_members(&w, v.members);
             w.set_sharing(v.sharing);
@@ -1214,6 +1220,10 @@ fn start_session(
         }
     };
 
+    session.send(Command::SetPreviews {
+        visible: window.get_previews_visible(),
+        first: 0,
+    });
     let ids = Arc::new(Mutex::new(DeviceIds::default()));
     let tx = session.sender();
     window.on_join(move |room| {
@@ -1256,6 +1266,10 @@ fn start_session(
         let volume = v.clamp(0.0, 200.0);
         tx.send(Command::SetRemoteVolume(volume / 100.0));
         audio_setting(move |s| s.remote_volume = volume.round() as u8);
+    });
+    let tx = session.sender();
+    window.on_deafen_changed(move |on| {
+        tx.send(Command::SetDeafened(on));
     });
     let tx = session.sender();
     window.on_member_volume_changed(move |peer, v| {
@@ -1310,9 +1324,18 @@ fn start_session(
     window.on_share_audio_changed(move |on| {
         tx.send(Command::SetShareAudio(on));
     });
-    let tx = session.sender();
+    let (tx, watch_window) = (session.sender(), window.as_weak());
     window.on_watch(move |peer| {
+        let Some(window) = watch_window.upgrade() else {
+            return;
+        };
         let peer = peer.to_string();
+        let name = (0..window.get_shares().row_count())
+            .filter_map(|i| window.get_shares().row_data(i))
+            .find(|row| row.peer_id == peer)
+            .map(|row| row.name)
+            .unwrap_or_default();
+        window.set_watching_name(name);
         tx.send(Command::Watch((!peer.is_empty()).then_some(peer)));
     });
     if args.watch {
@@ -1480,6 +1503,7 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some((w, h)) = args.window_size {
         window.window().set_size(slint::PhysicalSize::new(w, h));
     }
+    window.set_dev_room(args.dev_room || args.room.is_some() || args.share.is_some());
     window.set_app_settings_open(args.open_settings);
     window.set_sidebar_open(args.sidebar_open);
     window.set_call_tab(args.call_tab);

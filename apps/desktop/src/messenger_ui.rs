@@ -372,11 +372,24 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
     let s = service.clone();
     let weak = window.as_weak();
     window.on_open_voice(move || {
+        let conversation = STATE.with_borrow(|state| {
+            state
+                .participation
+                .as_ref()
+                .and_then(|p| p.call.as_ref())
+                .map(|c| c.conversation_id.clone())
+        });
         if let Some(w) = weak.upgrade() {
-            w.set_voice_selected(true);
+            if w.get_signed_in() {
+                if let Some(id) = &conversation {
+                    open(&w, &s, id);
+                }
+            } else {
+                w.set_voice_selected(true);
+            }
         }
         s.send(Command::Open {
-            conversation_id: None,
+            conversation_id: conversation,
         });
     });
     let s = service.clone();

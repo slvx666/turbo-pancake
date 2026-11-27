@@ -187,6 +187,7 @@ pub enum Command {
     SetOutput(Option<String>),
     /// Local playback gain of the whole call (every member), 0.0–4.0.
     SetRemoteVolume(f32),
+    SetDeafened(bool),
     /// Local playback gain of one member (by peer id), 0.0–4.0, on top of the call volume.
     SetMemberVolume(String, f32),
     /// Voice activation threshold in dBFS; `None` = always send.
@@ -291,6 +292,7 @@ pub struct Snapshot {
     /// The other members, in join order.
     pub members: Vec<Member>,
     pub media: Option<MediaStatus>,
+    pub deafened: bool,
     pub engine: Option<EngineStatus>,
     pub call: Option<CallStats>,
     pub signaling_rtt_ms: Option<f64>,
@@ -544,6 +546,7 @@ struct Core {
     outbox: Vec<Vec<u8>>,
     next_rid: u64,
     remote_volume: f32,
+    deafened: bool,
     epoch: Instant,
     quit: bool,
     share: Option<Sharing>,
@@ -629,6 +632,7 @@ impl Core {
             outbox: Vec::new(),
             next_rid: 1,
             remote_volume: 1.0,
+            deafened: false,
             epoch: Instant::now(),
             quit: false,
             share: None,
@@ -1026,23 +1030,15 @@ impl Core {
             }
             Command::SetRemoteVolume(v) => {
                 self.remote_volume = v.clamp(0.0, 4.0);
-                let peers: Vec<(PeerId, f32)> = self
-                    .tracks
-                    .iter()
-                    .map(|(peer, ssrc)| (PeerId::from(*ssrc), self.gain(peer)))
-                    .collect();
-                self.with_engine(|e| {
-                    peers
-                        .iter()
-                        .try_for_each(|(p, v)| e.set_peer_volume(*p, *v))
-                });
+                self.sync_playback_volume();
+            }
+            Command::SetDeafened(on) => {
+                self.deafened = on;
+                self.sync_playback_volume();
             }
             Command::SetMemberVolume(peer, v) => {
-                self.member_volumes.insert(peer.clone(), v.clamp(0.0, 4.0));
-                if let Some(ssrc) = self.tracks.get(&peer).copied() {
-                    let v = self.gain(&peer);
-                    self.with_engine(|e| e.set_peer_volume(PeerId::from(ssrc), v));
-                }
+                self.member_volumes.insert(peer, v.clamp(0.0, 4.0));
+                self.sync_playback_volume();
             }
             Command::SetVoiceGate(g) => {
                 self.cfg.engine.voice_gate = g;
@@ -1091,8 +1087,28 @@ impl Core {
 
     /// Engine gain of a member's stream: call volume × their own volume.
     fn gain(&self, peer: &str) -> f32 {
+        if self.deafened {
+            return 0.0;
+        }
         let own = self.member_volumes.get(peer).copied().unwrap_or(1.0);
         (self.remote_volume * own).clamp(0.0, 4.0)
+    }
+
+    fn sync_playback_volume(&mut self) {
+        let mut peers: Vec<(PeerId, f32)> = self
+            .tracks
+            .iter()
+            .map(|(peer, ssrc)| (PeerId::from(*ssrc), self.gain(peer)))
+            .collect();
+        if let Some(ssrc) = self.watched_audio {
+            let volume = self.watching.as_deref().map_or(0.0, |p| self.gain(p));
+            peers.push((PeerId::from(ssrc), volume));
+        }
+        self.with_engine(|e| {
+            peers
+                .iter()
+                .try_for_each(|(p, v)| e.set_peer_volume(*p, *v))
+        });
     }
 
     fn with_engine(&mut self, f: impl FnOnce(&AudioEngine) -> Result<(), AudioError>) {
@@ -1200,6 +1216,7 @@ impl Core {
             .collect();
         shares.sort_by_key(|(o, _)| *o);
         self.snap.shares = shares.into_iter().map(|(_, s)| s).collect();
+        self.snap.deafened = self.deafened;
         self.snap.room = self.want_room.clone();
         self.snap.joined = self.joined.is_some();
         self.snap.engine = self.audio.as_ref().map(|a| a.engine.status());

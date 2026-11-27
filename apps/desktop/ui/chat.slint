@@ -4,6 +4,8 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, Pill, SectionHeader, Avatar, Field, Card } from "theme.slint";
+import { MemberRow, ShareRow } from "models.slint";
+import { CallStrip } from "call_strip.slint";
 
 export struct ConversationRow {
     id: string,
@@ -160,6 +162,7 @@ export component Sidebar inherits Rectangle {
     in property <int> user-avatar;
     in property <string> connection-status;
     in property <bool> signed-in;
+    in property <bool> show-dev-room;
     in property <[ConversationRow]> conversations;
     in property <string> current;
     in property <bool> voice-selected;
@@ -180,6 +183,17 @@ export component Sidebar inherits Rectangle {
     callback logout;
     background: Theme.bg-sidebar;
     VerticalLayout {
+        Rectangle {
+            height: 46px;
+            Text {
+                x: 18px;
+                text: "turbo-pancake";
+                color: Theme.text-strong;
+                font-size: 15px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+        }
         // Search and "new group".
         Rectangle {
             height: 52px;
@@ -297,7 +311,7 @@ export component Sidebar inherits Rectangle {
             padding-top: 8px;
             spacing: 2px;
             vertical-stretch: 1;
-            if !root.signed-in: ConversationItem {
+            if !root.signed-in && root.show-dev-room: ConversationItem {
                 item: {
                     title: "Тестовая комната",
                     last-text: root.in-call ? "Вы в комнате" : "Голосовая комната без аккаунта",
@@ -313,7 +327,7 @@ export component Sidebar inherits Rectangle {
                 padding-right: 12px;
                 height: 30px;
                 SectionHeader {
-                    text: "ДИАЛОГИ И ГРУППЫ";
+                    text: "ДИАЛОГИ";
                     vertical-alignment: bottom;
                 }
             }
@@ -342,8 +356,8 @@ export component Sidebar inherits Rectangle {
                 }
             }
         }
-        // Voice connected: the call this client is in.
-        if root.in-call: Rectangle {
+        // Only the developer room has a separate call screen.
+        if root.in-call && !root.signed-in: Rectangle {
             background: Theme.dark ? #1a2a21 : #e3f4ea;
             Rectangle {
                 height: 2px;
@@ -485,7 +499,7 @@ export component Sidebar inherits Rectangle {
     }
 }
 
-// Sign in / create an account: a centred card over a soft backdrop of shapes.
+// Sign in / create an account: one small form, without decorative art.
 export component AuthPanel inherits Rectangle {
     in property <string> error;
     in property <bool> busy;
@@ -495,51 +509,6 @@ export component AuthPanel inherits Rectangle {
     in-out property <bool> register-mode;
     background: Theme.bg-content;
     clip: true;
-    // Decorative backdrop.
-    // Soft discs: a few concentric translucent circles (no gradient banding).
-    for i in 3: Rectangle {
-        property <length> d: root.height * (0.9 - i * 0.22);
-        x: root.height * 0.2 - self.d / 2;
-        y: root.height * 0.15 - self.d / 2;
-        width: self.d;
-        height: self.d;
-        border-radius: self.d / 2;
-        background: Theme.accent.transparentize(Theme.dark ? 0.93 : 0.94);
-    }
-    for i in 3: Rectangle {
-        property <length> d: root.height * (0.85 - i * 0.2);
-        x: root.width - root.height * 0.15 - self.d / 2;
-        y: root.height * 0.95 - self.d / 2;
-        width: self.d;
-        height: self.d;
-        border-radius: self.d / 2;
-        background: Theme.avatar(2).transparentize(Theme.dark ? 0.92 : 0.94);
-    }
-    Rectangle {
-        x: root.width * 0.72;
-        y: root.height * 0.12;
-        width: 18px;
-        height: 18px;
-        border-radius: 9px;
-        background: Theme.accent.transparentize(0.6);
-    }
-    Rectangle {
-        x: root.width * 0.14;
-        y: root.height * 0.78;
-        width: 12px;
-        height: 12px;
-        border-radius: 6px;
-        background: Theme.avatar(6).transparentize(0.5);
-    }
-    Rectangle {
-        x: root.width * 0.84;
-        y: root.height * 0.3;
-        width: 46px;
-        height: 46px;
-        border-radius: 14px;
-        border-width: 2px;
-        border-color: Theme.border-strong;
-    }
     ScrollView {
         VerticalLayout {
             alignment: center;
@@ -553,22 +522,12 @@ export component AuthPanel inherits Rectangle {
                         padding: 32px;
                         padding-top: 28px;
                         spacing: 10px;
-                        HorizontalLayout {
-                            alignment: center;
-                            spacing: 10px;
-                            Image {
-                                width: 36px;
-                                height: 36px;
-                                source: @image-url("../../../assets/icon/turbo-pancake-64.png");
-                                accessible-role: none;
-                            }
-                            Text {
-                                text: "turbo-pancake";
-                                color: Theme.text-strong;
-                                font-size: 18px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                            }
+                        Text {
+                            text: "turbo-pancake";
+                            color: Theme.text-strong;
+                            font-size: 20px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
                         }
                         Rectangle { height: 6px; }
                         Text {
@@ -858,7 +817,7 @@ component MessageItem inherits Rectangle {
                             alignment: start;
                             Text {
                                 text: root.msg.author;
-                                color: root.msg.mine ? Theme.accent-text : Theme.text-strong;
+                                color: Theme.text-strong;
                                 font-weight: 700;
                             }
                             Text {
@@ -1038,6 +997,30 @@ component MemberListItem inherits Rectangle {
 
 // The open conversation.
 export component ChatPanel inherits Rectangle {
+    in property <string> active-call-title;
+    in property <int> call-phase;
+    in property <string> call-error;
+    in property <string> user-name;
+    in property <string> user-initials;
+    in property <int> user-avatar;
+    in property <bool> self-speaking;
+    in property <[MemberRow]> call-members;
+    in property <[ShareRow]> call-shares;
+    in property <[string]> monitors;
+    in-out property <int> monitor-index;
+    in-out property <bool> share-audio;
+    in-out property <bool> muted;
+    in-out property <bool> deafened;
+    in-out property <bool> share-options-open;
+    in property <bool> sharing;
+    in property <bool> watching;
+    callback mute-changed(bool);
+    callback deafen-changed(bool);
+    callback leave-call();
+    callback start-share(int, int, bool);
+    callback stop-share();
+    callback watch(string);
+    callback open-sound-settings();
     in property <bool> group;
     in property <bool> can-manage;
     in property <[GroupMemberRow]> group-members;
@@ -1088,6 +1071,35 @@ export component ChatPanel inherits Rectangle {
     property <bool> away: list.content-y > list.visible-height - list.content-height + 120px;
     background: Theme.bg-content;
     VerticalLayout {
+        width: 100%;
+        height: 100%;
+        if root.active-call-title != "": CallStrip {
+            width: root.width;
+            title: root.active-call-title;
+            phase: root.call-phase;
+            error: root.call-error;
+            user-name: root.user-name;
+            user-initials: root.user-initials;
+            user-avatar: root.user-avatar;
+            self-speaking: root.self-speaking;
+            members: root.call-members;
+            shares: root.call-shares;
+            monitors: root.monitors;
+            monitor-index <=> root.monitor-index;
+            share-audio <=> root.share-audio;
+            muted <=> root.muted;
+            deafened <=> root.deafened;
+            share-options-open <=> root.share-options-open;
+            sharing: root.sharing;
+            watching: root.watching;
+            mute-changed(m) => { root.mute-changed(m); }
+            deafen-changed(on) => { root.deafen-changed(on); }
+            leave => { root.leave-call(); }
+            start-share(m, q, a) => { root.start-share(m, q, a); }
+            stop-share => { root.stop-share(); }
+            watch(peer) => { root.watch(peer); }
+            open-settings => { root.open-sound-settings(); }
+        }
         // Header.
         Rectangle {
             height: 52px;
@@ -1127,7 +1139,7 @@ export component ChatPanel inherits Rectangle {
                         text: root.call-label;
                         icon: Icons.phone;
                         icon-filled: true;
-                        kind: ButtonKind.success;
+                        kind: ButtonKind.primary;
                         enabled: root.can-send;
                         clicked => { root.call(); }
                     }
