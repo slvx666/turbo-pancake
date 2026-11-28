@@ -9,6 +9,7 @@ members = [
     "crates/media-sfu",
     "crates/media-video",
     "crates/pg-test",
+    "crates/pg-sqlx",
     "crates/messenger-client",
     "crates/tls",
     "crates/update",
@@ -49,7 +50,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive", "env"] }
 # Messenger (S5, ADR 0013).
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "time"] }
+# Only PostgreSQL is used by the server; keep its SQLite driver out of the native link graph.
+sqlx = { package = "turbo-pancake-pg-sqlx", path = "crates/pg-sqlx" }
 uuid = { version = "1", features = ["v4"] }
 time = "0.3"
 argon2 = "0.5"

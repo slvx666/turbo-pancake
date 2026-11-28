@@ -206,7 +206,6 @@ pub async fn unblock(
 
 // ---- Conversations ----
 
-#[derive(sqlx::FromRow)]
 struct ConvRow {
     id: Uuid,
     kind: String,
@@ -216,7 +215,20 @@ struct ConvRow {
     change_seq: i64,
 }
 
-#[derive(sqlx::FromRow)]
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ConvRow {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> sqlx::Result<Self> {
+        use sqlx::Row as _;
+        Ok(Self {
+            id: row.try_get("id")?,
+            kind: row.try_get("kind")?,
+            title: row.try_get("title")?,
+            created_at: row.try_get("created_at")?,
+            message_seq: row.try_get("message_seq")?,
+            change_seq: row.try_get("change_seq")?,
+        })
+    }
+}
+
 struct MemberRow {
     conversation_id: Uuid,
     user_id: Uuid,
@@ -226,6 +238,22 @@ struct MemberRow {
     membership_revision: i64,
     username_display: String,
     display_name: String,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for MemberRow {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> sqlx::Result<Self> {
+        use sqlx::Row as _;
+        Ok(Self {
+            conversation_id: row.try_get("conversation_id")?,
+            user_id: row.try_get("user_id")?,
+            role: row.try_get("role")?,
+            delivered_sequence: row.try_get("delivered_sequence")?,
+            read_sequence: row.try_get("read_sequence")?,
+            membership_revision: row.try_get("membership_revision")?,
+            username_display: row.try_get("username_display")?,
+            display_name: row.try_get("display_name")?,
+        })
+    }
 }
 
 /// Conversations of `me` (all, or just `only`) as `me` sees them.
@@ -487,7 +515,6 @@ async fn access_on(conn: &mut sqlx::PgConnection, conv: Uuid, me: Uuid) -> ApiRe
 
 const BLOCKED: &str = "you cannot message this user";
 
-#[derive(sqlx::FromRow)]
 struct MsgRow {
     id: Uuid,
     conversation_id: Uuid,
@@ -507,6 +534,32 @@ struct MsgRow {
     attachment_size: Option<i64>,
     attachment_hash: Option<String>,
     attachment_image: Option<bool>,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for MsgRow {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> sqlx::Result<Self> {
+        use sqlx::Row as _;
+        Ok(Self {
+            id: row.try_get("id")?,
+            conversation_id: row.try_get("conversation_id")?,
+            server_sequence: row.try_get("server_sequence")?,
+            change_seq: row.try_get("change_seq")?,
+            author_id: row.try_get("author_id")?,
+            author_display_name: row.try_get("author_display_name")?,
+            client_nonce: row.try_get("client_nonce")?,
+            body: row.try_get("body")?,
+            reply_to_id: row.try_get("reply_to_id")?,
+            created_at: row.try_get("created_at")?,
+            edited_at: row.try_get("edited_at")?,
+            deleted_at: row.try_get("deleted_at")?,
+            attachment_id: row.try_get("attachment_id")?,
+            attachment_name: row.try_get("attachment_name")?,
+            attachment_type: row.try_get("attachment_type")?,
+            attachment_size: row.try_get("attachment_size")?,
+            attachment_hash: row.try_get("attachment_hash")?,
+            attachment_image: row.try_get("attachment_image")?,
+        })
+    }
 }
 
 const MSG_COLS: &str = "messages.id, messages.conversation_id, messages.server_sequence, messages.change_seq, messages.author_id, messages.client_nonce, \
