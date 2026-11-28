@@ -73,9 +73,9 @@ PROJECT_STATE.
 Scope (spec §9, §13, §14.5–14.6, §17 S7): tray and window lifecycle, persisted
 appearance, responsive layout and scaling, reconnect UX, signed atomic updates, a
 per-user installer, RAM/startup/size profiles. Each step is a separate commit with
-evidence in PROJECT_STATE. Authenticode signing needs the owner's certificate and the
-Slint license choice (ADR 0002) blocks public distribution: both are owner decisions,
-recorded, and do not block the technical steps.
+evidence in PROJECT_STATE. Authenticode signing and the release-update key need the owner's certificate/decision.
+The Slint Royalty-free attribution (ADR 0002) is implemented in Settings → Account;
+retain it in distributed clients.
 
 1. **Tray and window lifecycle.** Native notification-area icon (Win32, `cfg(windows)`)
    with "Открыть" / "Выйти"; closing the window hides it to the tray when the setting is

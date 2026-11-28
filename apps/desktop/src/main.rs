@@ -52,6 +52,7 @@
 //!   `--chat-with <username>` — open the direct conversation with this user.
 //!   `--send <text>` — send this message once the conversation is open (repeatable).
 //!   `--send-file <path>` — send one file through the same queue as the attach button.
+//!   `--call-cycles <1..20>` — with `--call`, repeat calls for native resource trials.
 //!   `--block` — block the `--chat-with` user once the conversation is open.
 //!   `--chat-log` — print `TURBO_PANCAKE_CHAT …` lines on every messenger update.
 //!   Window lifecycle (S7): closing the window hides it to the tray icon when the
@@ -200,6 +201,13 @@ fn parse_args() -> Args {
             "--leave-call-after-ms" => {
                 out.chat.leave_after_ms = args.next().and_then(|v| v.parse().ok())
             }
+            "--call-cycles" => {
+                out.chat.call_cycles = args
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 20);
+            }
             "--smoke-exit-after-ms" => {
                 out.smoke_exit_after_ms = args.next().and_then(|v| v.parse().ok());
             }
@@ -309,6 +317,7 @@ fn parse_args() -> Args {
             _ => {}
         }
     }
+    out.chat.repeat_call = out.chat.call && out.chat.call_cycles > 1;
     out
 }
 

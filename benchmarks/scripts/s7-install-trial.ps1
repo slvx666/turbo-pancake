@@ -1,11 +1,12 @@
-# S7 step 6: per-user installer, upgrade, repair, uninstall (ADR 0017).
+﻿# S7 step 6: per-user installer, upgrade, repair, uninstall (ADR 0017).
 # Builds the release launcher/client, packs them as 0.1.0 and 0.1.1, builds one
 # installer per package and exercises them with LOCALAPPDATA/APPDATA/TEMP pointed into
 # the work directory (default install paths, but isolated) and a trial id that
 # suffixes the HKCU uninstall key. Every client window runs on an isolated invisible
 # desktop (no focus, no input). The trial removes its registry key at the end.
 param([string]$CargoWrapper = '', [string]$Backend = 'winit-software', [string]$Out = '',
-      [switch]$SkipBuild)
+      [switch]$SkipBuild, [string]$Setup = '', [string]$Version = '1.0.0',
+      [string]$ClientDir = '')
 $ErrorActionPreference = 'Stop'
 $workspacePath = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if (-not $CargoWrapper) { $CargoWrapper = Join-Path $PSScriptRoot 'apm-env.ps1' }
@@ -94,10 +95,14 @@ try {
     }
     $tool = Join-Path $release 'turbo-pancake-update.exe'
     $stage = Join-Path $work 'stage'; New-Item -ItemType Directory -Path $stage -Force | Out-Null
-    Copy-Item (Join-Path $release 'turbo-pancake.exe'), (Join-Path $release 'turbo-pancake-desktop.exe') $stage
+    Copy-Item $(if ($Setup) { (Join-Path $ClientDir 'turbo-pancake.exe'), (Join-Path $ClientDir 'turbo-pancake-desktop.exe') } else { (Join-Path $release 'turbo-pancake.exe'), (Join-Path $release 'turbo-pancake-desktop.exe') }) $stage
     $raw = (Get-ChildItem $stage | Measure-Object Length -Sum).Sum
     $setups = @{}
-    foreach ($v in @('0.1.0','0.1.1')) {
+    if ($Setup) {
+        if (-not $ClientDir -or -not (Test-Path $Setup -PathType Leaf)) { throw '-Setup needs the release installer and -ClientDir' }
+        $setups[$Version] = (Resolve-Path $Setup).Path
+    }
+    foreach ($v in $(if ($Setup) { @() } else { @('0.1.0','0.1.1') })) {
         $pkg = Join-Path $work "package-$v.tppk"
         $packOut = & $tool pack --version $v --input $stage --out $pkg
         if ($LASTEXITCODE -ne 0) { throw "pack $v failed" }
@@ -107,7 +112,7 @@ try {
         Copy-Item (Join-Path $release 'turbo-pancake-setup.exe') $setups[$v]
         $env:TURBO_PANCAKE_SETUP_PAYLOAD = $saved['TURBO_PANCAKE_SETUP_PAYLOAD']
     }
-    $setupSize = (Get-Item $setups['0.1.1']).Length
+    $setupSize = (Get-Item $(if ($Setup) { $setups[$Version] } else { $setups['0.1.1'] })).Length
     if ($setupSize -gt 30MB) { throw "Installer is $setupSize bytes (> 30 MB)" }
     # Isolated user folders: the default install paths, inside the work directory.
     foreach ($k in @('LOCALAPPDATA','APPDATA','TEMP')) { $d = Join-Path $work "env-$k"; New-Item -ItemType Directory -Path $d -Force | Out-Null; [Environment]::SetEnvironmentVariable($k, $d) }
@@ -125,16 +130,17 @@ try {
     $smoke = @('--no-activate','--simulate-audio','--server','ws://127.0.0.1:9/v1/signal')
     # ---- 1 fresh install, the installer starts the client ----
     $t0 = [DateTime]::UtcNow
-    Setup '0.1.0' @()
+    Setup $(if ($Setup) { $Version } else { '0.1.0' }) @()
     $installMs = [int]([DateTime]::UtcNow - $t0).TotalMilliseconds
-    $clientExe = Join-Path $root 'versions\0.1.0\turbo-pancake-desktop.exe'
+    $clientExe = Join-Path $root "versions\$(if ($Setup) { $Version } else { '0.1.0' })\turbo-pancake-desktop.exe"
     Wait-Until { $script:seen[$clientExe] } 20000 'client window after install'
     Get-Process | Where-Object { $_.Path -eq $clientExe } | Stop-Process -Force
     Wait-Until { -not (Ours) } 10000 'client stopped'
     $s = State
-    if ($s.current -ne '0.1.0') { throw 'fresh: state' }
+    $firstVersion = if ($Setup) { $Version } else { '0.1.0' }
+    if ($s.current -ne $firstVersion) { throw 'fresh: state' }
     $reg = Get-ItemProperty $regKey
-    if ($reg.DisplayVersion -ne '0.1.0' -or $reg.InstallLocation -ne $root -or $reg.UninstallString -notlike "*turbo-pancake.exe*--uninstall*") { throw 'fresh: registry entry' }
+    if ($reg.DisplayVersion -ne $firstVersion -or $reg.InstallLocation -ne $root -or $reg.UninstallString -notlike "*turbo-pancake.exe*--uninstall*") { throw 'fresh: registry entry' }
     $sh = New-Object -ComObject WScript.Shell
     $target = $sh.CreateShortcut($lnk).TargetPath
     if ($target -ne (Join-Path $root 'turbo-pancake.exe')) { throw "fresh: shortcut target $target" }
@@ -146,6 +152,23 @@ try {
     Wait-Until { -not (Ours) } 10000 'shortcut client exit'
     if ((Read-Text $log) -notmatch 'TURBO_PANCAKE_FIRST_FRAME') { throw 'shortcut: no first frame' }
     $summary += '2 Start-menu shortcut target starts the client: PASS (first frame, clean exit)'
+    if ($Setup) {
+        $released = Join-Path $ClientDir 'turbo-pancake-desktop.exe'
+        if ((Get-FileHash $clientExe -Algorithm SHA256).Hash -ne (Get-FileHash $released -Algorithm SHA256).Hash) { throw 'Installed client differs from the release' }
+        Remove-Item $clientExe
+        Setup $Version @('--no-launch')
+        if ((Get-FileHash $clientExe -Algorithm SHA256).Hash -ne (Get-FileHash $released -Algorithm SHA256).Hash) { throw 'Repair did not restore the release client' }
+        $profileDir = Join-Path $env:LOCALAPPDATA 'turbo-pancake'
+        New-Item -ItemType Directory -Path (Join-Path $profileDir 'settings') -Force | Out-Null
+        'trial' | Set-Content (Join-Path $profileDir 'settings\default.conf')
+        $parts = [regex]::Matches((Get-ItemProperty $regKey).QuietUninstallString, '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value }
+        $c = $native.Start($parts[0], (Quote-Args (@($parts | Select-Object -Skip 1) + @('--purge'))), $work, $log)
+        if ($native.Wait($c, 20000) -ne 0) { throw 'release uninstall launcher failed' }
+        Wait-Until { (Read-Text $log) -match 'TURBO_PANCAKE_UNINSTALL done=true purge=true' } 30000 'release purge'
+        if ((Test-Path $root) -or (Test-Path $profileDir) -or (Test-Path $regKey) -or (Test-Path $lnk)) { throw 'release purge left data' }
+        Wait-Until { -not (Get-ChildItem $env:TEMP -Filter 'turbo-pancake-uninstall-*.exe') } 15000 'temporary uninstaller removed'
+        $summary += "3 actual release $Version installer: installed client hash matches; repair and uninstall --purge PASS"
+    } else {
     # ---- 3 upgrade, repair, older installer ----
     Setup '0.1.1' @('--no-launch')
     $s = State
@@ -191,6 +214,7 @@ try {
     Uninstall @('--purge')
     if ((Test-Path $root) -or (Test-Path $profileDir) -or (Test-Path $regKey)) { throw 'purge left data' }
     $summary += '6 reinstall + uninstall --purge: profile data removed too: PASS'
+    }
     $summary += "Sizes: client+launcher $raw bytes; installer $setupSize bytes ($([Math]::Round($setupSize/1MB,1)) MiB, limit 30 MB, deflate level 10); installed $installed bytes"
     $summary += "S7 install trial PASS; backend=$Backend; isolated user folders; trial id $trialId; invisible desktop; foreground_samples=$($script:foreground)"
     $summary | Set-Content -Encoding utf8 (Join-Path $work 'summary.log')

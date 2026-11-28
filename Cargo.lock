@@ -311,9 +311,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
 dependencies = [
  "clipboard-win",
+ "image",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
@@ -1808,6 +1811,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fax"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3105,6 +3114,7 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "tiff",
  "zune-core",
  "zune-jpeg",
 ]
@@ -6562,6 +6572,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiff"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
+dependencies = [
+ "fax",
+ "flate2",
+ "half",
+ "quick-error",
+ "weezl",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7004,7 +7028,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-app-server"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7042,7 +7066,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-bench"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7063,8 +7087,9 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-desktop"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
+ "arboard",
  "futures-util",
  "image",
  "png",
@@ -7092,7 +7117,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-installer"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "turbo-pancake-setup",
  "turbo-pancake-update",
@@ -7101,7 +7126,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-launcher"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "turbo-pancake-setup",
  "turbo-pancake-update",
@@ -7111,7 +7136,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-media-audio"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "cpal",
  "opus",
@@ -7126,7 +7151,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-media-probe"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -7135,7 +7160,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-media-sfu"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "socket2",
  "str0m",
@@ -7144,7 +7169,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-media-transport"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "prost",
  "socket2",
@@ -7156,7 +7181,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-media-video"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "thiserror 2.0.21",
  "windows",
@@ -7165,7 +7190,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-messenger-client"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -7189,14 +7214,14 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-pg-test"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "turbo-pancake-protocol"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -7206,7 +7231,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-screen-probe"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7217,7 +7242,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-setup"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "thiserror 2.0.21",
  "turbo-pancake-update",
@@ -7226,7 +7251,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-tls"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -7238,7 +7263,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-update"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -7254,7 +7279,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-update-tool"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -7264,7 +7289,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-win-icon"
-version = "0.1.4"
+version = "1.0.0"
 
 [[package]]
 name = "typed-index-collections"

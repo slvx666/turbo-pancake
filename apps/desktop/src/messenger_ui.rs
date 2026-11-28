@@ -3,7 +3,7 @@
 //! thread never touches the UI and the UI never waits on the network.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -37,6 +37,8 @@ pub struct Script {
     pub auto_join: bool,
     pub auto_decline: bool,
     pub leave_after_ms: Option<u64>,
+    pub call_cycles: u32,
+    pub repeat_call: bool,
     pub trial_switch: bool,
     /// `--trial-input`: unsent text typed once the scripted conversation is open.
     pub trial_input: Option<String>,
@@ -64,6 +66,7 @@ struct UiState {
     /// cached "в сети" would be a stale claim, spec §8).
     server_online: bool,
     previews: HashMap<String, slint::Image>,
+    preview_order: VecDeque<String>,
     preview_requested: HashSet<String>,
     history_known: HashSet<String>,
 }
@@ -429,6 +432,8 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
             send_file(&w, &s, PathBuf::from(path.as_str()));
         }
     });
+    let weak = window.as_weak();
+    window.on_paste_image(move || paste_image(&weak));
     let s = service.clone();
     window.on_preview_attachment(move |id| {
         let request = STATE.with_borrow_mut(|state| {
@@ -605,6 +610,21 @@ struct ThumbnailJob {
     path: PathBuf,
 }
 
+const PREVIEW_CACHE_LIMIT: usize = 64;
+
+fn remember_preview(state: &mut UiState, id: String, image: slint::Image) {
+    if state.previews.insert(id.clone(), image).is_none() {
+        state.preview_order.push_back(id);
+    }
+    while state.preview_order.len() > PREVIEW_CACHE_LIMIT {
+        let Some(id) = state.preview_order.pop_front() else {
+            break;
+        };
+        state.previews.remove(&id);
+        state.preview_requested.remove(&id);
+    }
+}
+
 fn queue_thumbnail(window: slint::Weak<MainWindow>, id: String, path: PathBuf) {
     static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<ThumbnailJob>> =
         std::sync::OnceLock::new();
@@ -632,8 +652,11 @@ fn queue_thumbnail(window: slint::Weak<MainWindow>, id: String, path: PathBuf) {
                                 );
                             let image = slint::Image::from_rgba8(buffer);
                             STATE.with_borrow_mut(|s| {
-                                s.previews.insert(job.id.clone(), image.clone());
+                                remember_preview(s, job.id.clone(), image.clone());
                             });
+                            if crate::TRIAL_MARKERS.load(std::sync::atomic::Ordering::Relaxed) {
+                                println!("TURBO_PANCAKE_ATTACHMENT ready=true id={}", job.id);
+                            }
                             if let Some(model) = w
                                 .get_messages()
                                 .as_any()
@@ -685,6 +708,57 @@ fn send_file(w: &MainWindow, service: &Service, path: PathBuf) {
         body,
         reply_to_id,
     });
+}
+
+fn paste_image(window: &slint::Weak<MainWindow>) -> bool {
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        return false;
+    };
+    let Ok(data) = clipboard.get_image() else {
+        return false;
+    };
+    if data.width == 0
+        || data.height == 0
+        || data.width > 16_384
+        || data.height > 16_384
+        || data.width.saturating_mul(data.height) > 16_777_216
+    {
+        let _ = window.upgrade_in_event_loop(|w| {
+            w.set_chat_notice("Изображение в буфере слишком большое".into());
+        });
+        return true;
+    }
+    let (Ok(width), Ok(height)) = (u32::try_from(data.width), u32::try_from(data.height)) else {
+        return true;
+    };
+    let Some(image) = image::RgbaImage::from_raw(width, height, data.bytes.into_owned()) else {
+        return true;
+    };
+    let profile = STATE.with_borrow(|s| s.script.profile.clone());
+    let window = window.clone();
+    std::thread::spawn(move || {
+        let path = cache_dir(&profile).map(|p| {
+            p.join("clipboard")
+                .join(format!("{}.png", uuid::Uuid::new_v4()))
+        });
+        let result = path.map_or_else(
+            || Err(std::io::Error::other("no local cache directory")),
+            |path| {
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                image::DynamicImage::ImageRgba8(image)
+                    .save(&path)
+                    .map_err(std::io::Error::other)?;
+                Ok(path)
+            },
+        );
+        let _ = window.upgrade_in_event_loop(move |w| match result {
+            Ok(path) => w.invoke_send_file(path.to_string_lossy().into_owned().into()),
+            Err(_) => {
+                w.set_chat_notice("Не удалось прочитать изображение из буфера".into());
+            }
+        });
+    });
+    true
 }
 
 fn download_target(name: &str) -> PathBuf {
@@ -928,6 +1002,25 @@ pub fn media_state(w: &MainWindow, room: Option<String>, error: Option<String>) 
     });
     if ended {
         update_calls(w);
+        let repeat = STATE.with_borrow_mut(|s| {
+            if !s.script.repeat_call || s.script.call_cycles <= 1 {
+                return false;
+            }
+            s.script.call_cycles -= 1;
+            println!(
+                "TURBO_PANCAKE_CALL_CYCLE remaining={}",
+                s.script.call_cycles
+            );
+            true
+        });
+        if repeat {
+            let weak = w.as_weak();
+            slint::Timer::single_shot(std::time::Duration::from_millis(500), move || {
+                if let Some(w) = weak.upgrade() {
+                    w.invoke_conversation_call();
+                }
+            });
+        }
         if let Some(e) = error {
             w.set_find_error(chat::error_text(&e).into());
         }
@@ -1005,6 +1098,9 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             STATE.with_borrow_mut(|s| {
                 s.participation = Some(participation);
                 s.media_seen = false;
+                if s.script.call_cycles > 1 {
+                    s.script.auto_join = true;
+                }
             });
             w.invoke_open_voice();
             w.set_find_error("".into());
@@ -1036,7 +1132,16 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                     }
                 });
             }
-            if let Some(ms) = STATE.with_borrow_mut(|s| s.script.leave_after_ms.take()) {
+            if let Some(ms) = STATE.with_borrow_mut(|s| {
+                if s.script.call_cycles > 1 {
+                    s.script
+                        .repeat_call
+                        .then_some(s.script.leave_after_ms)
+                        .flatten()
+                } else {
+                    s.script.leave_after_ms.take()
+                }
+            }) {
                 let weak = w.as_weak();
                 slint::Timer::single_shot(std::time::Duration::from_millis(ms), move || {
                     if let Some(w) = weak.upgrade() {
@@ -1127,12 +1232,17 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             }
         }
         Update::SignedOut { reason } => {
+            let clipboard =
+                STATE.with_borrow(|s| cache_dir(&s.script.profile).map(|p| p.join("clipboard")));
             STATE.with_borrow_mut(|s| {
                 let (log, queued) = (s.chat_log, std::mem::take(&mut s.queued_sends));
                 *s = UiState::default();
                 s.chat_log = log;
                 s.queued_sends = queued;
             });
+            if let Some(path) = clipboard {
+                let _ = std::fs::remove_dir_all(path);
+            }
             w.set_signed_in(false);
             w.set_auth_busy(false);
             if reason != "signed out" {
@@ -1520,5 +1630,22 @@ mod sync_tests {
         assert_eq!(p(&[1, 2, 3], &[1, 3]), SyncPlan::Replace);
         assert_eq!(p(&[1, 2], &[7, 8]), SyncPlan::Replace);
         assert_eq!(p(&[1, 2], &[1, 9, 2]), SyncPlan::Replace);
+    }
+
+    #[test]
+    fn preview_cache_is_bounded_and_evicted_images_can_reload() {
+        let mut state = UiState::default();
+        for i in 0..100 {
+            let id = format!("image-{i}");
+            state.preview_requested.insert(id.clone());
+            remember_preview(&mut state, id, slint::Image::default());
+        }
+        assert_eq!(state.previews.len(), PREVIEW_CACHE_LIMIT);
+        assert_eq!(state.preview_order.len(), PREVIEW_CACHE_LIMIT);
+        assert!(!state.previews.contains_key("image-0"));
+        assert!(!state.preview_requested.contains("image-0"));
+        assert!(state.previews.contains_key("image-99"));
+        remember_preview(&mut state, "image-99".into(), slint::Image::default());
+        assert_eq!(state.preview_order.len(), PREVIEW_CACHE_LIMIT);
     }
 }

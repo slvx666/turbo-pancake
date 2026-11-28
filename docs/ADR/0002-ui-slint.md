@@ -46,8 +46,10 @@ footprint than OpenGL. Video frames (S3+) will need a GPU path regardless.
 ## Open items (blocking final acceptance of this ADR)
 
 1. **License** — Slint is `GPL-3.0-only OR Slint Royalty-free 2.0 OR Slint Software 3.0`.
-   Royalty-free desktop use requires an attribution ("Made with Slint" badge/notice). The
-   product owner must confirm the license choice. **UNVERIFIED / owner decision.**
+   This desktop release uses the Royalty-free 2.0 attribution option: the standard
+   `AboutSlint` widget is available in Settings → Account (the top-level settings menu).
+   It does not change the application's own license. Keep this attribution in future UI
+   changes; another licensing choice would need a separate owner decision.
 2. **GPU texture import** for video (S3): Slint offers `unstable-wgpu-29/30` (import
    `wgpu::Texture` into `Image`) and borrowed OpenGL textures for FemtoVG. Needs a spike
    with a real decoded frame (D3D11/Metal/VAAPI interop). **UNVERIFIED.**
@@ -75,7 +77,8 @@ GPU, signed-in client with the chat open):
 
 Decoded video reaches the UI as CPU images in both renderers, so OpenGL brings no
 advantage today and costs the driver context. Revisit when GPU texture import (item 2)
-is implemented. Still open: item 1 (license, owner), item 2, item 3 (frame-time
+is implemented. The chosen Slint attribution is now visible in Settings → Account.
+Still open: item 2, item 3 (frame-time
 percentiles; shown fps above 60 needs a ≥ 120 Hz monitor), item 4 at other scales, item 5
 (S9).
 

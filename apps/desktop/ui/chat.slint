@@ -1127,6 +1127,7 @@ export component ChatPanel inherits Rectangle {
     callback toggle-block;
     callback draft-changed(string);
     callback attach();
+    callback paste-image() -> bool;
     callback download-attachment(string);
     callback preview-attachment(string);
     callback load-older();
@@ -1474,6 +1475,9 @@ export component ChatPanel inherits Rectangle {
                                     accessible-placeholder-text: "Сообщение";
                                     // Enter sends, Shift+Enter starts a new line, Esc cancels a reply/edit.
                                     key-pressed(event) => {
+                                        if event.modifiers.control && event.text == "v" && root.paste-image() {
+                                            return accept;
+                                        }
                                         if event.text == Key.Return && !event.modifiers.shift {
                                             if self.text != "" {
                                                 root.send(self.text);

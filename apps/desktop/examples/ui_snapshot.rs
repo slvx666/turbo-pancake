@@ -75,6 +75,7 @@ enum Scene {
     SettingsLook,
     SettingsAlerts,
     SettingsVoice,
+    SettingsAccount,
 }
 
 impl Scene {
@@ -93,6 +94,7 @@ impl Scene {
             Scene::SettingsLook => "settings-appearance",
             Scene::SettingsAlerts => "settings-general",
             Scene::SettingsVoice => "settings-voice",
+            Scene::SettingsAccount => "settings-account",
         }
     }
 }
@@ -650,7 +652,10 @@ fn fill(ui: &MainWindow, scene: Scene) {
                 ui.set_sharing(true);
             }
         }
-        Scene::SettingsLook | Scene::SettingsAlerts | Scene::SettingsVoice => {
+        Scene::SettingsLook
+        | Scene::SettingsAlerts
+        | Scene::SettingsVoice
+        | Scene::SettingsAccount => {
             ui.set_current_conversation("c-bob".into());
             ui.set_chat_title("Борис".into());
             ui.set_chat_username("bob".into());
@@ -661,6 +666,7 @@ fn fill(ui: &MainWindow, scene: Scene) {
             ui.set_settings_section(match scene {
                 Scene::SettingsLook => 0,
                 Scene::SettingsAlerts => 0,
+                Scene::SettingsAccount => 2,
                 _ => 1,
             });
         }
@@ -771,6 +777,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Scene::SettingsLook, None),
         (Scene::SettingsAlerts, None),
         (Scene::SettingsVoice, None),
+        (Scene::SettingsAccount, None),
     ];
     for (scene, pointer) in scenes {
         for dark in [true, false] {

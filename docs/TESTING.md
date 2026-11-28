@@ -194,6 +194,20 @@ The script's options use the same native callbacks as the visible controls:
 `--group-title`, `--group-members`, `--open-group`, `--call`, `--auto-join-call`,
 `--auto-decline-call`, `--leave-call-after-ms`, `--trial-chat-switch`,
 `--simulate-audio`, `--snapshot` (PPM), `--snapshot-after-ms`.
+`benchmarks/scripts/s6-trial.ps1 -Attachments` additionally sends the project's PNG through
+an enabled test store; the receiving native client downloads it, decodes a preview and the
+script compares the cached file's SHA-256 with the source. No real screen or audio device is
+opened.
+Images can also be pasted with Ctrl+V into the composer; they go through the same PNG/file
+queue as the attach button. The real system clipboard is not touched by unattended trials.
+
+For a native call/resource soak, add `-CallCycles 10 -ResourceReport <local.json>`. The
+same three release clients then complete ten join/media/leave cycles. The script samples
+working set, private bytes, handles, threads and CPU, and compares the first completed
+call (after media release) with the final one. It fails on private growth >12 MiB, working
+set growth >20 MiB, >24 handles or >4 threads per client. These are regression tripwires
+over a short local run, not proof that no leak exists or a remote-server acceptance result.
+
 Real audio/by-ear and two-machine checks remain separate owner-assisted trials.
 
 ## Window lifecycle and tray S7 (Windows)
@@ -357,7 +371,7 @@ primary 1920×1080 at (0,0), DISPLAY2 1920×1080 at (1920,0).
 1. `cargo run --release -p turbo-pancake-app-server` → prints `TURBO_PANCAKE_LISTENING 127.0.0.1:7878`;
    `curl http://127.0.0.1:7878/v1/version` returns protocol_version 1.
 2. `cargo run --release -p turbo-pancake-desktop -- --window-pos 2020,100 --no-activate` → a dark
-   Discord-style window with empty DM list; the ☀/☾ button toggles light/dark theme.
+   minimal window with a DM/group list; dark/light themes are in Settings → General.
    Since S7 closing the window hides it to the tray icon (setting under ⚙, default on);
    the icon's menu "Выйти" or "Выйти из приложения" ends the process.
 

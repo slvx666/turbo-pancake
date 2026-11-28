@@ -2,7 +2,7 @@
 // Layout follows the spec: conversation list on the left, conversation area on
 // the right, user panel at the bottom-left. No server/channel rail by design.
 
-import { ComboBox, Slider, Palette, ScrollView } from "std-widgets.slint";
+import { AboutSlint, ComboBox, Slider, Palette, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, RoundButton, RoundKind, CallControl, Toggle, ToggleRow, Pill, SectionHeader, Avatar, Field, Card, Tip, TooltipLayer } from "theme.slint";
 import { ConversationRow, MessageRow, GroupMemberRow, Sidebar, AuthPanel, ChatPanel } from "chat.slint";
 import { MemberRow, ShareRow } from "models.slint";
@@ -1671,6 +1671,7 @@ export component MainWindow inherits Window {
     callback toggle-block();
     callback draft-changed(string);
     callback choose-file();
+    callback paste-image() -> bool;
     callback send-file(string);
     callback download-attachment(string);
     callback preview-attachment(string);
@@ -1982,6 +1983,7 @@ export component MainWindow inherits Window {
             toggle-block => { root.toggle-block(); }
             draft-changed(t) => { root.draft-changed(t); }
             attach => { root.choose-file(); }
+            paste-image => { return root.paste-image(); }
             download-attachment(id) => { root.download-attachment(id); }
             preview-attachment(id) => { root.preview-attachment(id); }
             load-older => { root.load-older(); }
@@ -2293,7 +2295,7 @@ export component MainWindow inherits Window {
                                     remote-volume-changed(v) => { root.remote-volume-changed(v); }
                                     vad-changed(on, t) => { root.vad-changed(on, t); }
                                 }
-                                // Application.
+                                // General application behavior.
                                 if root.settings-section == 0: ToggleRow {
                                     text: "Сворачивать в трей при закрытии окна";
                                     description: root.tray-available
@@ -2355,6 +2357,10 @@ export component MainWindow inherits Window {
                                         kind: ButtonKind.danger;
                                         clicked => { root.quit-app(); }
                                     }
+                                }
+                                if root.settings-section == 2: SectionHeader { text: "О ПРИЛОЖЕНИИ"; }
+                                if root.settings-section == 2: AboutSlint {
+                                    height: 150px;
                                 }
                             }
                         }
