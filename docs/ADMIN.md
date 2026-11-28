@@ -71,10 +71,11 @@ ADR 0002); creating and keeping the update key
 
 ## 2. Server installation and upgrade
 
-Requirements: Debian/Ubuntu with systemd, root, TCP **and** UDP 7878 reachable (forward
-both on the router behind NAT; without UDP, media falls back to the WebSocket with more
-latency). PostgreSQL and Rust are installed by the script; a release build needs ~2 GB
-of memory (the script adds swap on small hosts).
+Requirements: Debian/Ubuntu with systemd, root, **PostgreSQL ≥ 15**, TCP **and** UDP 7878
+reachable (forward both on the router behind NAT; without UDP, media falls back to the
+WebSocket with more latency). PostgreSQL and Rust are installed by the script; Ubuntu
+22.04's default PostgreSQL 14 needs the official PostgreSQL APT repository first, not a
+blind cluster upgrade. A release build needs ~2 GB of memory (the script adds swap on small hosts).
 
 1. Certificates once (DEPLOY-TLS §1): `gen-cert` → copy `server.pem`, `server.key` and
    the public `ca.pem` into `server/tls/` next to `install-server.sh` (never `ca.key`).

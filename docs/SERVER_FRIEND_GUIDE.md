@@ -9,7 +9,7 @@
 - Релиз **1.0.0**, каталог `server/` с `install-server.sh` и `src.tar.gz`, а также его `SHA256SUMS`.
 - Публичный IPv4/домен сервера и доступ к его роутеру, если он за NAT.
 - Разрешение на установку пакетов и перезапуск службы. Перезапуск завершает текущие звонки.
-- Нужен Debian/Ubuntu с systemd и root/sudo. Для сборки Rust нужно около 2 ГиБ памяти; рекомендуется хотя бы 4 ГиБ ОЗУ и запас диска под PostgreSQL, исходники и вложения.
+- Нужен Debian/Ubuntu с systemd, root/sudo и **PostgreSQL ≥ 15**. Рекомендуются Ubuntu 24.04+ или Debian 12+; на Ubuntu 22.04 штатный пакет может быть PostgreSQL 14 — тогда сначала настройте официальный PostgreSQL APT (PGDG), а не обновляйте существующий кластер вслепую. Для сборки Rust нужно около 2 ГиБ памяти; рекомендуется хотя бы 4 ГиБ ОЗУ и запас диска под PostgreSQL, исходники и вложения.
 
 Не выполняйте снова развёртывание с нуля, если `turbo-pancake.service` уже существует: это обновление. Сохраните текущие `/etc/turbo-pancake`, PostgreSQL и `server.local.env`. Не заменяйте существующий CA без необходимости — клиенты перестанут ему доверять.
 
@@ -31,6 +31,7 @@ sudo systemctl status turbo-pancake-backup.service --no-pager
 sudo journalctl -u turbo-pancake -n 50 --no-pager
 df -h
 free -h
+sudo -u postgres psql -tAc 'SHOW server_version'
 ```
 
 Если резервная копия не прошла, остановитесь и исправьте её, а не обновляйте вслепую. Скопируйте дамп и `server.local.env` в отдельное защищённое место; их нельзя публиковать.

@@ -347,31 +347,6 @@ pub static MIGRATOR: std::sync::LazyLock<sqlx::migrate::Migrator> =
         }
     });
 
-#[cfg(test)]
-mod migration_tests {
-    #[tokio::test]
-    async fn embedded_migrations_match_the_sql_files() {
-        let disk = sqlx::migrate::Migrator::new(std::path::Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../migrations"
-        )))
-        .await
-        .expect("migration directory");
-        assert_eq!(disk.migrations.len(), super::MIGRATOR.migrations.len());
-        for (actual, expected) in disk
-            .migrations
-            .iter()
-            .zip(super::MIGRATOR.migrations.iter())
-        {
-            assert_eq!(actual.version, expected.version);
-            assert_eq!(actual.description, expected.description);
-            assert_eq!(actual.sql, expected.sql);
-            assert_eq!(actual.checksum, expected.checksum);
-            assert_eq!(actual.no_tx, expected.no_tx);
-        }
-    }
-}
-
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -570,4 +545,29 @@ pub async fn serve(
         sfu.stop();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod migration_tests {
+    #[tokio::test]
+    async fn embedded_migrations_match_the_sql_files() {
+        let disk = sqlx::migrate::Migrator::new(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations"
+        )))
+        .await
+        .expect("migration directory");
+        assert_eq!(disk.migrations.len(), super::MIGRATOR.migrations.len());
+        for (actual, expected) in disk
+            .migrations
+            .iter()
+            .zip(super::MIGRATOR.migrations.iter())
+        {
+            assert_eq!(actual.version, expected.version);
+            assert_eq!(actual.description, expected.description);
+            assert_eq!(actual.sql, expected.sql);
+            assert_eq!(actual.checksum, expected.checksum);
+            assert_eq!(actual.no_tx, expected.no_tx);
+        }
+    }
 }
