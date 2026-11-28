@@ -678,11 +678,12 @@ impl Worker {
                 self.fetch_attachment(attachment, save_as).await;
             }
             other => {
+                let flush = self.ws.is_some();
                 let Some(engine) = self.engine.as_mut() else {
                     self.emit(Update::Error("sign in first".into()));
                     return;
                 };
-                let r = Self::engine_command(engine, other).await;
+                let r = Self::engine_command(engine, other, flush).await;
                 if let Ok((Some(conv), _)) = &r {
                     self.emit(Update::Opened {
                         conversation_id: conv.clone(),
@@ -697,6 +698,7 @@ impl Worker {
     async fn engine_command(
         engine: &mut Engine,
         cmd: Command,
+        flush: bool,
     ) -> Result<(Option<String>, Changes), Error> {
         let mut ch = Changes::default();
         let conv_changed = |id: &str| Changes {
@@ -771,7 +773,9 @@ impl Worker {
             } => {
                 engine.queue_send(&conversation_id, &body, &reply_to_id)?;
                 ch.merge(conv_changed(&conversation_id));
-                ch.merge(engine.flush_pending().await?);
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
             }
             Command::SendFile {
                 conversation_id,
@@ -781,7 +785,9 @@ impl Worker {
             } => {
                 engine.queue_file(&conversation_id, &body, &reply_to_id, &path)?;
                 ch.merge(conv_changed(&conversation_id));
-                ch.merge(engine.flush_pending().await?);
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
             }
             Command::Edit {
                 conversation_id,
@@ -790,7 +796,9 @@ impl Worker {
             } => {
                 engine.queue_edit(&conversation_id, &message_id, &body)?;
                 ch.merge(conv_changed(&conversation_id));
-                ch.merge(engine.flush_pending().await?);
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
             }
             Command::Delete {
                 conversation_id,
@@ -798,12 +806,16 @@ impl Worker {
             } => {
                 engine.queue_delete(&conversation_id, &message_id)?;
                 ch.merge(conv_changed(&conversation_id));
-                ch.merge(engine.flush_pending().await?);
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
             }
             Command::Retry { nonce } => {
                 engine.retry(&nonce)?;
                 ch.list = true;
-                ch.merge(engine.flush_pending().await?);
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
             }
             Command::Discard { nonce } => {
                 engine.discard(&nonce)?;
