@@ -52,6 +52,7 @@ struct UiState {
     participation: Option<v1::CallParticipation>,
     incoming: Option<String>,
     media_seen: bool,
+    repeat_on_media_stop: bool,
     script: Script,
     current: Option<String>,
     compose: Compose,
@@ -325,8 +326,10 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
         if let Some(media) = &media_leave {
             media.send(MediaCommand::Leave);
         }
-        if let Some(p) = STATE.with_borrow_mut(|s| s.participation.take())
-            && let Some(call) = p.call
+        if let Some(p) = STATE.with_borrow_mut(|s| {
+            s.repeat_on_media_stop = s.script.repeat_call && s.script.call_cycles > 1;
+            s.participation.take()
+        }) && let Some(call) = p.call
         {
             s.send(Command::LeaveCall {
                 call_id: call.call_id,
@@ -986,6 +989,19 @@ fn update_calls(w: &MainWindow) {
     w.set_has_participation(has);
 }
 
+fn take_repeat(state: &mut UiState) -> bool {
+    if !state.repeat_on_media_stop || state.script.call_cycles <= 1 {
+        return false;
+    }
+    state.repeat_on_media_stop = false;
+    state.script.call_cycles = state.script.call_cycles.saturating_sub(1);
+    println!(
+        "TURBO_PANCAKE_CALL_CYCLE remaining={}",
+        state.script.call_cycles
+    );
+    true
+}
+
 pub fn media_state(w: &MainWindow, room: Option<String>, error: Option<String>) {
     let ended = STATE.with_borrow_mut(|s| {
         let own = s.participation.as_ref().and_then(|p| p.call.as_ref());
@@ -1002,17 +1018,7 @@ pub fn media_state(w: &MainWindow, room: Option<String>, error: Option<String>) 
     });
     if ended {
         update_calls(w);
-        let repeat = STATE.with_borrow_mut(|s| {
-            if !s.script.repeat_call || s.script.call_cycles <= 1 {
-                return false;
-            }
-            s.script.call_cycles -= 1;
-            println!(
-                "TURBO_PANCAKE_CALL_CYCLE remaining={}",
-                s.script.call_cycles
-            );
-            true
-        });
+        let repeat = STATE.with_borrow_mut(take_repeat);
         if repeat {
             let weak = w.as_weak();
             slint::Timer::single_shot(std::time::Duration::from_millis(500), move || {
@@ -1647,5 +1653,19 @@ mod sync_tests {
         assert!(state.previews.contains_key("image-99"));
         remember_preview(&mut state, "image-99".into(), slint::Image::default());
         assert_eq!(state.preview_order.len(), PREVIEW_CACHE_LIMIT);
+    }
+
+    #[test]
+    fn repeat_cycles_wait_for_an_explicit_leave() {
+        let mut state = UiState::default();
+        state.script.repeat_call = true;
+        state.script.call_cycles = 3;
+        assert!(!take_repeat(&mut state));
+        assert_eq!(state.script.call_cycles, 3);
+        state.repeat_on_media_stop = true;
+        assert!(take_repeat(&mut state));
+        assert_eq!(state.script.call_cycles, 2);
+        assert!(!take_repeat(&mut state));
+        assert_eq!(state.script.call_cycles, 2);
     }
 }

@@ -3,7 +3,7 @@
 param([string]$Target = '', [string]$PgBin = $env:TURBO_PANCAKE_PG_BIN,
       [string]$Backend = 'winit-software', [string]$Out = '', [switch]$Attachments,
       [ValidateRange(1,20)][int]$CallCycles = 1,
-      [ValidateRange(500,60000)][int]$CallStepMs = 2500, [string]$ResourceReport = '')
+      [ValidateRange(6000,60000)][int]$CallStepMs = 6000, [string]$ResourceReport = '')
 $ErrorActionPreference = 'Stop'
 $workspacePath = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if (-not $Target) { $Target = Join-Path $workspacePath 't/release' }
@@ -172,7 +172,7 @@ try {
         $text=Get-Content (Join-Path $work "$name.log") -Raw
         $others=([regex]::Matches($text,'others=(\d+)') | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Maximum).Maximum
         $played=([regex]::Matches($text,' played=(\d+)') | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Maximum).Maximum
-        if ($others -lt 2 -or $played -lt 200) { throw "Incomplete three-member media flow: $name" }
+        if ($others -lt 2 -or $played -lt 200) { throw "Incomplete three-member media flow: $name (peers=$others, played=$played)" }
         foreach ($marker in @('TURBO_PANCAKE_FIRST_FRAME','TURBO_PANCAKE_EXIT','TURBO_PANCAKE_S6_SWITCH draft_preserved=true','TURBO_PANCAKE_SNAPSHOT success=true')) {
             if (-not $text.Contains($marker)) { throw "Missing native marker: $name / $marker" }
         }
