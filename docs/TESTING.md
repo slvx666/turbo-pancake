@@ -305,6 +305,10 @@ Installer (step 6, ADR 0017):
 # LOCALAPPDATA/APPDATA/TEMP inside the work directory and a trial-suffixed HKCU key
 powershell -NoProfile -File benchmarks/scripts/s7-install-trial.ps1 -Out <local-log>
 powershell -NoProfile -File benchmarks/scripts/s7-install-trial.ps1 -Backend winit-femtovg -SkipBuild -Out <local-log>
+# The actual release installer (not a trial-version package), with isolated user folders:
+# install → verify client hash → launch → repair → uninstall --purge
+powershell -NoProfile -File benchmarks/scripts/s7-install-trial.ps1 -SkipBuild -Version 1.0.0 `
+    -Setup <release>/windows/turbo-pancake-setup-1.0.0.exe -ClientDir <release>/windows/client
 ```
 
 Release installer by hand: `turbo-pancake-update pack --version <v> --input <dir with

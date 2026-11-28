@@ -27,8 +27,9 @@ server and has updates switched off. The script
 * builds launcher, client and signing tool with the version baked in
   (`TURBO_PANCAKE_BUILD_VERSION`), packs them (`turbo-pancake-update pack`), builds the
   per-user installer around the package and checks it is ≤ 30 MB;
-* makes the server bundle: `server/install-server.sh` and `server/src.tar.gz`
-  (`git archive` of the same commit; the server is compiled on the host);
+* makes the server bundle: `server/install-server.sh`, `server/src.tar.gz`, the friend's
+  guide and a server-local `SHA256SUMS` (`git archive` of the same commit; the server is
+  compiled on the host);
 * with `-UpdateKey`, signs the client as an update into `update/` and verifies the
   manifest with the pinned keys (the key id must be among `-UpdatePubkeys`);
 * writes `release.json` (version, commit, rustc, what was built in, sizes — no
@@ -64,7 +65,8 @@ workspace version when the server changes, so both match.
 Owner tasks (not automated, see S7): Authenticode signing of the installer and the two
 executables with the owner's certificate (sign `windows/client/*.exe` before `sign` /
 packing and the installer afterwards, then run the script's checks again); the Slint
-license attribution is implemented with `AboutSlint` in Settings → Account (keep it, ADR 0002); creating and keeping the update key
+license attribution is implemented with `AboutSlint` in Settings → Account (keep it,
+ADR 0002); creating and keeping the update key
 (section 5).
 
 ## 2. Server installation and upgrade
