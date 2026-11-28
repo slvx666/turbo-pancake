@@ -152,9 +152,15 @@ fn voice_crosses_the_process_boundary_and_a_dead_worker_is_replaced() {
     wait_connected(&a);
     wait_connected(&b);
     assert_eq!(talk(&a, &b), 50, "every frame forwarded by the worker");
-    // Statistics come back over the pipe (published every 500 ms).
-    std::thread::sleep(Duration::from_millis(700));
-    let st = sfu.stats();
+    // Statistics come back over the pipe. The SFU thread refreshes its snapshot every
+    // 500 ms and the worker's stats thread sends it every 500 ms, so a snapshot can be
+    // over a second old: wait for one that includes the frames instead of a fixed pause.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut st = sfu.stats();
+    while st.rtp_in < 50 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        st = sfu.stats();
+    }
     assert_eq!((st.peers, st.connected_peers), (2, 2), "{st:?}");
     assert!(st.rtp_in >= 50, "{st:?}");
 
