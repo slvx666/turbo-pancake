@@ -187,6 +187,8 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail 'install-server.sh not in the tree' }
 } finally { Pop-Location }
 [IO.File]::WriteAllText((Join-Path $server 'install-server.sh'), ($bytes -replace "`r`n", "`n").TrimEnd("`n") + "`n", (New-Object Text.UTF8Encoding($false)))
+# Short administrator checklist alongside the binaries, including attachment storage.
+Copy-Item (Join-Path $workspacePath 'docs/SERVER_FRIEND_GUIDE.md') (Join-Path $Out 'SERVER_FRIEND_GUIDE.md')
 
 $signed = $false
 if ($UpdateKey) {
