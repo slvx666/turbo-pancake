@@ -9,6 +9,33 @@ Last verified upstream commit: 58021ec (CI [41854775355](https://github.com/slvx
 Platform matrix: Windows = PASS (S6 local automated/native acceptance; no remote S6 CI run). macOS / Linux = deferred to S9 (ADR 0012); CI runs Windows only since 2026-11-04 (last macOS/Linux green: CI 41744388558)
 Last session: 2026-11-29 (final verification of 1.0.0: regression 13/13 PASS, profile 33 MiB idle; release built for the owner server); before: 2026-11-28 (minimalist 1.0.0 implementation, attachments/history; final acceptance, performance and release in progress); before: 2026-11-20, second part (call and chat made obvious at a glance: labelled call controls, call stage line, mute / share strips); before: 2026-11-20 (product polish: redesign, notifications and sounds, ADR 0021); before: 2026-11-16 (owner-server release 0.1.4 built; server redeployed with it); before: 2026-11-15, second part (the open items of the audit: repair window, listeners' loss feedback, stereo share audio, pitch-period delay correction, GPU presentation in the share window, SFU worker process, session module split; ADR 0019, 0020); before: 2026-11-15 (owner-requested audit and fixes: opaque windows, audio-class scheduling, adaptive voice resilience, delay correction without cuts, share restart; ADR 0018); before: 2026-11-09 (S8 on the target server: 3 Linux defects found and fixed, all steps PASS, reboot PASS); before: 2026-11-09 (S8 step 7: release build with checksums, server procedures, ADMIN.md; S8 DONE (Windows)); before: 2026-11-09 (S8 steps 2–6: groups of 100 under load; media load with accounts; hardening; backup/restore; regression suite); before: 2026-11-06 (S8 plan; S8 step 1: messenger sessions/presence load tool); before: 2026-11-06 (S7 step 7: profiles, renderer decision, Windows E2E; S7 DONE (Windows)); before: 2026-11-06 (S7 steps 4–6: reconnect banner; signed updates; per-user installer); before: 2026-11-05 (S7 steps 1–3)
 
+## Session log 2026-11-29 — final verification of 1.0.0 (owner request: finish the previous session's work)
+
+* The last full workspace run of the previous session failed on
+  `media-sfu --test remote`: the worker's statistics pass two 500 ms stages, so the fixed
+  700 ms pause could read a snapshot without the last frames (test race, not a product
+  defect). The test now waits for a fresh snapshot with a deadline: 10/10 runs PASS.
+  Group header: Russian plural of "участник" fixed.
+* Local, commit 8844b58: `cargo fmt --check` PASS, Clippy `-D warnings` PASS, workspace tests
+  272 PASS + the fixed test (real PostgreSQL). CI on e57f1b0 (PR #1): Windows + audit green.
+* `regression.ps1 -Only build,load,native`: **13 PASS, 0 FAIL** (release build; messenger 100
+  users, group 1×100, SFU 10 members with accounts, three screen scenarios, login burst 100;
+  native tray, one instance, layout, S6 chat + call, reconnect) —
+  `benchmarks/results/regression-windows-2026-11-29.md`.
+* `s7-profile-trial.ps1` (release, software renderer, 5 runs, TLS + PostgreSQL): idle working
+  set p50 **33 MiB**, private 9.3 MiB, idle CPU 0 %, first frame 73–111 ms, chat shown
+  134–236 ms (targets ≤ 50 MiB, < 2 s: PASS).
+* `s6-trial.ps1 -Attachments -CallCycles 20`: the caller completed 20 join/media/leave cycles
+  (20 media sessions), receivers played 11 859 frames with 0 concealed / 0 late / 0 decode
+  errors; the trial reported FAIL only because in a three-member group the two receivers
+  correctly stay in the call while the caller cycles, and the script expects every client to
+  leave at the end. Trial expectation to be fixed; memory growth over cycles is not reported
+  (the resource report is written after that check) — **leak soak UNVERIFIED**.
+* Release 1.0.0 built locally from 8844b58 for the owner's existing server (address and private
+  CA baked in, not committed): installer 15.2 MiB, 10 checksums match. The deployed server still
+  reports 0.1.4; updating it to 1.0.0 (attachments migration) is the server owner's step with
+  `docs/SERVER_FRIEND_GUIDE.md`. No GitHub release published yet; PR #1 not merged.
+
 ## Session log 2026-11-28 — dependency security and release verification (owner request)
 
 * CI RustSec found `RUSTSEC-2026-0459` (bundled SQLite) and `RUSTSEC-2026-0592` (`url`).
