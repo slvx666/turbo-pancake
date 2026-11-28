@@ -4,10 +4,28 @@ Spec version: 1.0 (`TECHNICAL_SPEC_MESSENGER_RU.md`, owner copy outside the repo
 **Session 2026-11-06 (owner request, after S7): owner-server release 0.1.1 built locally (not committed): client with the server address + private CA baked in (DEPLOY-TLS §5), software renderer default, launcher, package and per-user installer 13.3 MiB. Probe of the built client without flags against the deployed server: TLS trusted, login with a non-existent user answered "wrong username or password". Server not redeployed: no server-side code changed since the deployment (`git diff e5e9d21 -- apps/app-server apps/media-sfu crates proto migrations Cargo.lock deploy` empty); `/v1/version` answers. Updates in this build: not configured (release key is an owner task, ADR 0016).**
 **Scope (owner decision 2026-11-04, ADR 0012): Windows only until S0–S8 are done on Windows; macOS and Linux are stage S9.** Platform parts of earlier criteria moved to S9; items needing the owner's hardware or presence are listed as owner-assisted and do not block.
 Current stage: **S9 — macOS + Linux port: NOT_STARTED** (after S8; needs the owner's go-ahead and hardware, see "Exact next task"). **S8 DONE (Windows) 2026-11-09** (all 7 steps; target-server runs of steps 1–5 and a real reboot PASS 2026-11-09 after fix 874c6eb; real uplink owner-assisted). **S7 DONE (Windows) 2026-11-06** (all 7 steps; owner-assisted items listed in the S7 table). S6 DONE (2026-11-05). New developer: `docs/ONBOARDING.md`.
-Stage status: S0 = DONE; **S1 = DONE (Windows)** (2026-11-02; owner-assisted pending: measured two-home trial log, by-ear AEC check); **S2 = DONE** (2026-11-03); **S3 = DONE (Windows)** (2026-11-04; owner-assisted pending: camera screen-to-screen latency, two machines, GUI switch between two physical monitors); **S4 = DONE (Windows)** (2026-11-04; owner-assisted pending: RTX 4070 Super numbers, 1440p120 capture on a 1440p ≥ 120 Hz monitor, camera latency, target-server load); **S5 = DONE (Windows)** (2026-11-04; owner-assisted pending: two separate machines, target server); S6 = DONE (Windows); **S7 = DONE (Windows)** (2026-11-06; owner-assisted pending: keyboard focus order, real tray/message-box clicks, Authenticode, release update key, Slint license, true cold start, 120 Hz display, real network loss); **S8 = DONE (Windows)** (2026-11-09; target server PASS incl. reboot; owner-assisted pending: real uplink with remote clients, Authenticode, release update key); S9 (macOS + Linux port) = NOT_STARTED, after S8
+Stage status: S0 = DONE; **S1 = DONE (Windows)** (2026-11-02; owner-assisted pending: measured two-home trial log, by-ear AEC check); **S2 = DONE** (2026-11-03); **S3 = DONE (Windows)** (2026-11-04; owner-assisted pending: camera screen-to-screen latency, two machines, GUI switch between two physical monitors); **S4 = DONE (Windows)** (2026-11-04; owner-assisted pending: RTX 4070 Super numbers, 1440p120 capture on a 1440p ≥ 120 Hz monitor, camera latency, target-server load); **S5 = DONE (Windows)** (2026-11-04; owner-assisted pending: two separate machines, target server); S6 = DONE (Windows); **S7 = DONE (Windows)** (2026-11-06; owner-assisted pending: keyboard focus order, real tray/message-box clicks, Authenticode, release update key, true cold start, 120 Hz display, real network loss); **S8 = DONE (Windows)** (2026-11-09; target server PASS incl. reboot; owner-assisted pending: real uplink with remote clients, Authenticode, release update key); S9 (macOS + Linux port) = NOT_STARTED, after S8
 Last verified upstream commit: 58021ec (CI [41854775355](https://github.com/slvx666/turbo-pancake/actions/runs/41854775355): success; checked 2026-11-05). Local Windows baseline on branch `codex/windows-environment`: fmt/clippy PASS; 141 tests PASS, 0 failed (details below). Earlier: 25c6523, CI 41826651545 Windows green; dbfc33a, CI 41831401852 audit green with issue 41 exception; 48b5fc2, CI 41744388558 on 3 OS
 Platform matrix: Windows = PASS (S6 local automated/native acceptance; no remote S6 CI run). macOS / Linux = deferred to S9 (ADR 0012); CI runs Windows only since 2026-11-04 (last macOS/Linux green: CI 41744388558)
 Last session: 2026-11-28 (minimalist 1.0.0 implementation, attachments/history; final acceptance, performance and release in progress); before: 2026-11-20, second part (call and chat made obvious at a glance: labelled call controls, call stage line, mute / share strips); before: 2026-11-20 (product polish: redesign, notifications and sounds, ADR 0021); before: 2026-11-16 (owner-server release 0.1.4 built; server redeployed with it); before: 2026-11-15, second part (the open items of the audit: repair window, listeners' loss feedback, stereo share audio, pitch-period delay correction, GPU presentation in the share window, SFU worker process, session module split; ADR 0019, 0020); before: 2026-11-15 (owner-requested audit and fixes: opaque windows, audio-class scheduling, adaptive voice resilience, delay correction without cuts, share restart; ADR 0018); before: 2026-11-09 (S8 on the target server: 3 Linux defects found and fixed, all steps PASS, reboot PASS); before: 2026-11-09 (S8 step 7: release build with checksums, server procedures, ADMIN.md; S8 DONE (Windows)); before: 2026-11-09 (S8 steps 2–6: groups of 100 under load; media load with accounts; hardening; backup/restore; regression suite); before: 2026-11-06 (S8 plan; S8 step 1: messenger sessions/presence load tool); before: 2026-11-06 (S7 step 7: profiles, renderer decision, Windows E2E; S7 DONE (Windows)); before: 2026-11-06 (S7 steps 4–6: reconnect banner; signed updates; per-user installer); before: 2026-11-05 (S7 steps 1–3)
+
+## Session log 2026-11-28 — dependency security and release verification (owner request)
+
+* CI RustSec found `RUSTSEC-2026-0459` (bundled SQLite) and `RUSTSEC-2026-0592` (`url`).
+  They are fixed, not ignored: rusqlite 0.41.1 / libsqlite3-sys 0.39.1 and url 2.5.9.
+  `crates/pg-sqlx` exposes only the used PostgreSQL SQLx surface; its unused SQLite and macro
+  dependency graph is gone. Four `FromRow` implementations are explicit, and the three embedded
+  migration files retain their SQL and SQLx SHA-384 checksums; the test compares version,
+  description, SQL, checksum and transaction flag with the source directory.
+* Local `cargo-audit` after the fix: no vulnerabilities found (8 allowed unmaintained/yanked
+  warnings). The old RSA CI exception is removed with that dependency. Workspace `--all-targets`
+  compile and Clippy `-D warnings` PASS. `embedded_migrations_match_the_sql_files` PASS;
+  all 9 sync tests PASS on real PostgreSQL, including client/server restarts, old history and files.
+* Native stress initially caught two bugs in the new repeat-call trial flag, not the ordinary
+  call path: media transitions were mistaken for a completed call, and the caller auto-accepted
+  its own ended call. The flag now requires an explicit leave followed by `room=none`; only
+  recipients auto-join. Unit test `repeat_cycles_wait_for_an_explicit_leave` PASS. The final
+  native soak, performance measurements, actual-installer check and publication are still pending.
 
 ## Session log 2026-11-27 — implementation of the minimalist 1.0.0 client (owner request)
 
@@ -757,12 +775,12 @@ desktop, no sound). No stage changed; S9 is still next.
 |---|---|---|
 | Tray: close does not exit when tray mode is on; explicit exit quits and frees resources | PASS (step 1; real-icon click owner-assisted) | `s7-tray-trial.ps1` both renderers, `tray::tests`, real icon ignored test |
 | One client per profile; a second launch restores the running window | PASS (step 2; foreground hand-over on the user's desktop owner-assisted) | `s7-instance-trial.ps1` both renderers, `instance::tests`, `tray::tests` |
-| Light/dark theme persisted | PASS (unit) | `app_settings::tests`; visual check of the panel not done |
+| Light/dark theme persisted | PASS (unit + 35 offscreen states reviewed for 1.0.0) | `app_settings::tests`; dark/light, compact, 150% and Slint attribution snapshots |
 | Responsive layout, HiDPI, interface scale | PASS (step 3; own-window snapshots, both renderers) | `s7-layout-trial.ps1` (10 cases: sizes 700×480–1920×1080, factors 1–2, setting path), visual review, `ui_scale`/`app_settings` tests |
 | Keyboard tab/focus order of basic controls | UNVERIFIED (owner-assisted) | no input injection allowed here; Slint has no public focus query |
 | Reconnect UX, unsaved input kept | PASS (step 4; real network loss and native media-only call recovery owner-assisted) | `s7-reconnect-trial.ps1` both renderers (server killed/restarted), `banner::tests`, `view::tests` |
 | Signed atomic updates with rollback | PASS (step 5; release key and Authenticode are owner tasks) | `s7-update-trial.ps1` both renderers, `crates/update` tests, server `tests/update.rs` |
-| Installer, size ≤ 30 MB, signing | PASS (step 6: installer 13.3 MiB; Authenticode and Slint license are owner decisions) | `s7-install-trial.ps1` both renderers, `crates/setup` and `package` tests |
+| Installer, size ≤ 30 MB, signing | PASS (step 6: installer 13.3 MiB; Slint attribution added for 1.0.0; Authenticode owner-assisted) | `s7-install-trial.ps1` both renderers, `crates/setup` and `package` tests |
 | Windows E2E: install → sign in → chat → call → update → rollback → uninstall | PASS (step 7, both renderers) | `s7-e2e-trial.ps1`, `benchmarks/results/s7-step7-windows-2026-11-06.md` |
 | Idle RAM ≤ 50 MiB (signed in, chat open) | PASS with the default software renderer (WS p50 33.8 MiB, private 11.5 MiB); OpenGL 72.3 MiB FAIL, therefore not the default (ADR 0002) | `s7-profile-trial.ps1`, `s7-profile-windows-2026-11-06.json` |
 | Startup < 2 s | PASS (warm 115 ms software / 266 ms OpenGL; first run after build 128 / 275 ms); true cold start UNVERIFIED (manual) | same |
@@ -1670,7 +1688,7 @@ then, the owner-assisted items are the useful work (none blocks S9):
    with remote clients (ADMIN.md §9), then set `TURBO_PANCAKE_MAX_HIGH_EGRESS_MBPS`; the
    owner removes `/etc/sudoers.d/90-tp-bench` and changes the account password.
 2. Release key (`turbo-pancake-update keygen`) and a release with updates; Authenticode;
-   Slint license (ADR 0002).
+   Slint attribution is present in Settings → Account (ADR 0002).
 3. Bump `[workspace.package] version` with the next server release so the server and
    client versions match (release.ps1 prints a note otherwise).
 4. Older owner-assisted items: see the S1–S7 rows.

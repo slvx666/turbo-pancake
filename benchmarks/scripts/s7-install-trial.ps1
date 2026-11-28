@@ -145,7 +145,7 @@ try {
     $target = $sh.CreateShortcut($lnk).TargetPath
     if ($target -ne (Join-Path $root 'turbo-pancake.exe')) { throw "fresh: shortcut target $target" }
     $installed = (Get-ChildItem -Recurse -File $root | Measure-Object Length -Sum).Sum
-    $summary += "1 fresh install: PASS; ${installMs} ms; client window started by the installer; HKCU entry, Start-menu shortcut, state current=0.1.0; installed $installed bytes"
+    $summary += "1 fresh install: PASS; ${installMs} ms; client window started by the installer; HKCU entry, Start-menu shortcut, state current=$firstVersion; installed $installed bytes"
     # ---- 2 start through the shortcut target ----
     $c = $native.Start($target, (Quote-Args ($smoke + @('--smoke-exit-after-ms','6000'))), $root, $log)
     Wait-Until { (Read-Text $log) -match 'TURBO_PANCAKE_EXIT' } 30000 'shortcut start'

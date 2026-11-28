@@ -1016,17 +1016,17 @@ pub fn media_state(w: &MainWindow, room: Option<String>, error: Option<String>) 
             false
         }
     });
+    let repeat = room.is_none() && STATE.with_borrow_mut(take_repeat);
+    if repeat {
+        let weak = w.as_weak();
+        slint::Timer::single_shot(std::time::Duration::from_millis(500), move || {
+            if let Some(w) = weak.upgrade() {
+                w.invoke_conversation_call();
+            }
+        });
+    }
     if ended {
         update_calls(w);
-        let repeat = STATE.with_borrow_mut(take_repeat);
-        if repeat {
-            let weak = w.as_weak();
-            slint::Timer::single_shot(std::time::Duration::from_millis(500), move || {
-                if let Some(w) = weak.upgrade() {
-                    w.invoke_conversation_call();
-                }
-            });
-        }
         if let Some(e) = error {
             w.set_find_error(chat::error_text(&e).into());
         }
@@ -1104,7 +1104,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             STATE.with_borrow_mut(|s| {
                 s.participation = Some(participation);
                 s.media_seen = false;
-                if s.script.call_cycles > 1 {
+                if s.script.call_cycles > 1 && !s.script.repeat_call {
                     s.script.auto_join = true;
                 }
             });
