@@ -16,7 +16,8 @@ use turbo_pancake_messenger_client::{
 };
 use turbo_pancake_protocol::v1;
 
-const WAIT: Duration = Duration::from_secs(15);
+// Generous: thirteen servers with two clients each run at once (slow CI runners too).
+const WAIT: Duration = Duration::from_secs(30);
 
 struct Server {
     stop: Option<tokio::sync::oneshot::Sender<()>>,

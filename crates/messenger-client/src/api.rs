@@ -80,6 +80,9 @@ impl Api {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
+            // Below the server's keep-alive header timeout (10 s): an idle connection is
+            // dropped here before the server closes it under a new request.
+            .pool_idle_timeout(Duration::from_secs(5))
             .use_preconfigured_tls((*tls).clone())
             .build()
             .expect("HTTP client");
@@ -108,17 +111,29 @@ impl Api {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> ApiResult<(StatusCode, R)> {
-        let mut req = self.http.request(method, format!("{}{path}", self.base));
-        if let Some(t) = &self.token {
-            req = req.header("authorization", format!("Bearer {t}"));
-        }
-        if let Some(b) = body {
-            req = req.header("content-type", API_CONTENT_TYPE).body(b);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| ApiError::Network(without_url(e)))?;
+        // An idle pooled connection may have been closed by the server just as it is
+        // reused; an idempotent request is sent once more on a fresh one.
+        let idempotent = matches!(
+            method,
+            Method::GET | Method::PUT | Method::PATCH | Method::DELETE
+        );
+        let mut attempt = 0;
+        let resp = loop {
+            let mut req = self
+                .http
+                .request(method.clone(), format!("{}{path}", self.base));
+            if let Some(t) = &self.token {
+                req = req.header("authorization", format!("Bearer {t}"));
+            }
+            if let Some(b) = &body {
+                req = req.header("content-type", API_CONTENT_TYPE).body(b.clone());
+            }
+            match req.send().await {
+                Ok(resp) => break resp,
+                Err(e) if idempotent && attempt == 0 && !e.is_timeout() => attempt += 1,
+                Err(e) => return Err(ApiError::Network(without_url(e))),
+            }
+        };
         let status = resp.status();
         let bytes = resp
             .bytes()
