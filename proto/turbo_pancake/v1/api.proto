@@ -199,6 +199,15 @@ message AddGroupMemberRequest {
 
 // ---- Messages ----
 
+message Attachment {
+  string attachment_id = 1;
+  string file_name = 2;
+  string content_type = 3;
+  uint64 size_bytes = 4;
+  string sha256 = 5;
+  bool image = 6;
+}
+
 message ChatMessage {
   string message_id = 1;
   string conversation_id = 2;
@@ -219,6 +228,7 @@ message ChatMessage {
   bool deleted = 11;
   // Available in history even after the author leaves the current member list.
   string author_display_name = 12;
+  Attachment attachment = 13;
 }
 
 // POST /v1/conversations/{id}/messages -> ChatMessage (201, or 200 for a retried nonce).
@@ -227,6 +237,8 @@ message SendMessageRequest {
   string client_nonce = 1;
   string body = 2;
   string reply_to_id = 3;
+  // Previously uploaded by this member in this conversation, or empty for text-only.
+  string attachment_id = 4;
 }
 
 // PATCH /v1/conversations/{id}/messages/{message_id} -> ChatMessage (author only).
@@ -236,6 +248,13 @@ message EditMessageRequest {
 
 // DELETE /v1/conversations/{id}/messages/{message_id} -> ChatMessage tombstone (author
 // only; idempotent).
+
+// PUT /v1/conversations/{id}/attachments?name=<urlencoded filename>&id=<uuid>
+//   raw application/octet-stream body, <= configured limit -> Attachment.
+//   Repeating the same client id with the same metadata is idempotent.
+// GET /v1/attachments/{id} -> raw bytes (current members, or uploader before sending).
+// Filenames are display metadata only; random UUIDs are used on disk. Downloads are
+// streamed and carry nosniff + attachment disposition, never served as active content.
 
 // GET /v1/conversations/{id}/messages?before=<server_sequence>&limit=<1..=100>
 //   -> MessagePage, newest first below `before` (0/absent = from the newest).

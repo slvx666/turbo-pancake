@@ -27,8 +27,9 @@ server and has updates switched off. The script
 * builds launcher, client and signing tool with the version baked in
   (`TURBO_PANCAKE_BUILD_VERSION`), packs them (`turbo-pancake-update pack`), builds the
   per-user installer around the package and checks it is ≤ 30 MB;
-* makes the server bundle: `server/install-server.sh` and `server/src.tar.gz`
-  (`git archive` of the same commit; the server is compiled on the host);
+* makes the server bundle: `server/install-server.sh`, `server/src.tar.gz`, the friend's
+  guide and a server-local `SHA256SUMS` (`git archive` of the same commit; the server is
+  compiled on the host);
 * with `-UpdateKey`, signs the client as an update into `update/` and verifies the
   manifest with the pinned keys (the key id must be among `-UpdatePubkeys`);
 * writes `release.json` (version, commit, rustc, what was built in, sizes — no
@@ -64,15 +65,17 @@ workspace version when the server changes, so both match.
 Owner tasks (not automated, see S7): Authenticode signing of the installer and the two
 executables with the owner's certificate (sign `windows/client/*.exe` before `sign` /
 packing and the installer afterwards, then run the script's checks again); the Slint
-license choice before public distribution (ADR 0002); creating and keeping the update key
+license attribution is implemented with `AboutSlint` in Settings → Account (keep it,
+ADR 0002); creating and keeping the update key
 (section 5).
 
 ## 2. Server installation and upgrade
 
-Requirements: Debian/Ubuntu with systemd, root, TCP **and** UDP 7878 reachable (forward
-both on the router behind NAT; without UDP, media falls back to the WebSocket with more
-latency). PostgreSQL and Rust are installed by the script; a release build needs ~2 GB
-of memory (the script adds swap on small hosts).
+Requirements: Debian/Ubuntu with systemd, root, **PostgreSQL ≥ 15**, TCP **and** UDP 7878
+reachable (forward both on the router behind NAT; without UDP, media falls back to the
+WebSocket with more latency). PostgreSQL and Rust are installed by the script; Ubuntu
+22.04's default PostgreSQL 14 needs the official PostgreSQL APT repository first, not a
+blind cluster upgrade. A release build needs ~2 GB of memory (the script adds swap on small hosts).
 
 1. Certificates once (DEPLOY-TLS §1): `gen-cert` → copy `server.pem`, `server.key` and
    the public `ca.pem` into `server/tls/` next to `install-server.sh` (never `ca.key`).
@@ -133,13 +136,15 @@ environment variable; `turbo-pancake-app-server --help` lists them.
 | `TURBO_PANCAKE_MEDIA_PROCESS` | off (`install-server.sh` sets `true`) | run the media SFU as a worker process of the server (`sfu-worker`), restarted if it fails: a fault in the media code ends calls for a few seconds, not the server. `GET /v1/media-stats` → `worker_starts` above 1 means it was restarted — look for the reason in the log |
 | `TURBO_PANCAKE_MAX_HIGH_EGRESS_MBPS` | unlimited | budget for watched full-quality shares (spec §5.3); set it below the measured uplink minus voice and previews |
 | `TURBO_PANCAKE_UPDATE_DIR` | installer: `/var/lib/turbo-pancake/update` | signed client updates (section 5) |
+| `TURBO_PANCAKE_ATTACHMENTS_DIR` | unset (files disabled) | e.g. `/var/lib/turbo-pancake/uploads`; existing parent must be writable by the service; 25 MiB/file and 10 GiB total by default |
+| `TURBO_PANCAKE_ATTACHMENT_MAX_MIB` / `_QUOTA_MIB` | 25 / 10240 | streamed file size / total stored bytes; `413` above either; back up the contents separately from PostgreSQL |
 | `TURBO_PANCAKE_ANONYMOUS_CALLS` | only on loopback | keep off on a public server |
 | `TURBO_PANCAKE_LOG_JSON` | installer: true | JSON lines for journald |
 | `TURBO_PANCAKE_INSECURE_ALLOW_PLAINTEXT` | off | LAN trials only; never on a public address |
 | `TURBO_PANCAKE_LOAD_TEST_LIMITS` | off | refused off loopback; load tools only |
 
 Fixed limits (code): API request bodies up to `MAX_API_BODY_BYTES` (`413` beyond) and
-bounded WebSocket frames (`docs/API.md`), request header read timeout 10 s, handler timeout 30 s (`503 request timed out`), database
+bounded WebSocket frames (`docs/API.md`), request header read timeout 10 s, handler timeout 30 s (uploads: 300 s) (`503 request timed out`), database
 acquire timeout 3 s and SQLSTATE 53/57P/08 → `503` + `Retry-After`, start-up wait for
 the database 120 s, rate limits for registration and login (per address) and for
 username lookup, conversation creation and message writes (per account). The unit sets `KillSignal=SIGTERM`,

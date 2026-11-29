@@ -8,6 +8,7 @@
 //! PostgreSQL, events and presence over the same WebSocket (`events`).
 
 pub mod api;
+pub mod attachments;
 pub mod auth;
 pub mod calls;
 pub mod chat;
@@ -67,6 +68,10 @@ pub struct Config {
     pub media_worker: Option<Vec<String>>,
     /// PostgreSQL URL of the messenger; `None` = calls only, messenger API answers 503.
     pub database_url: Option<String>,
+    /// File storage; `None` disables uploads without affecting text and calls.
+    pub attachment_dir: Option<std::path::PathBuf>,
+    pub attachment_max_bytes: u64,
+    pub attachment_quota_bytes: u64,
     /// Database connections in the pool.
     pub database_pool: u32,
     /// `Hello` without a token may join rooms (development: loopback servers, S1–S4
@@ -111,6 +116,9 @@ impl Default for Config {
             max_high_egress_kbps: None,
             media_worker: None,
             database_url: None,
+            attachment_dir: None,
+            attachment_max_bytes: 25 * 1024 * 1024,
+            attachment_quota_bytes: 10 * 1024 * 1024 * 1024,
             database_pool: 16,
             anonymous_calls: true,
             limits: ratelimit::Limits::default(),
@@ -139,6 +147,7 @@ pub struct AppState {
     pub lan_ip: Option<IpAddr>,
     /// Messenger database (`None` = messenger disabled).
     pub db: Option<sqlx::PgPool>,
+    pub attachments: Option<Arc<attachments::Store>>,
     pub registry: Arc<events::Registry>,
     pub limiters: Arc<ratelimit::Limiters>,
     pub calls: Arc<tokio::sync::Mutex<calls::Book>>,
@@ -163,6 +172,13 @@ impl AppState {
             config.hash_queue,
             Duration::from_secs(10),
         ));
+        let attachments = config.attachment_dir.clone().map(|root| {
+            Arc::new(attachments::Store::new(
+                root,
+                config.attachment_max_bytes,
+                config.attachment_quota_bytes,
+            ))
+        });
         Self {
             updates,
             hasher,
@@ -174,6 +190,7 @@ impl AppState {
             sfu: None,
             lan_ip: None,
             db: None,
+            attachments,
             registry: Arc::new(events::Registry::default()),
             limiters,
             calls: Arc::new(tokio::sync::Mutex::new(calls::Book::default())),
@@ -294,8 +311,41 @@ fn start_media_worker(command: &[String], cfg: &SfuConfig) -> std::io::Result<Re
     })
 }
 
-/// Schema migrations (`migrations/`), embedded in the binary.
-pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+/// Schema migrations (`migrations/`), embedded in the binary without the SQLx macro's SQLite graph.
+pub static MIGRATOR: std::sync::LazyLock<sqlx::migrate::Migrator> =
+    std::sync::LazyLock::new(|| {
+        use sqlx::migrate::{Migration, MigrationType, Migrator};
+        use std::borrow::Cow;
+        let migration = |version, description, sql: &'static str| {
+            Migration::new(
+                version,
+                Cow::Borrowed(description),
+                MigrationType::Simple,
+                Cow::Borrowed(sql),
+                false,
+            )
+        };
+        Migrator {
+            migrations: Cow::Owned(vec![
+                migration(
+                    1,
+                    "accounts and messages",
+                    include_str!("../../../migrations/0001_accounts_and_messages.sql"),
+                ),
+                migration(
+                    2,
+                    "membership revision",
+                    include_str!("../../../migrations/0002_membership_revision.sql"),
+                ),
+                migration(
+                    3,
+                    "attachments",
+                    include_str!("../../../migrations/0003_attachments.sql"),
+                ),
+            ]),
+            ..Migrator::DEFAULT
+        }
+    });
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -345,6 +395,11 @@ pub fn router(state: AppState) -> Router {
             axum::routing::patch(chat::edit_message).delete(chat::delete_message),
         )
         .route("/v1/conversations/{id}/read", post(chat::mark_read))
+        .route(
+            "/v1/conversations/{id}/attachments",
+            put(attachments::upload),
+        )
+        .route("/v1/attachments/{id}", get(attachments::download))
         .layer(axum::middleware::from_fn_with_state(
             state.config.request_timeout,
             limits::request_timeout,
@@ -440,6 +495,10 @@ pub async fn serve(
         .await
         .map_err(|e| std::io::Error::other(format!("messenger database: {e}")))?
         .with_media(local.ip(), local.port());
+    if let Some(store) = &state.attachments {
+        store.prepare()?;
+    }
+    attachments::cleanup(state.clone());
     let sfu = state.sfu.clone();
     calls::supervise(state.clone());
     let stop_connections = state.shutdown_tx.clone();
@@ -486,4 +545,29 @@ pub async fn serve(
         sfu.stop();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod migration_tests {
+    #[tokio::test]
+    async fn embedded_migrations_match_the_sql_files() {
+        let disk = sqlx::migrate::Migrator::new(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations"
+        )))
+        .await
+        .expect("migration directory");
+        assert_eq!(disk.migrations.len(), super::MIGRATOR.migrations.len());
+        for (actual, expected) in disk
+            .migrations
+            .iter()
+            .zip(super::MIGRATOR.migrations.iter())
+        {
+            assert_eq!(actual.version, expected.version);
+            assert_eq!(actual.description, expected.description);
+            assert_eq!(actual.sql, expected.sql);
+            assert_eq!(actual.checksum, expected.checksum);
+            assert_eq!(actual.no_tx, expected.no_tx);
+        }
+    }
 }

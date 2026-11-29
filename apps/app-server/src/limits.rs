@@ -25,6 +25,11 @@ use crate::api::{ApiError, Code};
 
 pub async fn request_timeout(State(limit): State<Duration>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
+    let limit = if req.method() == axum::http::Method::PUT && path.ends_with("/attachments") {
+        limit.max(Duration::from_secs(300))
+    } else {
+        limit
+    };
     match tokio::time::timeout(limit, next.run(req)).await {
         Ok(resp) => resp,
         Err(_) => {

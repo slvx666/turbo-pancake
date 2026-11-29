@@ -30,7 +30,11 @@ turbo-pancake-messenger-client = { path = "../../crates/messenger-client" }
 turbo-pancake-tls.workspace = true
 turbo-pancake-update.workspace = true
 reqwest.workspace = true
+rfd = { version = "0.16", default-features = false }
+arboard = "3.7"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 prost.workspace = true
+uuid.workspace = true
 time = { workspace = true, features = ["local-offset"] }
 futures-util.workspace = true
 tokio.workspace = true

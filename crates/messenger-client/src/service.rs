@@ -2,6 +2,7 @@
 //! events, reconnects with backoff, and turns UI commands into API calls. The UI never
 //! waits on it: commands go in through a channel, views come back through a callback.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -102,6 +103,19 @@ pub enum Command {
         body: String,
         reply_to_id: String,
     },
+    SendFile {
+        conversation_id: String,
+        path: PathBuf,
+        body: String,
+        reply_to_id: String,
+    },
+    LoadOlder {
+        conversation_id: String,
+    },
+    FetchAttachment {
+        attachment: v1::Attachment,
+        save_as: Option<PathBuf>,
+    },
     Edit {
         conversation_id: String,
         message_id: String,
@@ -174,6 +188,19 @@ pub enum Update {
     },
     /// A command failed (shown to the user; never contains secrets).
     Error(String),
+    History {
+        conversation_id: String,
+        has_more: bool,
+    },
+    AttachmentReady {
+        id: String,
+        path: PathBuf,
+    },
+    Downloaded {
+        id: String,
+        path: PathBuf,
+        image: bool,
+    },
     /// A live new message from someone else (not from this account, not an edit or a
     /// deletion, not loaded by a resync): the cue for notifications and sounds. Sent
     /// after the views it changed.
@@ -247,6 +274,8 @@ struct Worker {
     next_ping: Instant,
     next_connect: Instant,
     backoff: Duration,
+    history_limits: HashMap<String, u32>,
+    fetching: HashSet<String>,
 }
 
 impl Worker {
@@ -260,6 +289,8 @@ impl Worker {
             next_ping: Instant::now(),
             next_connect: Instant::now(),
             backoff: MIN_BACKOFF,
+            history_limits: HashMap::new(),
+            fetching: HashSet::new(),
         }
     }
 
@@ -349,7 +380,12 @@ impl Worker {
 
     fn push_messages(&self, conv: &str) {
         let Some(engine) = &self.engine else { return };
-        match engine.message_views(conv, self.cfg.view_limit) {
+        let limit = self
+            .history_limits
+            .get(conv)
+            .copied()
+            .unwrap_or(self.cfg.view_limit);
+        match engine.message_views(conv, limit) {
             Ok(messages) => self.emit(Update::Messages {
                 conversation_id: conv.to_owned(),
                 messages,
@@ -380,6 +416,79 @@ impl Worker {
                 true
             }
         }
+    }
+
+    async fn load_older(&mut self, conv: &str) -> Result<(Changes, bool), Error> {
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or_else(|| Error::Invalid("sign in first".into()))?;
+        let limit = self
+            .history_limits
+            .get(conv)
+            .copied()
+            .unwrap_or(self.cfg.view_limit);
+        let before = engine
+            .cache
+            .messages(conv, None, limit)?
+            .first()
+            .map(|m| m.server_sequence);
+        let Some(before) = before else {
+            return Ok((Changes::default(), false));
+        };
+        let page = engine.api.history(conv, before, 50).await?;
+        let loaded = page.messages.len() as u32;
+        for m in &page.messages {
+            engine.cache.apply_message(m)?;
+        }
+        *self
+            .history_limits
+            .entry(conv.into())
+            .or_insert(self.cfg.view_limit) += loaded;
+        let mut changes = Changes::default();
+        if loaded > 0 {
+            changes.list = true;
+            changes.conversations.insert(conv.into());
+        }
+        Ok((changes, page.has_more))
+    }
+
+    fn attachment_dir(&self, user_id: &str) -> PathBuf {
+        self.cfg
+            .cache_dir
+            .as_ref()
+            .map(|p| p.join(server_key(&self.cfg.server)).join(user_id))
+            .unwrap_or_else(|| std::env::temp_dir().join("turbo-pancake-files"))
+            .join("attachments")
+    }
+
+    async fn fetch_attachment(&mut self, attachment: v1::Attachment, save_as: Option<PathBuf>) {
+        if !self.fetching.insert(attachment.attachment_id.clone()) {
+            return;
+        }
+        let result = match self.engine.as_ref() {
+            Some(engine) => {
+                let path = save_as.clone().unwrap_or_else(|| {
+                    self.attachment_dir(&engine.me.user_id)
+                        .join(&attachment.attachment_id)
+                });
+                engine.api.download_attachment(&attachment, &path).await
+            }
+            None => Err(ApiError::Invalid("sign in first".into())),
+        };
+        match result {
+            Ok(path) if save_as.is_some() => self.emit(Update::Downloaded {
+                id: attachment.attachment_id.clone(),
+                path,
+                image: attachment.image,
+            }),
+            Ok(path) => self.emit(Update::AttachmentReady {
+                id: attachment.attachment_id.clone(),
+                path,
+            }),
+            Err(e) => self.emit(Update::Error(format!("file transfer failed: {e}"))),
+        }
+        self.fetching.remove(&attachment.attachment_id);
     }
 
     fn open_cache(&self, user_id: &str) -> Cache {
@@ -422,9 +531,15 @@ impl Worker {
     /// the history must not stay readable on this computer).
     fn sign_out(&mut self, reason: &str, wipe: bool) {
         self.ws = None;
+        self.history_limits.clear();
+        self.fetching.clear();
         if let Some(engine) = self.engine.take() {
+            let files = self.attachment_dir(&engine.me.user_id);
             let path = engine.cache.path().map(|p| p.to_owned());
             drop(engine);
+            if wipe {
+                let _ = std::fs::remove_dir_all(files);
+            }
             if let (true, Some(p)) = (wipe, path) {
                 for ext in ["sqlite3", "sqlite3-wal", "sqlite3-shm"] {
                     let _ = std::fs::remove_file(p.with_extension(ext));
@@ -542,12 +657,33 @@ impl Worker {
                 let r = self.engine.as_mut().unwrap().refresh_calls().await;
                 self.settle(r);
             }
+            Command::LoadOlder { conversation_id } => {
+                match self.load_older(&conversation_id).await {
+                    Ok((changes, has_more)) => {
+                        self.emit(Update::History {
+                            conversation_id,
+                            has_more,
+                        });
+                        self.settle(Ok(changes));
+                    }
+                    Err(e) => {
+                        self.settle(Err(e));
+                    }
+                }
+            }
+            Command::FetchAttachment {
+                attachment,
+                save_as,
+            } => {
+                self.fetch_attachment(attachment, save_as).await;
+            }
             other => {
+                let flush = self.ws.is_some();
                 let Some(engine) = self.engine.as_mut() else {
                     self.emit(Update::Error("sign in first".into()));
                     return;
                 };
-                let r = Self::engine_command(engine, other).await;
+                let r = Self::engine_command(engine, other, flush).await;
                 if let Ok((Some(conv), _)) = &r {
                     self.emit(Update::Opened {
                         conversation_id: conv.clone(),
@@ -562,6 +698,7 @@ impl Worker {
     async fn engine_command(
         engine: &mut Engine,
         cmd: Command,
+        flush: bool,
     ) -> Result<(Option<String>, Changes), Error> {
         let mut ch = Changes::default();
         let conv_changed = |id: &str| Changes {
@@ -636,7 +773,21 @@ impl Worker {
             } => {
                 engine.queue_send(&conversation_id, &body, &reply_to_id)?;
                 ch.merge(conv_changed(&conversation_id));
-                ch.merge(engine.flush_pending().await?);
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
+            }
+            Command::SendFile {
+                conversation_id,
+                path,
+                body,
+                reply_to_id,
+            } => {
+                engine.queue_file(&conversation_id, &body, &reply_to_id, &path)?;
+                ch.merge(conv_changed(&conversation_id));
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
             }
             Command::Edit {
                 conversation_id,
@@ -645,7 +796,9 @@ impl Worker {
             } => {
                 engine.queue_edit(&conversation_id, &message_id, &body)?;
                 ch.merge(conv_changed(&conversation_id));
-                ch.merge(engine.flush_pending().await?);
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
             }
             Command::Delete {
                 conversation_id,
@@ -653,12 +806,16 @@ impl Worker {
             } => {
                 engine.queue_delete(&conversation_id, &message_id)?;
                 ch.merge(conv_changed(&conversation_id));
-                ch.merge(engine.flush_pending().await?);
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
             }
             Command::Retry { nonce } => {
                 engine.retry(&nonce)?;
                 ch.list = true;
-                ch.merge(engine.flush_pending().await?);
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
             }
             Command::Discard { nonce } => {
                 engine.discard(&nonce)?;
@@ -685,7 +842,9 @@ impl Worker {
             Command::StartCall { .. }
             | Command::JoinCall { .. }
             | Command::LeaveCall { .. }
-            | Command::DeclineCall { .. } => unreachable!("handled by worker"),
+            | Command::DeclineCall { .. }
+            | Command::LoadOlder { .. }
+            | Command::FetchAttachment { .. } => unreachable!("handled by worker"),
         }
         Ok((None, ch))
     }
@@ -844,7 +1003,17 @@ fn incoming(engine: &Engine, body: &S) -> Option<IncomingMessage> {
         conversation_id: m.conversation_id.clone(),
         message_id: m.message_id.clone(),
         author_name: m.author_display_name.clone(),
-        body: m.body.clone(),
+        body: if m.body.is_empty() {
+            m.attachment.as_ref().map_or("Файл".into(), |a| {
+                if a.image {
+                    "Фото".into()
+                } else {
+                    "Файл".into()
+                }
+            })
+        } else {
+            m.body.clone()
+        },
     })
 }
 

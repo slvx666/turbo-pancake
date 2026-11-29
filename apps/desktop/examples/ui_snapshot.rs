@@ -75,6 +75,7 @@ enum Scene {
     SettingsLook,
     SettingsAlerts,
     SettingsVoice,
+    SettingsAccount,
 }
 
 impl Scene {
@@ -91,8 +92,9 @@ impl Scene {
             Scene::CallSettings => "call-voice-panel",
             Scene::Incoming => "incoming",
             Scene::SettingsLook => "settings-appearance",
-            Scene::SettingsAlerts => "settings-notifications",
+            Scene::SettingsAlerts => "settings-general",
             Scene::SettingsVoice => "settings-voice",
+            Scene::SettingsAccount => "settings-account",
         }
     }
 }
@@ -118,6 +120,7 @@ fn message(
         state,
         server_sequence: 1,
         pending_nonce: String::new(),
+        attachment: None,
     }
 }
 
@@ -208,6 +211,14 @@ fn direct_messages() -> Vec<MessageView> {
         deleted: false,
     });
     list[9].server_sequence = 0;
+    list[2].attachment = Some(turbo_pancake_protocol::v1::Attachment {
+        attachment_id: "file-1".into(),
+        file_name: "Макет интерфейса.pdf".into(),
+        content_type: "application/octet-stream".into(),
+        size_bytes: 2_400_000,
+        sha256: String::new(),
+        image: false,
+    });
     list
 }
 
@@ -268,6 +279,14 @@ fn group_messages() -> Vec<MessageView> {
         deleted: false,
     });
     list[5].server_sequence = 0;
+    list[0].attachment = Some(turbo_pancake_protocol::v1::Attachment {
+        attachment_id: "image-1".into(),
+        file_name: "Макет.png".into(),
+        content_type: "image/png".into(),
+        size_bytes: 1_200_000,
+        sha256: String::new(),
+        image: true,
+    });
     list
 }
 
@@ -293,6 +312,24 @@ fn rows(list: &[MessageView]) -> ModelRc<MessageRow> {
             avatar: r.avatar,
             clock: r.clock.into(),
             day: r.day.into(),
+            attachment_id: r
+                .attachment
+                .as_ref()
+                .map_or("".into(), |a| a.attachment_id.clone().into()),
+            attachment_name: r
+                .attachment
+                .as_ref()
+                .map_or("".into(), |a| a.file_name.clone().into()),
+            attachment_size: r.attachment.as_ref().map_or("".into(), |a| {
+                format!("{:.1} МБ", a.size_bytes as f64 / 1048576.0).into()
+            }),
+            attachment_is_image: r.attachment.as_ref().is_some_and(|a| a.image),
+            attachment_image: if r.attachment.as_ref().is_some_and(|a| a.image) {
+                fake_screen(320, 180)
+            } else {
+                Image::default()
+            },
+            attachment_image_ready: r.attachment.as_ref().is_some_and(|a| a.image),
         })
         .collect();
     ModelRc::new(VecModel::from(rows))
@@ -560,7 +597,11 @@ fn fill(ui: &MainWindow, scene: Scene) {
         | Scene::CallMuted
         | Scene::CallShares
         | Scene::CallSettings => {
-            ui.set_voice_selected(true);
+            ui.set_voice_selected(false);
+            ui.set_current_conversation("c-team".into());
+            ui.set_chat_title("Команда проекта".into());
+            ui.set_chat_group(true);
+            ui.set_messages(rows(&group_messages()));
             ui.set_in_room(true);
             ui.set_has_participation(true);
             ui.set_call_stats("RTT 38 мс · потери 0,1 % · джиттер 4 мс · 64 кбит/с".into());
@@ -577,7 +618,8 @@ fn fill(ui: &MainWindow, scene: Scene) {
             ui.set_voice_activation(true);
             ui.set_self_speaking(scene == Scene::CallSettings);
             if scene == Scene::CallSettings {
-                ui.set_voice_panel_open(true);
+                ui.set_app_settings_open(true);
+                ui.set_settings_section(1);
             }
             if scene == Scene::CallShares {
                 let shares = vec![
@@ -610,7 +652,10 @@ fn fill(ui: &MainWindow, scene: Scene) {
                 ui.set_sharing(true);
             }
         }
-        Scene::SettingsLook | Scene::SettingsAlerts | Scene::SettingsVoice => {
+        Scene::SettingsLook
+        | Scene::SettingsAlerts
+        | Scene::SettingsVoice
+        | Scene::SettingsAccount => {
             ui.set_current_conversation("c-bob".into());
             ui.set_chat_title("Борис".into());
             ui.set_chat_username("bob".into());
@@ -620,8 +665,9 @@ fn fill(ui: &MainWindow, scene: Scene) {
             ui.set_app_settings_open(true);
             ui.set_settings_section(match scene {
                 Scene::SettingsLook => 0,
-                Scene::SettingsAlerts => 1,
-                _ => 2,
+                Scene::SettingsAlerts => 0,
+                Scene::SettingsAccount => 2,
+                _ => 1,
             });
         }
         Scene::SignIn | Scene::Empty => {}
@@ -649,6 +695,7 @@ fn render(
     ui.invoke_apply_theme(dark);
     fill(&ui, scene);
     ui.show()?;
+    ui.window().set_size(PhysicalSize::new(pw, ph));
     advance(600);
     if let Some((x, y)) = pointer {
         window.dispatch_event(WindowEvent::PointerMoved {
@@ -730,6 +777,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Scene::SettingsLook, None),
         (Scene::SettingsAlerts, None),
         (Scene::SettingsVoice, None),
+        (Scene::SettingsAccount, None),
     ];
     for (scene, pointer) in scenes {
         for dark in [true, false] {

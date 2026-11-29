@@ -200,6 +200,7 @@ impl Api {
                 client_nonce: nonce.into(),
                 body: body.into(),
                 reply_to_id: String::new(),
+                attachment_id: String::new(),
             }),
         )
         .await
@@ -1581,6 +1582,7 @@ async fn direct_messages_receipts_edit_delete() {
                     client_nonce: "nonce-1".into(),
                     body: "привет 👋".into(),
                     reply_to_id: String::new(),
+                    attachment_id: String::new(),
                 }
                 .encode_to_vec(),
             ),
@@ -1609,6 +1611,7 @@ async fn direct_messages_receipts_edit_delete() {
                 client_nonce: "b-1".into(),
                 body: "hi!".into(),
                 reply_to_id: m1.message_id.clone(),
+                attachment_id: String::new(),
             }),
         )
         .await

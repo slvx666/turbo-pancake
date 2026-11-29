@@ -100,6 +100,7 @@ pub const MAX_GROUP_TITLE_CHARS: usize = 100;
 /// Largest HTTP API request body.
 pub const MAX_API_BODY_BYTES: usize = 64 * 1024;
 /// Page sizes of `/messages` and `/changes`.
+pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_HISTORY_PAGE: u32 = 100;
 pub const MAX_CHANGES_PAGE: u32 = 500;
 /// Content type of API bodies.

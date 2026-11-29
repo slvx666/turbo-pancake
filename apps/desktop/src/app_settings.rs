@@ -24,6 +24,13 @@ pub struct AppSettings {
     pub sounds: bool,
     /// Volume of the UI sounds, percent (0–100).
     pub sound_volume: u8,
+    pub input_device: String,
+    pub output_device: String,
+    pub remote_volume: u8,
+    pub voice_activation: bool,
+    pub vad_threshold: i32,
+    pub noise_suppression: bool,
+    pub echo_cancellation: bool,
 }
 
 impl Default for AppSettings {
@@ -36,6 +43,13 @@ impl Default for AppSettings {
             notifications: true,
             sounds: true,
             sound_volume: 70,
+            input_device: String::new(),
+            output_device: String::new(),
+            remote_volume: 100,
+            voice_activation: false,
+            vad_threshold: -45,
+            noise_suppression: true,
+            echo_cancellation: true,
         }
     }
 }
@@ -46,6 +60,14 @@ fn parse_bool(v: &str) -> Option<bool> {
         "false" | "0" | "off" => Some(false),
         _ => None,
     }
+}
+
+fn device_id(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .take(1024)
+        .collect()
 }
 
 impl AppSettings {
@@ -68,6 +90,27 @@ impl AppSettings {
                 "tray_hint_shown" => s.tray_hint_shown = value.unwrap_or(s.tray_hint_shown),
                 "notifications" => s.notifications = value.unwrap_or(s.notifications),
                 "sounds" => s.sounds = value.unwrap_or(s.sounds),
+                "input_device" => s.input_device = device_id(raw),
+                "output_device" => s.output_device = device_id(raw),
+                "remote_volume" => {
+                    if let Ok(v) = raw.parse::<u16>() {
+                        s.remote_volume = v.min(200) as u8;
+                    }
+                }
+                "voice_activation" => {
+                    s.voice_activation = value.unwrap_or(s.voice_activation);
+                }
+                "vad_threshold" => {
+                    if let Ok(v) = raw.parse::<i32>() {
+                        s.vad_threshold = v.clamp(-60, 0);
+                    }
+                }
+                "noise_suppression" => {
+                    s.noise_suppression = value.unwrap_or(s.noise_suppression);
+                }
+                "echo_cancellation" => {
+                    s.echo_cancellation = value.unwrap_or(s.echo_cancellation);
+                }
                 "sound_volume" => {
                     if let Ok(v) = raw.parse::<u32>() {
                         s.sound_volume = v.min(100) as u8;
@@ -82,14 +125,23 @@ impl AppSettings {
     pub fn to_text(&self) -> String {
         format!(
             "# turbo-pancake settings\nclose_to_tray={}\ndark_theme={}\nui_scale={}\n\
-             tray_hint_shown={}\nnotifications={}\nsounds={}\nsound_volume={}\n",
+             tray_hint_shown={}\nnotifications={}\nsounds={}\nsound_volume={}\n\
+             input_device={}\noutput_device={}\nremote_volume={}\nvoice_activation={}\n\
+             vad_threshold={}\nnoise_suppression={}\necho_cancellation={}\n",
             self.close_to_tray,
             self.dark_theme,
             self.ui_scale,
             self.tray_hint_shown,
             self.notifications,
             self.sounds,
-            self.sound_volume
+            self.sound_volume,
+            device_id(&self.input_device),
+            device_id(&self.output_device),
+            self.remote_volume,
+            self.voice_activation,
+            self.vad_threshold,
+            self.noise_suppression,
+            self.echo_cancellation,
         )
     }
 
@@ -135,6 +187,13 @@ mod tests {
             notifications: false,
             sounds: false,
             sound_volume: 35,
+            input_device: "microphone=1".into(),
+            output_device: "speakers=2".into(),
+            remote_volume: 140,
+            voice_activation: true,
+            vad_threshold: -38,
+            noise_suppression: false,
+            echo_cancellation: false,
         };
         assert_eq!(AppSettings::parse(&s.to_text()), s);
         assert_eq!(AppSettings::parse(""), AppSettings::default());
@@ -149,6 +208,13 @@ mod tests {
         assert_eq!(AppSettings::parse("sound_volume=400").sound_volume, 100);
         assert_eq!(AppSettings::parse("sound_volume=-3").sound_volume, 70);
         assert!(!AppSettings::parse("sounds=off").sounds);
+        let s = AppSettings::default();
+        assert!(s.input_device.is_empty() && s.output_device.is_empty());
+        assert!(s.noise_suppression && s.echo_cancellation);
+        assert_eq!(s.remote_volume, 100);
+        assert_eq!(s.vad_threshold, -45);
+        assert_eq!(AppSettings::parse("remote_volume=900").remote_volume, 200);
+        assert_eq!(AppSettings::parse("vad_threshold=-100").vad_threshold, -60);
     }
 
     #[test]

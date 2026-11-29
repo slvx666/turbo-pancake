@@ -32,6 +32,10 @@ uuid.workspace = true
 time.workspace = true
 argon2.workspace = true
 base64.workspace = true
+sha2 = "0.10"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+tokio-util = { version = "0.7", features = ["io"] }
 aws-lc-rs.workspace = true
 prost.workspace = true
 turbo-pancake-tls.workspace = true

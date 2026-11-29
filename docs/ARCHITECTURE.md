@@ -29,6 +29,7 @@ turbo-pancake/
 │  ├─ update/                 signed manifest, staged install, rollback (ADR 0016)
 │  ├─ setup/                  install layout, shortcuts, uninstall entry
 │  ├─ win-icon/               `.ico` → `.res` in build scripts
+│  ├─ pg-sqlx/                PostgreSQL-only SQLx facade, no SQLite native driver
 │  └─ pg-test/                throw-away PostgreSQL cluster for tests
 ├─ proto/turbo_pancake/v1/    protobuf schemas (source of truth for the wire format)
 ├─ migrations/                PostgreSQL schema (SQLx)

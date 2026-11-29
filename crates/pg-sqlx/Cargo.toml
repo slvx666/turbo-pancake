@@ -1,0 +1,19 @@
+[package]
+name = "turbo-pancake-pg-sqlx"
+description = "PostgreSQL-only SQLx facade used by the app server; no SQLite native driver."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sqlx"
+
+[dependencies]
+sqlx-core = { version = "0.8.6", default-features = false, features = ["_rt-tokio", "migrate", "uuid", "time"] }
+sqlx-postgres = { version = "0.8.6", default-features = false, features = ["migrate", "uuid", "time"] }
+# No sqlx-macros: its optional SQLite driver would still pin a second native SQLite.
+
+[lints]
+workspace = true

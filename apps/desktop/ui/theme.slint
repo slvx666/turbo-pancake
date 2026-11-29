@@ -6,14 +6,14 @@ export global Theme {
     in-out property <bool> dark: true;
 
     // Surfaces, from the deepest to the raised ones.
-    out property <color> bg-base: dark ? #16171b : #e3e5e9;
-    out property <color> bg-sidebar: dark ? #1d1e23 : #eff0f3;
-    out property <color> bg-content: dark ? #25262c : #ffffff;
-    out property <color> bg-elevated: dark ? #2e3037 : #ffffff;
-    out property <color> bg-input: dark ? #1a1b20 : #ebedf0;
-    out property <color> bg-floating: dark ? #0d0e11 : #1f2026;
-    out property <color> bg-stage: dark ? #121317 : #e9ebef;
-    out property <color> bg-tile: dark ? #24262c : #ffffff;
+    out property <color> bg-base: dark ? #111214 : #f5f5f3;
+    out property <color> bg-sidebar: dark ? #17191c : #eceeef;
+    out property <color> bg-content: dark ? #111214 : #f5f5f3;
+    out property <color> bg-elevated: dark ? #1e2125 : #ffffff;
+    out property <color> bg-input: dark ? #1e2125 : #ffffff;
+    out property <color> bg-floating: dark ? #25292f : #1f2026;
+    out property <color> bg-stage: dark ? #111214 : #eceeef;
+    out property <color> bg-tile: dark ? #1e2125 : #ffffff;
     // Overlays: work on any surface.
     out property <color> hover: dark ? #ffffff0d : #0000000b;
     out property <color> pressed: dark ? #ffffff17 : #00000014;
@@ -22,32 +22,32 @@ export global Theme {
     out property <color> backdrop: dark ? #000000b3 : #0b0c0f8c;
 
     // Text levels.
-    out property <color> text-strong: dark ? #f3f4f6 : #121317;
-    out property <color> text-normal: dark ? #d7d9de : #2b2d33;
-    out property <color> text-muted: dark ? #9b9ea8 : #5d6069;
-    out property <color> text-faint: dark ? #6d707b : #8b8e97;
-    out property <color> text-on-accent: #ffffff;
+    out property <color> text-strong: dark ? #f2f4f7 : #1e2227;
+    out property <color> text-normal: dark ? #d7dbe0 : #30353b;
+    out property <color> text-muted: dark ? #a3a9b2 : #626974;
+    out property <color> text-faint: dark ? #777f8a : #777e86;
+    out property <color> text-on-accent: dark ? #1b1308 : #ffffff;
 
-    // Accent (the icon's coral) and states.
-    out property <color> accent: #e8603c;
-    out property <color> accent-hover: #d4532f;
-    out property <color> accent-pressed: #bd4726;
-    out property <color> accent-soft: dark ? #e8603c2e : #e8603c1f;
-    out property <color> accent-text: dark ? #ff8f6b : #c2461f;
-    out property <color> success: #2ea866;
-    out property <color> success-hover: #258c55;
-    out property <color> success-text: dark ? #4fd18a : #1d7f49;
-    out property <color> warning: #d9930d;
-    out property <color> danger: #e5484d;
-    out property <color> danger-hover: #c93a3f;
-    out property <color> danger-text: dark ? #ff6b70 : #c62f35;
-    out property <color> danger-soft: dark ? #e5484d26 : #e5484d1a;
+    // One warm accent; green and red only communicate state.
+    out property <color> accent: dark ? #f29a38 : #a8520a;
+    out property <color> accent-hover: dark ? #f3aa5c : #944709;
+    out property <color> accent-pressed: dark ? #d9892f : #853c07;
+    out property <color> accent-soft: dark ? #f29a381c : #a8520a14;
+    out property <color> accent-text: dark ? #f2ac5c : #9b4a08;
+    out property <color> success: dark ? #63b68a : #2f7d52;
+    out property <color> success-hover: dark ? #529c74 : #286b46;
+    out property <color> success-text: dark ? #78c69b : #2f7d52;
+    out property <color> warning: dark ? #d8a44e : #916311;
+    out property <color> danger: dark ? #c45454 : #b93c3c;
+    out property <color> danger-hover: dark ? #d26262 : #a43232;
+    out property <color> danger-text: dark ? #e98585 : #b93c3c;
+    out property <color> danger-soft: dark ? #e365651c : #b93c3c14;
     out property <color> offline: dark ? #80838d : #8b8e97;
 
     // Lines and depth (the software renderer draws no blur: shadows are layered rims).
-    out property <color> separator: dark ? #ffffff0f : #0000001a;
-    out property <color> border: dark ? #ffffff14 : #0000001f;
-    out property <color> border-strong: dark ? #ffffff24 : #00000033;
+    out property <color> separator: dark ? #2b2f35 : #d9dde1;
+    out property <color> border: dark ? #2b2f35 : #d9dde1;
+    out property <color> border-strong: dark ? #414750 : #b8bec5;
     out property <color> shadow: dark ? #00000066 : #0000001f;
     out property <color> toggle-off: dark ? #4a4d57 : #c4c7ce;
 
@@ -75,16 +75,8 @@ export global Theme {
     out property <duration> fast: 120ms;
     out property <duration> normal: 180ms;
 
-    // Avatar palette: the index comes from Rust (`chat::avatar_index`, 8 colours).
     public pure function avatar(i: int) -> color {
-        if i == 1 { return #3d7be0; }
-        if i == 2 { return #8a57d6; }
-        if i == 3 { return #23966a; }
-        if i == 4 { return #c97a1c; }
-        if i == 5 { return #d24f7c; }
-        if i == 6 { return #1990a8; }
-        if i == 7 { return #5865d0; }
-        return #d65a35;
+        return dark ? #3b4047 : #d9dde1;
     }
 }
 
@@ -140,6 +132,7 @@ export global Icons {
     out property <string> crown: "M4 17.5L3 7.5l5 4 4-6.5 4 6.5 5-4-1 10z M4 20.5h16";
     out property <string> download: "M12 4v11 M7 10.5l5 5 5-5 M4.5 19.5h15";
     out property <string> power: "M12 3.5v8 M7 6.5a7.5 7.5 0 1 0 10 0";
+    out property <string> paperclip: "M8 12.5l7.8-7.8a4 4 0 0 1 5.7 5.7l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2 M8 16.5l8.5-8.5a2 2 0 0 1 2.8 2.8l-8.5 8.5a2 2 0 0 1-2.8-2.8l7.8-7.8";
     out property <string> speaker: "M4 9.5h3.5L12 5.5v13l-4.5-4H4z M15.5 9a4 4 0 0 1 0 6";
 }
 
@@ -226,7 +219,7 @@ export component AppButton inherits Rectangle {
     property <color> base: root.kind == ButtonKind.primary ? Theme.accent
         : root.kind == ButtonKind.danger ? Theme.danger
         : root.kind == ButtonKind.success ? Theme.success
-        : root.kind == ButtonKind.secondary ? (Theme.dark ? #3a3c44 : #e3e5e9)
+        : root.kind == ButtonKind.secondary ? (Theme.dark ? #272b31 : #e3e5e9)
         : transparent;
     property <color> hover-bg: root.kind == ButtonKind.primary ? Theme.accent-hover
         : root.kind == ButtonKind.danger ? Theme.danger-hover
@@ -672,7 +665,7 @@ export component Avatar inherits Rectangle {
         background: Theme.avatar(root.color-index);
         if !root.group || root.size < 28px: Text {
             text: root.initials;
-            color: #ffffff;
+            color: Theme.text-strong;
             font-size: root.size * (root.initials.character-count > 1 ? 0.36 : 0.42);
             font-weight: 700;
             horizontal-alignment: center;
@@ -681,7 +674,7 @@ export component Avatar inherits Rectangle {
         if root.group && root.size >= 28px: Icon {
             icon: Icons.users;
             size: root.size * 0.55;
-            tint: #ffffff;
+            tint: Theme.text-muted;
             stroke: max(1.5px, root.size * 0.06);
         }
     }

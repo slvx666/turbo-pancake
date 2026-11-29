@@ -18,13 +18,16 @@ pub enum ApiError {
     /// No answer (server down, network, timeout): the operation may be retried.
     #[error("server unreachable: {0}")]
     Network(String),
+    /// A local file or the request is invalid; retrying unchanged will not help.
+    #[error("{0}")]
+    Invalid(String),
 }
 
 impl ApiError {
     pub fn code(&self) -> Option<v1::ApiErrorCode> {
         match self {
             ApiError::Server { code, .. } => Some(*code),
-            ApiError::Network(_) => None,
+            ApiError::Network(_) | ApiError::Invalid(_) => None,
         }
     }
 
@@ -36,6 +39,7 @@ impl ApiError {
     /// Worth retrying later without user action.
     pub fn is_transient(&self) -> bool {
         match self {
+            ApiError::Invalid(_) => false,
             ApiError::Network(_) => true,
             ApiError::Server { code, .. } => matches!(
                 code,
@@ -307,6 +311,194 @@ impl Api {
             "/v1/conversations/{conv}/changes?after={after}&limit={limit}"
         ))
         .await
+    }
+
+    pub async fn history(&self, conv: &str, before: i64, limit: u32) -> ApiResult<v1::MessagePage> {
+        self.get(&format!(
+            "/v1/conversations/{conv}/messages?before={before}&limit={limit}"
+        ))
+        .await
+    }
+
+    pub async fn upload_attachment(
+        &self,
+        conv: &str,
+        id: &str,
+        path: &std::path::Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> ApiResult<v1::Attachment> {
+        use std::sync::atomic::Ordering;
+        turbo_pancake_protocol::validate_id(id).map_err(|e| ApiError::Invalid(e.to_string()))?;
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| ApiError::Invalid(format!("cannot read the file: {e}")))?;
+        if !meta.is_file() {
+            return Err(ApiError::Invalid("not a regular file".into()));
+        }
+        if meta.len() > turbo_pancake_protocol::MAX_ATTACHMENT_BYTES as u64 {
+            return Err(ApiError::Invalid("file exceeds the 25 MiB limit".into()));
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| ApiError::Invalid("invalid file name".into()))?;
+        let mut url = reqwest::Url::parse(&format!(
+            "{}/v1/conversations/{conv}/attachments",
+            self.base
+        ))
+        .map_err(|_| ApiError::Invalid("invalid server address".into()))?;
+        url.query_pairs_mut()
+            .append_pair("id", id)
+            .append_pair("name", name);
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| ApiError::Invalid(format!("cannot open the file: {e}")))?;
+        let mut req = self
+            .http
+            .put(url)
+            .header("content-type", "application/octet-stream")
+            .header("content-length", meta.len())
+            .timeout(Duration::from_secs(120))
+            .body(reqwest::Body::wrap_stream(
+                tokio_util::io::ReaderStream::new(file),
+            ));
+        if let Some(token) = &self.token {
+            req = req.bearer_auth(token);
+        }
+        let upload = req.send();
+        tokio::pin!(upload);
+        let response = loop {
+            tokio::select! {
+                result = &mut upload => break result.map_err(|e| ApiError::Network(without_url(e)))?,
+                _ = tokio::time::sleep(Duration::from_millis(50)), if cancel.is_some() => {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(ApiError::Invalid("upload cancelled".into()));
+                    }
+                }
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| ApiError::Network(without_url(e)))?;
+            let e = v1::ApiError::decode(bytes).unwrap_or_default();
+            return Err(ApiError::Server {
+                status: status.as_u16(),
+                code: v1::ApiErrorCode::try_from(e.code).unwrap_or(v1::ApiErrorCode::Unspecified),
+                message: if e.message.is_empty() {
+                    format!("server error {status}")
+                } else {
+                    e.message
+                },
+            });
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| ApiError::Network(without_url(e)))?;
+        v1::Attachment::decode(bytes)
+            .map_err(|_| ApiError::Network("malformed attachment answer".into()))
+    }
+
+    pub async fn download_attachment(
+        &self,
+        attachment: &v1::Attachment,
+        destination: &std::path::Path,
+    ) -> ApiResult<std::path::PathBuf> {
+        turbo_pancake_protocol::validate_id(&attachment.attachment_id)
+            .map_err(|e| ApiError::Invalid(e.to_string()))?;
+        if attachment.size_bytes > turbo_pancake_protocol::MAX_ATTACHMENT_BYTES as u64 {
+            return Err(ApiError::Invalid(
+                "attachment exceeds the 25 MiB limit".into(),
+            ));
+        }
+        use sha2::{Digest, Sha256};
+        if std::fs::metadata(destination).is_ok_and(|m| m.len() == attachment.size_bytes) {
+            return Ok(destination.to_path_buf());
+        }
+        let mut request = self.http.get(format!(
+            "{}/v1/attachments/{}",
+            self.base, attachment.attachment_id
+        ));
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let mut response = request
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(without_url(e)))?;
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| ApiError::Network(without_url(e)))?;
+            let e = v1::ApiError::decode(bytes).unwrap_or_default();
+            return Err(ApiError::Server {
+                status: status.as_u16(),
+                code: v1::ApiErrorCode::try_from(e.code).unwrap_or(v1::ApiErrorCode::Unspecified),
+                message: if e.message.is_empty() {
+                    format!("server error {status}")
+                } else {
+                    e.message
+                },
+            });
+        }
+        if let Some(parent) = destination.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                ApiError::Invalid(format!("cannot create the download directory: {e}"))
+            })?;
+        }
+        let temporary = destination.with_extension(format!("part-{}", uuid::Uuid::new_v4()));
+        let mut file = tokio::fs::File::create_new(&temporary)
+            .await
+            .map_err(|e| ApiError::Invalid(format!("cannot create the downloaded file: {e}")))?;
+        let mut hasher = Sha256::new();
+        let mut written = 0_u64;
+        let result: ApiResult<()> = async {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| ApiError::Network(without_url(e)))?
+            {
+                written += chunk.len() as u64;
+                if written > attachment.size_bytes {
+                    return Err(ApiError::Network(
+                        "attachment exceeds its declared size".into(),
+                    ));
+                }
+                hasher.update(&chunk);
+                tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
+                    .await
+                    .map_err(|e| {
+                        ApiError::Invalid(format!("cannot write the downloaded file: {e}"))
+                    })?;
+            }
+            Ok(())
+        }
+        .await;
+        drop(file);
+        if let Err(e) = result {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(e);
+        }
+        let valid = written == attachment.size_bytes
+            && (attachment.sha256.is_empty()
+                || hex::encode(hasher.finalize()) == attachment.sha256);
+        if !valid {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(ApiError::Network(
+                "attachment content failed verification".into(),
+            ));
+        }
+        tokio::fs::rename(&temporary, destination)
+            .await
+            .map_err(|e| ApiError::Invalid(format!("cannot save the downloaded file: {e}")))?;
+        Ok(destination.to_path_buf())
     }
 
     pub async fn send_message(

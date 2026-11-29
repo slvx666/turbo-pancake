@@ -51,6 +51,8 @@
 //!       never on the command line); `--register` creates the account instead.
 //!   `--chat-with <username>` — open the direct conversation with this user.
 //!   `--send <text>` — send this message once the conversation is open (repeatable).
+//!   `--send-file <path>` — send one file through the same queue as the attach button.
+//!   `--call-cycles <1..20>` — with `--call`, repeat calls for native resource trials.
 //!   `--block` — block the `--chat-with` user once the conversation is open.
 //!   `--chat-log` — print `TURBO_PANCAKE_CHAT …` lines on every messenger update.
 //!   Window lifecycle (S7): closing the window hides it to the tray icon when the
@@ -148,6 +150,7 @@ struct Args {
     trial_tray: bool,
     single_instance: bool,
     multi_instance: bool,
+    dev_room: bool,
     trial_close_after_ms: Option<u64>,
     window_size: Option<(u32, u32)>,
     open_settings: bool,
@@ -191,11 +194,19 @@ fn parse_args() -> Args {
             "--trial-tray" => out.trial_tray = true,
             "--single-instance" => out.single_instance = true,
             "--multi-instance" => out.multi_instance = true,
+            "--dev-room" => out.dev_room = true,
             "--trial-close-after-ms" => {
                 out.trial_close_after_ms = args.next().and_then(|v| v.parse().ok())
             }
             "--leave-call-after-ms" => {
                 out.chat.leave_after_ms = args.next().and_then(|v| v.parse().ok())
+            }
+            "--call-cycles" => {
+                out.chat.call_cycles = args
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 20);
             }
             "--smoke-exit-after-ms" => {
                 out.smoke_exit_after_ms = args.next().and_then(|v| v.parse().ok());
@@ -286,6 +297,7 @@ fn parse_args() -> Args {
             "--register" => out.chat.register = true,
             "--chat-with" => out.chat.chat_with = args.next(),
             "--send" => out.chat.send.extend(args.next()),
+            "--send-file" => out.chat.send_file = args.next().map(std::path::PathBuf::from),
             "--chat-log" => out.chat.chat_log = true,
             "--block" => out.chat.block = true,
             "--test-recv-loss" => {
@@ -305,6 +317,7 @@ fn parse_args() -> Args {
             _ => {}
         }
     }
+    out.chat.repeat_call = out.chat.call && out.chat.call_cycles > 1;
     out
 }
 
@@ -536,6 +549,7 @@ fn sync_video_surface(
 /// opaque mode on the (possibly new) native window and one full repaint. Repeated a
 /// moment later, when a window created by this very call exists.
 fn refresh_main(w: &MainWindow) {
+    sync_picture_clock();
     make_opaque(w.window());
     // Taskbar flash and badge follow the live native window.
     if let Some(h) = native_handle(w.window()) {
@@ -580,6 +594,18 @@ fn refresh_share(w: &ShareWindow) {
 /// The watched share in its own window (spec §5.1), created on demand.
 type ShareWindowSlot = Rc<std::cell::RefCell<Option<ShareWindow>>>;
 
+thread_local! {
+    static PICTURE_CLOCK: std::cell::RefCell<Option<Rc<PictureClock>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn sync_picture_clock() {
+    PICTURE_CLOCK.with_borrow(|clock| {
+        if let Some(clock) = clock {
+            clock.sync();
+        }
+    });
+}
+
 fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool) {
     let mut cell = slot.borrow_mut();
     if cell.is_none() {
@@ -595,6 +621,7 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
             }
             if let Some(m) = weak_main.upgrade() {
                 m.set_share_window_open(false);
+                m.invoke_watch("".into());
             }
         };
         let close2 = close.clone();
@@ -624,29 +651,51 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
     main.set_share_window_open(true);
 }
 
-/// Shows the newest picture of the watched share (UI thread, ~60 times a second; the
-/// viewer thread decodes and converts, the UI only uploads).
+fn frame_clock_needed(
+    watching: bool,
+    previews: bool,
+    main_visible: bool,
+    share_visible: bool,
+) -> bool {
+    (watching && (main_visible || share_visible)) || (previews && main_visible)
+}
+
+struct PictureClock {
+    _timer: Rc<slint::Timer>,
+    running: std::cell::Cell<bool>,
+    sync: Box<dyn Fn()>,
+}
+
+impl PictureClock {
+    fn sync(&self) {
+        (self.sync)();
+    }
+}
+
+/// Runs only while a visible picture can arrive. The viewer retains just the newest
+/// picture, so a hidden window never builds a frame queue.
 fn show_pictures(
     window: &MainWindow,
     slot: PictureSlot,
     previews: PreviewSlots,
     share_window: ShareWindowSlot,
     target: std::sync::Arc<PresentTarget>,
-) -> slint::Timer {
-    let timer = slint::Timer::default();
+) -> Rc<PictureClock> {
     let weak = window.as_weak();
-    let mut surface: Option<VideoSurface> = None;
-    let mut last_serial = 0;
-    let mut preview_serials: std::collections::HashMap<i32, u64> = Default::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(16),
-        move || {
-            let Some(w) = weak.upgrade() else {
+    Rc::new_cyclic(|clock: &std::rc::Weak<PictureClock>| {
+        let timer = Rc::new(slint::Timer::default());
+        let mut surface: Option<VideoSurface> = None;
+        let mut last_serial = 0;
+        let mut preview_serials: std::collections::HashMap<i32, u64> = Default::default();
+        let (tick_slot, tick_previews) = (slot.clone(), previews.clone());
+        let (tick_share, tick_window) = (share_window.clone(), weak.clone());
+        let tick_clock = clock.clone();
+        let tick = move || {
+            let Some(w) = tick_window.upgrade() else {
                 return;
             };
-            let picture = slot.lock().unwrap().take();
-            let sw = share_window.borrow();
+            let picture = tick_slot.lock().unwrap().take();
+            let sw = tick_share.borrow();
             match picture {
                 Some(p) if p.serial != last_serial => {
                     last_serial = p.serial;
@@ -671,17 +720,15 @@ fn show_pictures(
             }
             sync_video_surface(&w, sw.as_ref(), &mut surface, &target);
             drop(sw);
-            // The watched share ended: its window closes.
             if w.get_watching().is_empty() && w.get_share_window_open() {
-                if let Some(sw) = share_window.borrow_mut().take() {
+                if let Some(sw) = tick_share.borrow_mut().take() {
                     let _ = sw.hide();
                 }
                 w.set_share_window_open(false);
             }
-            // New preview pictures go into their rows.
             let model = w.get_shares();
             if let Some(list) = model.as_any().downcast_ref::<slint::VecModel<ShareRow>>() {
-                let slots = previews.lock().unwrap();
+                let slots = tick_previews.lock().unwrap();
                 for i in 0..list.row_count() {
                     let Some(mut row) = list.row_data(i) else {
                         continue;
@@ -704,9 +751,88 @@ fn show_pictures(
                     list.set_row_data(i, row);
                 }
             }
-        },
-    );
-    timer
+            if let Some(clock) = tick_clock.upgrade() {
+                clock.sync();
+            }
+        };
+        let tick: Rc<std::cell::RefCell<Box<dyn FnMut()>>> =
+            Rc::new(std::cell::RefCell::new(Box::new(tick)));
+        let (sync_slot, sync_share, sync_window) = (slot, share_window, weak);
+        let sync_timer = timer.clone();
+        let sync_clock = clock.clone();
+        let sync = move || {
+            let Some(w) = sync_window.upgrade() else {
+                return;
+            };
+            let watching = !w.get_watching().is_empty();
+            let share_visible = sync_share.borrow().is_some();
+            let previews = w.get_previews_visible()
+                && (0..w.get_shares().row_count()).any(|i| {
+                    w.get_shares()
+                        .row_data(i)
+                        .is_some_and(|r: ShareRow| r.preview_ssrc != 0)
+                });
+            let active =
+                frame_clock_needed(watching, previews, w.window().is_visible(), share_visible);
+            let Some(clock) = sync_clock.upgrade() else {
+                return;
+            };
+            if active != clock.running.get() {
+                if active {
+                    let tick = tick.clone();
+                    sync_timer.start(
+                        slint::TimerMode::Repeated,
+                        Duration::from_millis(16),
+                        move || (tick.borrow_mut())(),
+                    );
+                } else {
+                    sync_timer.stop();
+                }
+                clock.running.set(active);
+            }
+            if !active {
+                sync_slot.lock().unwrap().take();
+            }
+        };
+        PictureClock {
+            _timer: timer,
+            running: std::cell::Cell::new(false),
+            sync: Box::new(sync),
+        }
+    })
+}
+
+thread_local! {
+    static AUDIO_SETTINGS: std::cell::RefCell<Option<Rc<std::cell::RefCell<AppSettings>>>> = const { std::cell::RefCell::new(None) };
+    static AUDIO_SAVE: std::cell::RefCell<Option<Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    static AUDIO_SAVE_TIMER: std::cell::RefCell<Option<slint::Timer>> = const { std::cell::RefCell::new(None) };
+}
+
+fn audio_setting(change: impl FnOnce(&mut AppSettings)) {
+    AUDIO_SETTINGS.with_borrow(|settings| {
+        if let Some(settings) = settings {
+            change(&mut settings.borrow_mut());
+        }
+    });
+    AUDIO_SAVE_TIMER.with_borrow_mut(|slot| {
+        if slot.is_some() {
+            return;
+        }
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(250),
+            || {
+                AUDIO_SAVE_TIMER.with_borrow_mut(|slot| slot.take());
+                AUDIO_SAVE.with_borrow(|save| {
+                    if let Some(save) = save {
+                        save();
+                    }
+                });
+            },
+        );
+        *slot = Some(timer);
+    });
 }
 
 /// The profile's settings, the tray icon and what closing the window does (spec §9):
@@ -724,6 +850,8 @@ fn window_lifecycle(window: &MainWindow, args: &Args, loaded: AppSettings) -> Op
             }
         }
     };
+    AUDIO_SETTINGS.with_borrow_mut(|current| *current = Some(settings.clone()));
+    AUDIO_SAVE.with_borrow_mut(|current| *current = Some(Rc::new(save.clone())));
     window.invoke_apply_theme(settings.borrow().dark_theme);
     window.set_close_to_tray(settings.borrow().close_to_tray);
     window.set_ui_scale_index(((settings.borrow().ui_scale - 100) / 25) as i32);
@@ -843,6 +971,15 @@ fn window_lifecycle(window: &MainWindow, args: &Args, loaded: AppSettings) -> Op
     // Regaining the focus is the cheapest moment to make sure the picture is whole.
     let weak_focus = window.as_weak();
     window.window().on_winit_window_event(move |_, event| {
+        if let WindowEvent::DroppedFile(path) = event {
+            let path = path.to_string_lossy().into_owned();
+            let weak = weak_focus.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                if let Some(w) = weak.upgrade() {
+                    w.invoke_send_file(path.into());
+                }
+            });
+        }
         if matches!(event, WindowEvent::Focused(true)) {
             let weak = weak_focus.clone();
             slint::Timer::single_shot(Duration::ZERO, move || {
@@ -966,14 +1103,22 @@ fn start_session(
     args: &Args,
     started: Instant,
     tls: Option<turbo_pancake_messenger_client::api::TlsConfig>,
+    loaded: &AppSettings,
 ) -> Option<Session> {
     let name = args.name.clone().unwrap_or_else(default_name);
     window.set_user_name(name.as_str().into());
     let server = server_url(args);
     let mut cfg = SessionConfig::new(server, name);
     cfg.tls = tls;
+    cfg.defer_signaling = args.room.is_none() && args.share.is_none();
     cfg.engine.muted = args.mute;
-    cfg.engine.voice_gate = args.voice_gate;
+    cfg.engine.input = (!loaded.input_device.is_empty()).then(|| loaded.input_device.clone());
+    cfg.engine.output = (!loaded.output_device.is_empty()).then(|| loaded.output_device.clone());
+    cfg.engine.dsp.noise_suppression = loaded.noise_suppression;
+    cfg.engine.dsp.echo_cancellation = loaded.echo_cancellation;
+    cfg.engine.voice_gate = args.voice_gate.or(loaded
+        .voice_activation
+        .then_some(loaded.vad_threshold as f32));
     cfg.send_loss = args.send_loss;
     cfg.recv_loss = args.recv_loss;
     cfg.transport = args.media.unwrap_or(TransportPref::Auto);
@@ -986,7 +1131,8 @@ fn start_session(
     window.set_muted(args.mute);
     window.set_ns(cfg.engine.dsp.noise_suppression);
     window.set_aec(cfg.engine.dsp.echo_cancellation);
-    window.set_voice_activation(args.voice_gate.is_some());
+    window.set_voice_activation(cfg.engine.voice_gate.is_some());
+    window.set_vad_threshold(loaded.vad_threshold as f32);
     if let Some(g) = args.voice_gate {
         window.set_vad_threshold(g);
     }
@@ -999,7 +1145,9 @@ fn start_session(
     window.set_shares(slint::ModelRc::new(slint::VecModel::<ShareRow>::default()));
     window.set_quality_index(args.share_quality);
     window.set_adaptive(!args.fixed_quality);
-    window.set_previews_visible(!args.no_previews);
+    window.set_previews_visible(
+        !args.no_previews && (!cfg.defer_signaling || args.max_previews.is_some()),
+    );
     window.set_layer_index(match args.watch_layer {
         Some(WatchLayer::High) => 1,
         Some(WatchLayer::Low) => 2,
@@ -1047,6 +1195,7 @@ fn start_session(
             w.set_call_error(v.error.into());
             w.set_mic_level(v.mic_level);
             w.set_self_speaking(v.speaking);
+            w.set_deafened(v.deafened);
             w.set_dsp_available(v.dsp_available);
             show_members(&w, v.members);
             w.set_sharing(v.sharing);
@@ -1065,6 +1214,7 @@ fn start_session(
             w.set_preview_page(v.preview_page as i32);
             w.set_preview_pages(v.preview_pages as i32);
             show_shares(&w, v.shares);
+            sync_picture_clock();
         });
     };
     let started_session = if args.simulate_audio {
@@ -1090,6 +1240,10 @@ fn start_session(
         }
     };
 
+    session.send(Command::SetPreviews {
+        visible: window.get_previews_visible(),
+        first: 0,
+    });
     let ids = Arc::new(Mutex::new(DeviceIds::default()));
     let tx = session.sender();
     window.on_join(move |room| {
@@ -1110,18 +1264,32 @@ fn start_session(
             echo_cancellation: aec,
             auto_gain: false,
         }));
+        audio_setting(move |s| {
+            s.noise_suppression = ns;
+            s.echo_cancellation = aec;
+        });
     });
     let (tx, map) = (session.sender(), ids.clone());
     window.on_input_selected(move |i| {
-        tx.send(Command::SetInput(pick(&map.lock().unwrap().inputs, i)));
+        let id = pick(&map.lock().unwrap().inputs, i);
+        tx.send(Command::SetInput(id.clone()));
+        audio_setting(move |s| s.input_device = id.unwrap_or_default());
     });
     let (tx, map) = (session.sender(), ids.clone());
     window.on_output_selected(move |i| {
-        tx.send(Command::SetOutput(pick(&map.lock().unwrap().outputs, i)));
+        let id = pick(&map.lock().unwrap().outputs, i);
+        tx.send(Command::SetOutput(id.clone()));
+        audio_setting(move |s| s.output_device = id.unwrap_or_default());
     });
     let tx = session.sender();
     window.on_remote_volume_changed(move |v| {
-        tx.send(Command::SetRemoteVolume(v / 100.0));
+        let volume = v.clamp(0.0, 200.0);
+        tx.send(Command::SetRemoteVolume(volume / 100.0));
+        audio_setting(move |s| s.remote_volume = volume.round() as u8);
+    });
+    let tx = session.sender();
+    window.on_deafen_changed(move |on| {
+        tx.send(Command::SetDeafened(on));
     });
     let tx = session.sender();
     window.on_member_volume_changed(move |peer, v| {
@@ -1129,7 +1297,12 @@ fn start_session(
     });
     let tx = session.sender();
     window.on_vad_changed(move |on, threshold| {
+        let threshold = threshold.clamp(-60.0, 0.0);
         tx.send(Command::SetVoiceGate(on.then_some(threshold)));
+        audio_setting(move |s| {
+            s.voice_activation = on;
+            s.vad_threshold = threshold.round() as i32;
+        });
     });
     let tx = session.sender();
     let indexes: Vec<usize> = monitors.iter().map(|m| m.index).collect();
@@ -1171,9 +1344,18 @@ fn start_session(
     window.on_share_audio_changed(move |on| {
         tx.send(Command::SetShareAudio(on));
     });
-    let tx = session.sender();
+    let (tx, watch_window) = (session.sender(), window.as_weak());
     window.on_watch(move |peer| {
+        let Some(window) = watch_window.upgrade() else {
+            return;
+        };
         let peer = peer.to_string();
+        let name = (0..window.get_shares().row_count())
+            .filter_map(|i| window.get_shares().row_data(i))
+            .find(|row| row.peer_id == peer)
+            .map(|row| row.name)
+            .unwrap_or_default();
+        window.set_watching_name(name);
         tx.send(Command::Watch((!peer.is_empty()).then_some(peer)));
     });
     if args.watch {
@@ -1181,6 +1363,8 @@ fn start_session(
     }
 
     // Device enumeration can take a while (WASAPI, PulseAudio): keep it off the UI thread.
+    let saved_input = loaded.input_device.clone();
+    let saved_output = loaded.output_device.clone();
     let weak = window.as_weak();
     let _ = std::thread::Builder::new()
         .name("tp-devices".into())
@@ -1191,6 +1375,14 @@ fn start_session(
                     .chain(v.iter().map(|d| d.name.clone()))
                     .collect::<Vec<_>>()
             };
+            let selected = |devices: &[device::DeviceInfo], saved: &str| {
+                devices
+                    .iter()
+                    .position(|d| d.id == saved)
+                    .map_or(0, |i| i as i32 + 1)
+            };
+            let input = selected(&list.inputs, &saved_input);
+            let output = selected(&list.outputs, &saved_output);
             let (inputs, outputs) = (names(&list.inputs), names(&list.outputs));
             *ids.lock().unwrap() = DeviceIds {
                 inputs: list.inputs.into_iter().map(|d| d.id).collect(),
@@ -1203,14 +1395,17 @@ fn start_session(
                 };
                 w.set_inputs(model(inputs));
                 w.set_outputs(model(outputs));
+                w.set_input_index(input);
+                w.set_output_index(output);
             });
         });
 
-    if let Some(v) = args.remote_volume {
-        let v = v.clamp(0.0, 200.0);
-        window.set_remote_volume(v);
-        session.send(Command::SetRemoteVolume(v / 100.0));
-    }
+    let volume = args
+        .remote_volume
+        .unwrap_or(f32::from(loaded.remote_volume))
+        .clamp(0.0, 200.0);
+    window.set_remote_volume(volume);
+    session.send(Command::SetRemoteVolume(volume / 100.0));
     if let Some(room) = &args.room {
         window.set_room_text(room.as_str().into());
         session.send(Command::Join(room.clone()));
@@ -1328,6 +1523,7 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some((w, h)) = args.window_size {
         window.window().set_size(slint::PhysicalSize::new(w, h));
     }
+    window.set_dev_room(args.dev_room || args.room.is_some() || args.share.is_some());
     window.set_app_settings_open(args.open_settings);
     window.set_sidebar_open(args.sidebar_open);
     window.set_call_tab(args.call_tab);
@@ -1350,7 +1546,7 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     let session = tls
         .clone()
-        .and_then(|t| start_session(&window, &args, started, Some(t)));
+        .and_then(|t| start_session(&window, &args, started, Some(t), &settings));
     // A scripted call opens on the voice room; otherwise sign-in / conversations first.
     window.set_voice_selected(args.room.is_some() || args.share.is_some());
     let server = server_url(&args);
@@ -1379,13 +1575,16 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     let share_window: ShareWindowSlot = Rc::default();
     let _pictures = session.as_ref().map(|s| {
-        show_pictures(
+        let clock = show_pictures(
             &window,
             s.picture(),
             s.previews(),
             share_window.clone(),
             s.present_target(),
-        )
+        );
+        PICTURE_CLOCK.with_borrow_mut(|current| *current = Some(clock.clone()));
+        clock.sync();
+        clock
     });
     {
         let (weak, slot) = (window.as_weak(), share_window.clone());
@@ -1493,6 +1692,11 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     slint::run_event_loop_until_quit()?;
+    AUDIO_SAVE.with_borrow(|save| {
+        if let Some(save) = save {
+            save();
+        }
+    });
     drop(tray);
     if let Some(w) = share_window.borrow_mut().take() {
         let _ = w.hide();
@@ -1510,4 +1714,19 @@ fn main() -> Result<(), slint::PlatformError> {
         println!("TURBO_PANCAKE_EXIT");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod frame_clock_tests {
+    use super::frame_clock_needed;
+
+    #[test]
+    fn no_video_or_hidden_windows_do_not_run_the_clock() {
+        assert!(!frame_clock_needed(false, false, true, false));
+        assert!(!frame_clock_needed(true, false, false, false));
+        assert!(!frame_clock_needed(false, true, false, false));
+        assert!(frame_clock_needed(true, false, true, false));
+        assert!(frame_clock_needed(true, false, false, true));
+        assert!(frame_clock_needed(false, true, true, false));
+    }
 }

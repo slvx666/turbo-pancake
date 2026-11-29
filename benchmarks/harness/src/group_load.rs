@@ -500,6 +500,7 @@ async fn run(
                     client_nonce: format!("gls-{run_tag}-{g}-{k}"),
                     body: format!("storm {g}-{k}"),
                     reply_to_id: String::new(),
+                    attachment_id: String::new(),
                 };
                 let (http, token, path) = (
                     &http,
@@ -579,6 +580,7 @@ async fn run(
             client_nonce: format!("glp-{run_tag}-{g}"),
             body: format!("after storm {g}"),
             reply_to_id: String::new(),
+            attachment_id: String::new(),
         };
         let t0 = Instant::now();
         let msg: v1::ChatMessage = http
@@ -820,6 +822,7 @@ async fn sender(
             client_nonce: format!("gl-{run_tag}-{g}-{s}-{k}"),
             body: format!("load {g}-{s}-{k}"),
             reply_to_id: String::new(),
+            attachment_id: String::new(),
         };
         let body = req.encode_to_vec();
         let started = Instant::now();
@@ -908,6 +911,7 @@ async fn churn(
                 client_nonce: format!("glr-{run_tag}-{g}-{m}-{round}"),
                 body: "must be refused".into(),
                 reply_to_id: String::new(),
+                attachment_id: String::new(),
             };
             let (st, _) = http
                 .raw(

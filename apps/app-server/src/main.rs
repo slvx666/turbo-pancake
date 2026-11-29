@@ -45,6 +45,17 @@ struct Args {
     /// calls only. Keep credentials in the environment, not on the command line.
     #[arg(long, env = "TURBO_PANCAKE_DATABASE_URL", hide_env_values = true)]
     database_url: Option<String>,
+    /// Directory for uploaded files. Leave unset to keep attachments disabled.
+    #[arg(long, env = "TURBO_PANCAKE_ATTACHMENTS_DIR")]
+    attachments_dir: Option<PathBuf>,
+    #[arg(long, env = "TURBO_PANCAKE_ATTACHMENT_MAX_MIB", default_value_t = 25)]
+    attachment_max_mib: u64,
+    #[arg(
+        long,
+        env = "TURBO_PANCAKE_ATTACHMENT_QUOTA_MIB",
+        default_value_t = 10240
+    )]
+    attachment_quota_mib: u64,
     /// Allow joining calls without an account. Default: only on a loopback address.
     #[arg(long, env = "TURBO_PANCAKE_ANONYMOUS_CALLS")]
     anonymous_calls: Option<bool>,
@@ -274,6 +285,9 @@ async fn main() -> anyhow::Result<()> {
             None
         },
         database_url: args.database_url,
+        attachment_dir: args.attachments_dir,
+        attachment_max_bytes: args.attachment_max_mib.saturating_mul(1024 * 1024),
+        attachment_quota_bytes: args.attachment_quota_mib.saturating_mul(1024 * 1024),
         anonymous_calls,
         tls,
         update_dir: args.update_dir,

@@ -9,6 +9,7 @@ members = [
     "crates/media-sfu",
     "crates/media-video",
     "crates/pg-test",
+    "crates/pg-sqlx",
     "crates/messenger-client",
     "crates/tls",
     "crates/update",
@@ -25,7 +26,7 @@ members = [
 exclude = ["third_party", "tools/apm-eval"]
 
 [workspace.package]
-version = "0.1.4"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.92"
 license = "UNLICENSED"
@@ -35,7 +36,7 @@ publish = false
 turbo-pancake-protocol = { path = "crates/protocol" }
 anyhow = "1"
 thiserror = "2"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util", "fs"] }
 axum = { version = "0.8", features = ["ws"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # TLS support without bundled roots: clients pass their own rustls config (ADR 0014).
@@ -49,7 +50,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive", "env"] }
 # Messenger (S5, ADR 0013).
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "uuid", "time"] }
+# Only PostgreSQL is used by the server; keep its SQLite driver out of the native link graph.
+sqlx = { package = "turbo-pancake-pg-sqlx", path = "crates/pg-sqlx" }
 uuid = { version = "1", features = ["v4"] }
 time = "0.3"
 argon2 = "0.5"
@@ -62,7 +64,7 @@ turbo-pancake-update = { path = "crates/update" }
 turbo-pancake-setup = { path = "crates/setup" }
 turbo-pancake-win-icon = { path = "crates/win-icon" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 
 # WebRTC APM build fixes for Windows/MSVC (third_party/webrtc-audio-processing-sys/README.md).
 [patch.crates-io]

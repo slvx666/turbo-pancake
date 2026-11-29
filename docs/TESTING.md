@@ -26,6 +26,8 @@ with a message instead of failing.
 | signaling integration | `apps/app-server/tests/signaling.rs` | real TCP+WS: hello/welcome, join/leave, offer/answer/ICE relay, error codes, heartbeat eviction, room capacity, connection limit, oversize close, 20-peer join/relay/leave, room switch (`RoomLeft` + `PeerLeft{SWITCHED}`, full room keeps the current call), idempotent join/leave, gap-free `event_id`, health/ready/version |
 | call driver | `crates/media-transport/tests/call.rs`, `src/call.rs` (unit) | real UDP: offer/answer relay, ICE+DTLS-SRTP, 150 frames each way at 20 ms across the u16 sequence wrap (payload/timestamp intact), 10 % wire loss loses exactly those packets, peer loss → Reconnecting → Failed; sequence extension across wrap/reorder |
 | two headless clients | `crates/media-transport/tests/voice_call.rs` | two `AudioEngine`s (simulated devices) + two `CallDriver`s over UDP, 5 % loss: ≥ 300 frames played, FEC repairs, concealment < 3 %, ≤ 3 late, 0 decode errors, tone reaches the far speaker, silent mic stays silent; leaving releases devices, device threads and socket; the other side goes Reconnecting |
+| attachments | `apps/app-server/tests/attachments.rs`; `crates/messenger-client/tests/sync.rs` | real PostgreSQL and HTTP: authorized streamed upload/download, Unicode/safe names, known image signatures, idempotent UUID retry, limits/quota, deletion; offline file queued in SQLite survives a client restart and downloads with SHA-256 verification |
+| older history | `crates/messenger-client/tests/sync.rs::history_loads_older_pages_exactly_once` | 120 real messages, initial 50 then two older pages, no duplicates, exact end marker |
 | desktop sessions + SFU | `apps/desktop/tests/session.rs`, `src/view.rs` (unit) | the client's own `Session` (signaling + engine + media, simulated devices) ×2 through an in-process `app-server` with its SFU: UDP call with 5 % loss (≥ 200 frames, concealment < 3 %, 0 decode errors), mute, leave releases devices/threads and the other member sees it in < 2 s, rejoin; **all UDP dropped on both clients (VPN without UDP) → automatic WebSocket tunnel, audio flows**; server without UDP → WebSocket at once; server outage → reconnect, rejoin, audio again; **3 members** each hear both others as separate streams, leave/rejoin; speaking indicators (own + per member), voice activation stops sending in silence and the next talkspurt plays, member volume 0 silences only that member, call volume scales all; joining another room ends the previous call for both sides; 3-member reconnect after a server outage; **20 members** (3 talkers, 17 listeners with voice activation) hear every talker through leave, room switch, rejoin and a server outage (`-- --nocapture` prints `TURBO_PANCAKE_TWENTY` timings) |
 | STUN / srflx | `crates/media-transport/tests/stun.rs`, `src/stun.rs` (unit) | RFC 5769 XOR-MAPPED-ADDRESS vector, MAPPED-ADDRESS fallback, truncated/foreign responses rejected; fake STUN server on loopback → `typ srflx` with the mapped address in offer and answer, `reflexive_addr` in stats, call connects; silent server + unresolvable name → offer only delayed, call connects |
 | WebRTC spike | `crates/media-transport/tests/loopback_spike.rs` | str0m ICE+DTLS+SRTP over real loopback UDP, SDP via protobuf, 100/100 RTP packets, data channel |
@@ -192,6 +194,20 @@ The script's options use the same native callbacks as the visible controls:
 `--group-title`, `--group-members`, `--open-group`, `--call`, `--auto-join-call`,
 `--auto-decline-call`, `--leave-call-after-ms`, `--trial-chat-switch`,
 `--simulate-audio`, `--snapshot` (PPM), `--snapshot-after-ms`.
+`benchmarks/scripts/s6-trial.ps1 -Attachments` additionally sends the project's PNG through
+an enabled test store; the receiving native client downloads it, decodes a preview and the
+script compares the cached file's SHA-256 with the source. No real screen or audio device is
+opened.
+Images can also be pasted with Ctrl+V into the composer; they go through the same PNG/file
+queue as the attach button. The real system clipboard is not touched by unattended trials.
+
+For a native call/resource soak, add `-CallCycles 10 -ResourceReport <local.json>`. The
+same three release clients then complete ten join/media/leave cycles. The script samples
+working set, private bytes, handles, threads and CPU, and compares the first completed
+call (after media release) with the final one. It fails on private growth >12 MiB, working
+set growth >20 MiB, >24 handles or >4 threads per client. These are regression tripwires
+over a short local run, not proof that no leak exists or a remote-server acceptance result.
+
 Real audio/by-ear and two-machine checks remain separate owner-assisted trials.
 
 ## Window lifecycle and tray S7 (Windows)
@@ -289,6 +305,10 @@ Installer (step 6, ADR 0017):
 # LOCALAPPDATA/APPDATA/TEMP inside the work directory and a trial-suffixed HKCU key
 powershell -NoProfile -File benchmarks/scripts/s7-install-trial.ps1 -Out <local-log>
 powershell -NoProfile -File benchmarks/scripts/s7-install-trial.ps1 -Backend winit-femtovg -SkipBuild -Out <local-log>
+# The actual release installer (not a trial-version package), with isolated user folders:
+# install → verify client hash → launch → repair → uninstall --purge
+powershell -NoProfile -File benchmarks/scripts/s7-install-trial.ps1 -SkipBuild -Version 1.0.0 `
+    -Setup <release>/windows/turbo-pancake-setup-1.0.0.exe -ClientDir <release>/windows/client
 ```
 
 Release installer by hand: `turbo-pancake-update pack --version <v> --input <dir with
@@ -355,7 +375,7 @@ primary 1920×1080 at (0,0), DISPLAY2 1920×1080 at (1920,0).
 1. `cargo run --release -p turbo-pancake-app-server` → prints `TURBO_PANCAKE_LISTENING 127.0.0.1:7878`;
    `curl http://127.0.0.1:7878/v1/version` returns protocol_version 1.
 2. `cargo run --release -p turbo-pancake-desktop -- --window-pos 2020,100 --no-activate` → a dark
-   Discord-style window with empty DM list; the ☀/☾ button toggles light/dark theme.
+   minimal window with a DM/group list; dark/light themes are in Settings → General.
    Since S7 closing the window hides it to the tray icon (setting under ⚙, default on);
    the icon's menu "Выйти" or "Выйти из приложения" ends the process.
 

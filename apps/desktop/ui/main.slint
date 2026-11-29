@@ -2,36 +2,11 @@
 // Layout follows the spec: conversation list on the left, conversation area on
 // the right, user panel at the bottom-left. No server/channel rail by design.
 
-import { ComboBox, Slider, Palette, ScrollView } from "std-widgets.slint";
+import { AboutSlint, ComboBox, Slider, Palette, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, RoundButton, RoundKind, CallControl, Toggle, ToggleRow, Pill, SectionHeader, Avatar, Field, Card, Tip, TooltipLayer } from "theme.slint";
-import { ConversationRow, MessageRow, GroupMemberRow, Sidebar, AuthPanel, ChatPanel, EmptyArt } from "chat.slint";
-export { Theme, ConversationRow, MessageRow, GroupMemberRow }
-
-// One other member of the voice room.
-export struct MemberRow {
-    peer-id: string,
-    name: string,
-    speaking: bool,
-    // Local volume, percent (0–200).
-    volume: float,
-    info: string,
-    // Presentation (chat.rs): avatar letters and colour.
-    initials: string,
-    avatar: int,
-}
-
-// Another member's active screen share.
-export struct ShareRow {
-    peer-id: string,
-    name: string,
-    info: string,
-    watching: bool,
-    // Its preview picture (S4) while one is received.
-    preview: image,
-    has-preview: bool,
-    // Preview stream id (SSRC as int; 0 = none) to match decoded pictures.
-    preview-ssrc: int,
-}
+import { ConversationRow, MessageRow, GroupMemberRow, Sidebar, AuthPanel, ChatPanel } from "chat.slint";
+import { MemberRow, ShareRow } from "models.slint";
+export { Theme, ConversationRow, MessageRow, GroupMemberRow, MemberRow, ShareRow }
 
 // A labelled form row (label over the control).
 component FormLabel inherits Text {
@@ -208,10 +183,6 @@ component MemberTile inherits Rectangle {
     accessible-role: text;
     accessible-label: root.name + (root.speaking ? ", говорит" : ", молчит") + (root.muted ? ", микрофон выключен" : "");
     property <length> av: max(28px, min(88px, root.height * 0.42));
-    // A soft colour wash from the avatar colour.
-    Rectangle {
-        background: @radial-gradient(circle, Theme.avatar(root.avatar).transparentize(0.82) 0%, Theme.avatar(root.avatar).transparentize(1) 75%);
-    }
     hover := TouchArea {
         // Speaking ring.
         Rectangle {
@@ -1476,7 +1447,7 @@ component ThemeCard inherits Rectangle {
                     width: 28px;
                     height: 8px;
                     border-radius: 4px;
-                    background: i == 0 ? #e8603c : (root.dark-look ? #ffffff22 : #00000018);
+                    background: i == 0 ? Theme.accent : (root.dark-look ? #ffffff22 : #00000018);
                 }
             }
             for i in 3: Rectangle {
@@ -1662,6 +1633,7 @@ export component MainWindow inherits Window {
 
     // Messenger (S5).
     in property <bool> signed-in;
+    in property <bool> dev-room;
     in property <string> server-label;
     in property <string> auth-error;
     in property <bool> auth-busy;
@@ -1698,6 +1670,15 @@ export component MainWindow inherits Window {
     callback cancel-compose();
     callback toggle-block();
     callback draft-changed(string);
+    callback choose-file();
+    callback paste-image() -> bool;
+    callback send-file(string);
+    callback download-attachment(string);
+    callback preview-attachment(string);
+    callback load-older();
+    in property <bool> history-more;
+    in property <int> history-tick;
+    in property <string> chat-notice;
 
     in-out property <string> room-text;
     in property <bool> in-room;
@@ -1716,6 +1697,7 @@ export component MainWindow inherits Window {
     // Voice activation threshold, dBFS (meter range -60..0).
     in-out property <float> vad-threshold: -45;
     in-out property <bool> muted;
+    in-out property <bool> deafened;
     in-out property <bool> ns: true;
     in-out property <bool> aec: true;
     in property <[string]> inputs: ["По умолчанию"];
@@ -1744,9 +1726,16 @@ export component MainWindow inherits Window {
     in property <string> preview-info;
     in property <bool> share-window-open;
     in property <string> watching-name;
+    in-out property <bool> share-options-open;
+    changed watching => {
+        if root.signed-in && root.watching != "" && !root.share-window-open {
+            root.open-share-window(false);
+        }
+    }
     callback join(string);
     callback leave();
     callback mute-changed(bool);
+    callback deafen-changed(bool);
     callback dsp-changed(bool, bool);
     callback input-selected(int);
     callback output-selected(int);
@@ -1781,7 +1770,7 @@ export component MainWindow inherits Window {
     // (notifications, sounds, volume): called on every change of the three above.
     callback alerts-changed(bool, bool, float);
     callback test-sound();
-    // Settings window: 0 appearance, 1 notifications, 2 voice, 3 application.
+    // Settings window: 0 general, 1 sound, 2 account.
     in-out property <int> settings-section;
     // The call view's voice settings panel.
     in-out property <bool> voice-panel-open;
@@ -1815,9 +1804,13 @@ export component MainWindow inherits Window {
         root.compact = root.width < 860px;
     }
 
-    HorizontalLayout {
+    property <length> sidebar-width: root.compact ? (root.sidebar-open ? 316px : 52px) : 264px;
+    main-layout := Rectangle {
+        width: 100%;
+        height: 100%;
         if root.compact: Rectangle {
             width: 52px;
+            height: parent.height;
             background: Theme.bg-base;
             VerticalLayout {
                 padding: 10px;
@@ -1839,6 +1832,8 @@ export component MainWindow inherits Window {
             }
         }
         Sidebar {
+            x: root.compact ? 52px : 0px;
+            height: parent.height;
             clip: true;
             new-group-open <=> root.new-group-open;
             active-call-title: root.active-call-title;
@@ -1849,6 +1844,7 @@ export component MainWindow inherits Window {
             user-avatar: root.user-avatar;
             connection-status: root.connection-status;
             signed-in: root.signed-in;
+            show-dev-room: root.dev-room;
             conversations: root.conversations;
             current: root.current-conversation;
             voice-selected: root.voice-selected;
@@ -1870,13 +1866,24 @@ export component MainWindow inherits Window {
             logout => { root.logout(); }
         }
         // Content column: the connection banner (S7 step 4) over the current view.
-        VerticalLayout {
+        content-column := Rectangle {
+        x: root.sidebar-width;
+        width: parent.width - root.sidebar-width;
+        height: parent.height;
         if root.banner-kind != 0: ConnectionBanner {
+            width: parent.width;
+            height: 34px;
             kind: root.banner-kind;
             text: root.banner-text;
         }
-        HorizontalLayout {
+        chat-area := Rectangle {
+        y: root.banner-kind != 0 ? 34px : 0px;
+        width: parent.width;
+        height: parent.height - self.y;
+        clip: true;
         if !root.voice-selected && !root.signed-in: AuthPanel {
+            width: parent.width;
+            height: parent.height;
             server: root.server-label;
             error: root.auth-error;
             busy: root.auth-busy;
@@ -1884,6 +1891,8 @@ export component MainWindow inherits Window {
             register(u, p, d) => { root.register(u, p, d); }
         }
         if !root.voice-selected && root.signed-in && root.current-conversation == "": Rectangle {
+            width: parent.width;
+            height: parent.height;
             background: Theme.bg-content;
             VerticalLayout {
                 alignment: center;
@@ -1891,7 +1900,11 @@ export component MainWindow inherits Window {
                 padding: 24px;
                 HorizontalLayout {
                     alignment: center;
-                    EmptyArt { }
+                    Icon {
+                        icon: Icons.chat;
+                        size: 28px;
+                        tint: Theme.text-faint;
+                    }
                 }
                 Text {
                     text: "Здесь начинаются разговоры";
@@ -1908,7 +1921,36 @@ export component MainWindow inherits Window {
                 }
             }
         }
-        if !root.voice-selected && root.signed-in && root.current-conversation != "": ChatPanel {
+        if !root.voice-selected && root.signed-in && root.current-conversation != "": chat := ChatPanel {
+            width: parent.width;
+            height: parent.height;
+            active-call-title: root.active-call-title;
+            call-phase: root.call-phase;
+            call-error: root.call-error;
+            user-name: root.user-name;
+            user-initials: root.user-initials;
+            user-avatar: root.user-avatar;
+            self-speaking: root.self-speaking;
+            call-members: root.members;
+            call-shares: root.shares;
+            monitors: root.monitors;
+            monitor-index <=> root.monitor-index;
+            share-audio <=> root.share-audio;
+            muted <=> root.muted;
+            deafened <=> root.deafened;
+            share-options-open <=> root.share-options-open;
+            sharing: root.sharing;
+            watching: root.watching != "";
+            mute-changed(m) => { root.mute-changed(m); }
+            deafen-changed(on) => { root.deafen-changed(on); }
+            leave-call => { root.leave(); }
+            start-share(m, q, a) => { root.start-share(m, q, a); }
+            stop-share => { root.stop-share(); }
+            watch(peer) => { root.watch(peer); }
+            open-sound-settings => {
+                root.settings-section = 1;
+                root.app-settings-open = true;
+            }
             settings-open <=> root.group-settings-open;
             group: root.chat-group;
             can-manage: root.chat-can-manage;
@@ -1940,8 +1982,18 @@ export component MainWindow inherits Window {
             cancel-compose => { root.cancel-compose(); }
             toggle-block => { root.toggle-block(); }
             draft-changed(t) => { root.draft-changed(t); }
+            attach => { root.choose-file(); }
+            paste-image => { return root.paste-image(); }
+            download-attachment(id) => { root.download-attachment(id); }
+            preview-attachment(id) => { root.preview-attachment(id); }
+            load-older => { root.load-older(); }
+            history-more: root.history-more;
+            history-tick: root.history-tick;
+            notice: root.chat-notice;
         }
         if root.voice-selected: CallView {
+            width: parent.width;
+            height: parent.height;
             managed: root.signed-in;
             has-participation: root.has-participation;
             compact: root.compact;
@@ -2065,28 +2117,10 @@ export component MainWindow inherits Window {
                                 SectionHeader { text: "НАСТРОЙКИ"; }
                             }
                             NavItem {
-                                text: "Внешний вид";
-                                icon: Icons.palette;
+                                text: "Общее";
+                                icon: Icons.gear;
                                 selected: root.settings-section == 0;
                                 clicked => { root.settings-section = 0; }
-                            }
-                            NavItem {
-                                text: "Уведомления";
-                                icon: Icons.bell;
-                                selected: root.settings-section == 1;
-                                clicked => { root.settings-section = 1; }
-                            }
-                            NavItem {
-                                text: "Голос";
-                                icon: Icons.mic;
-                                selected: root.settings-section == 2;
-                                clicked => { root.settings-section = 2; }
-                            }
-                            NavItem {
-                                text: "Приложение";
-                                icon: Icons.app;
-                                selected: root.settings-section == 3;
-                                clicked => { root.settings-section = 3; }
                                 if root.update-available: Rectangle {
                                     x: parent.width - 18px;
                                     y: (parent.height - self.height) / 2;
@@ -2095,6 +2129,18 @@ export component MainWindow inherits Window {
                                     border-radius: 4px;
                                     background: Theme.success;
                                 }
+                            }
+                            NavItem {
+                                text: "Звук";
+                                icon: Icons.mic;
+                                selected: root.settings-section == 1;
+                                clicked => { root.settings-section = 1; }
+                            }
+                            NavItem {
+                                text: "Аккаунт";
+                                icon: Icons.users;
+                                selected: root.settings-section == 2;
+                                clicked => { root.settings-section = 2; }
                             }
                             Rectangle { vertical-stretch: 1; }
                             Text {
@@ -2113,9 +2159,8 @@ export component MainWindow inherits Window {
                             padding-left: 24px;
                             padding-right: 12px;
                             Text {
-                                text: root.settings-section == 0 ? "Внешний вид"
-                                    : root.settings-section == 1 ? "Уведомления"
-                                    : root.settings-section == 2 ? "Голос" : "Приложение";
+                                text: root.settings-section == 1 ? "Звук"
+                                    : root.settings-section == 2 ? "Аккаунт" : "Общее";
                                 color: Theme.text-strong;
                                 font-size: 20px;
                                 font-weight: 700;
@@ -2139,7 +2184,7 @@ export component MainWindow inherits Window {
                                 padding-top: 4px;
                                 spacing: 10px;
                                 alignment: start;
-                                // Appearance.
+                                // General: appearance, notifications, tray and updates.
                                 if root.settings-section == 0: SectionHeader { text: "ТЕМА"; }
                                 if root.settings-section == 0: HorizontalLayout {
                                     spacing: 12px;
@@ -2180,20 +2225,20 @@ export component MainWindow inherits Window {
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }
-                                // Notifications.
-                                if root.settings-section == 1: ToggleRow {
+                                if root.settings-section == 0: SectionHeader { text: "УВЕДОМЛЕНИЯ"; }
+                                if root.settings-section == 0: ToggleRow {
                                     text: "Уведомления о сообщениях";
                                     description: "Всплывающее уведомление Windows, когда окно свёрнуто или неактивно.";
                                     checked <=> root.notifications-enabled;
                                     toggled => { root.alerts-changed(root.notifications-enabled, root.sounds-enabled, root.sound-volume); }
                                 }
-                                if root.settings-section == 1: ToggleRow {
+                                if root.settings-section == 0: ToggleRow {
                                     text: "Звуки";
                                     description: "Новое сообщение, входящий звонок, вход и выход из звонка.";
                                     checked <=> root.sounds-enabled;
                                     toggled => { root.alerts-changed(root.notifications-enabled, root.sounds-enabled, root.sound-volume); }
                                 }
-                                if root.settings-section == 1: VerticalLayout {
+                                if root.settings-section == 0: VerticalLayout {
                                     padding-left: 10px;
                                     padding-right: 10px;
                                     spacing: 8px;
@@ -2231,7 +2276,7 @@ export component MainWindow inherits Window {
                                     }
                                 }
                                 // Voice.
-                                if root.settings-section == 2: VoiceSettings {
+                                if root.settings-section == 1: VoiceSettings {
                                     mic-level: root.mic-level;
                                     self-speaking: root.self-speaking;
                                     dsp-available: root.dsp-available;
@@ -2250,8 +2295,8 @@ export component MainWindow inherits Window {
                                     remote-volume-changed(v) => { root.remote-volume-changed(v); }
                                     vad-changed(on, t) => { root.vad-changed(on, t); }
                                 }
-                                // Application.
-                                if root.settings-section == 3: ToggleRow {
+                                // General application behavior.
+                                if root.settings-section == 0: ToggleRow {
                                     text: "Сворачивать в трей при закрытии окна";
                                     description: root.tray-available
                                         ? "Звонок и переписка продолжают работать в фоне; «Выйти» в меню значка завершает приложение."
@@ -2260,9 +2305,9 @@ export component MainWindow inherits Window {
                                     checked <=> root.close-to-tray;
                                     toggled(on) => { root.close-to-tray-changed(on); }
                                 }
-                                if root.settings-section == 3: Rectangle { height: 6px; }
-                                if root.settings-section == 3: SectionHeader { text: "ОБНОВЛЕНИЯ"; }
-                                if root.settings-section == 3: Rectangle {
+                                if root.settings-section == 0: Rectangle { height: 6px; }
+                                if root.settings-section == 0: SectionHeader { text: "ОБНОВЛЕНИЯ"; }
+                                if root.settings-section == 0: Rectangle {
                                     border-radius: 10px;
                                     background: root.update-available ? Theme.accent-soft : Theme.hover;
                                     HorizontalLayout {
@@ -2293,9 +2338,9 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                if root.settings-section == 3: Rectangle { height: 6px; }
-                                if root.settings-section == 3: SectionHeader { text: "ВЫХОД"; }
-                                if root.settings-section == 3: HorizontalLayout {
+                                if root.settings-section == 2: Rectangle { height: 6px; }
+                                if root.settings-section == 2: SectionHeader { text: "ВЫХОД"; }
+                                if root.settings-section == 2: HorizontalLayout {
                                     spacing: 8px;
                                     alignment: start;
                                     if root.signed-in: AppButton {
@@ -2312,6 +2357,10 @@ export component MainWindow inherits Window {
                                         kind: ButtonKind.danger;
                                         clicked => { root.quit-app(); }
                                     }
+                                }
+                                if root.settings-section == 2: SectionHeader { text: "О ПРИЛОЖЕНИИ"; }
+                                if root.settings-section == 2: AboutSlint {
+                                    height: 150px;
                                 }
                             }
                         }

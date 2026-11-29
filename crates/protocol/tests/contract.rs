@@ -598,6 +598,7 @@ fn chat_message_field_numbers_are_pinned() {
         created_at_ms: 9,
         edited_at_ms: 10,
         deleted: true,
+        attachment: None,
     };
     assert_eq!(
         m.encode_to_vec(),
@@ -610,11 +611,26 @@ fn chat_message_field_numbers_are_pinned() {
         client_nonce: "n".into(),
         body: "b".into(),
         reply_to_id: "r".into(),
+        attachment_id: String::new(),
     };
     assert_eq!(
         send.encode_to_vec(),
         vec![0x0A, 1, b'n', 0x12, 1, b'b', 0x1A, 1, b'r']
     );
+    let mut with_file = send;
+    with_file.attachment_id = "f".into();
+    assert_eq!(
+        with_file.encode_to_vec(),
+        vec![0x0A, 1, b'n', 0x12, 1, b'b', 0x1A, 1, b'r', 0x22, 1, b'f']
+    );
+    let m = v1::ChatMessage {
+        attachment: Some(v1::Attachment {
+            attachment_id: "f".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(m.encode_to_vec(), vec![0x6A, 3, 0x0A, 1, b'f']);
 }
 
 #[test]

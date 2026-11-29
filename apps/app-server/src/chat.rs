@@ -206,7 +206,6 @@ pub async fn unblock(
 
 // ---- Conversations ----
 
-#[derive(sqlx::FromRow)]
 struct ConvRow {
     id: Uuid,
     kind: String,
@@ -216,7 +215,20 @@ struct ConvRow {
     change_seq: i64,
 }
 
-#[derive(sqlx::FromRow)]
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ConvRow {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> sqlx::Result<Self> {
+        use sqlx::Row as _;
+        Ok(Self {
+            id: row.try_get("id")?,
+            kind: row.try_get("kind")?,
+            title: row.try_get("title")?,
+            created_at: row.try_get("created_at")?,
+            message_seq: row.try_get("message_seq")?,
+            change_seq: row.try_get("change_seq")?,
+        })
+    }
+}
+
 struct MemberRow {
     conversation_id: Uuid,
     user_id: Uuid,
@@ -226,6 +238,22 @@ struct MemberRow {
     membership_revision: i64,
     username_display: String,
     display_name: String,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for MemberRow {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> sqlx::Result<Self> {
+        use sqlx::Row as _;
+        Ok(Self {
+            conversation_id: row.try_get("conversation_id")?,
+            user_id: row.try_get("user_id")?,
+            role: row.try_get("role")?,
+            delivered_sequence: row.try_get("delivered_sequence")?,
+            read_sequence: row.try_get("read_sequence")?,
+            membership_revision: row.try_get("membership_revision")?,
+            username_display: row.try_get("username_display")?,
+            display_name: row.try_get("display_name")?,
+        })
+    }
 }
 
 /// Conversations of `me` (all, or just `only`) as `me` sees them.
@@ -438,14 +466,14 @@ pub async fn notify_contacts_changed(
 
 // ---- Messages ----
 
-struct Access {
+pub(crate) struct Access {
     /// Direct conversation: sending is allowed (no block either way).
-    can_send: bool,
-    members: Vec<Uuid>,
+    pub(crate) can_send: bool,
+    pub(crate) members: Vec<Uuid>,
 }
 
 /// `me` is a member of `conv` (else 404, so non-members learn nothing).
-async fn access(pool: &PgPool, conv: Uuid, me: Uuid) -> ApiResult<Access> {
+pub(crate) async fn access(pool: &PgPool, conv: Uuid, me: Uuid) -> ApiResult<Access> {
     access_on(&mut *pool.acquire().await?, conv, me).await
 }
 
@@ -487,7 +515,6 @@ async fn access_on(conn: &mut sqlx::PgConnection, conv: Uuid, me: Uuid) -> ApiRe
 
 const BLOCKED: &str = "you cannot message this user";
 
-#[derive(sqlx::FromRow)]
 struct MsgRow {
     id: Uuid,
     conversation_id: Uuid,
@@ -501,11 +528,49 @@ struct MsgRow {
     created_at: time::OffsetDateTime,
     edited_at: Option<time::OffsetDateTime>,
     deleted_at: Option<time::OffsetDateTime>,
+    attachment_id: Option<Uuid>,
+    attachment_name: Option<String>,
+    attachment_type: Option<String>,
+    attachment_size: Option<i64>,
+    attachment_hash: Option<String>,
+    attachment_image: Option<bool>,
 }
 
-const MSG_COLS: &str = "id, conversation_id, server_sequence, change_seq, author_id, client_nonce, \
-                        body, reply_to_id, created_at, edited_at, deleted_at, \
-                        (SELECT u.display_name FROM users u WHERE u.id = messages.author_id) AS author_display_name";
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for MsgRow {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> sqlx::Result<Self> {
+        use sqlx::Row as _;
+        Ok(Self {
+            id: row.try_get("id")?,
+            conversation_id: row.try_get("conversation_id")?,
+            server_sequence: row.try_get("server_sequence")?,
+            change_seq: row.try_get("change_seq")?,
+            author_id: row.try_get("author_id")?,
+            author_display_name: row.try_get("author_display_name")?,
+            client_nonce: row.try_get("client_nonce")?,
+            body: row.try_get("body")?,
+            reply_to_id: row.try_get("reply_to_id")?,
+            created_at: row.try_get("created_at")?,
+            edited_at: row.try_get("edited_at")?,
+            deleted_at: row.try_get("deleted_at")?,
+            attachment_id: row.try_get("attachment_id")?,
+            attachment_name: row.try_get("attachment_name")?,
+            attachment_type: row.try_get("attachment_type")?,
+            attachment_size: row.try_get("attachment_size")?,
+            attachment_hash: row.try_get("attachment_hash")?,
+            attachment_image: row.try_get("attachment_image")?,
+        })
+    }
+}
+
+const MSG_COLS: &str = "messages.id, messages.conversation_id, messages.server_sequence, messages.change_seq, messages.author_id, messages.client_nonce, \
+                        messages.body, messages.reply_to_id, messages.created_at, messages.edited_at, messages.deleted_at, \
+                        (SELECT u.display_name FROM users u WHERE u.id = messages.author_id) AS author_display_name, \
+                        messages.attachment_id, \
+                        (SELECT a.file_name FROM attachments a WHERE a.id = messages.attachment_id) AS attachment_name, \
+                        (SELECT a.content_type FROM attachments a WHERE a.id = messages.attachment_id) AS attachment_type, \
+                        (SELECT a.size_bytes FROM attachments a WHERE a.id = messages.attachment_id) AS attachment_size, \
+                        (SELECT a.sha256 FROM attachments a WHERE a.id = messages.attachment_id) AS attachment_hash, \
+                        (SELECT a.image FROM attachments a WHERE a.id = messages.attachment_id) AS attachment_image";
 
 impl MsgRow {
     /// The nonce is the author's own idempotency key: others do not get it.
@@ -527,6 +592,18 @@ impl MsgRow {
             created_at_ms: ms(self.created_at),
             edited_at_ms: self.edited_at.map(ms).unwrap_or(0),
             deleted: self.deleted_at.is_some(),
+            attachment: if self.deleted_at.is_some() {
+                None
+            } else {
+                self.attachment_id.map(|id| v1::Attachment {
+                    attachment_id: id.to_string(),
+                    file_name: self.attachment_name.clone().unwrap_or_default(),
+                    content_type: self.attachment_type.clone().unwrap_or_default(),
+                    size_bytes: self.attachment_size.unwrap_or(0).max(0) as u64,
+                    sha256: self.attachment_hash.clone().unwrap_or_default(),
+                    image: self.attachment_image.unwrap_or(false),
+                })
+            },
         }
     }
 }
@@ -650,7 +727,19 @@ pub async fn send_message(
 ) -> ApiResult<(StatusCode, Proto<v1::ChatMessage>)> {
     let conv = parse_id(&conv)?;
     proto::validate_nonce(&req.client_nonce)?;
-    proto::validate_message_body(&req.body)?;
+    if req.body.is_empty() && req.attachment_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "a message must contain text or one attachment",
+        ));
+    }
+    if !req.body.is_empty() {
+        proto::validate_message_body(&req.body)?;
+    }
+    let attachment_id = if req.attachment_id.is_empty() {
+        None
+    } else {
+        Some(parse_id(&req.attachment_id)?)
+    };
     let reply_to = if req.reply_to_id.is_empty() {
         None
     } else {
@@ -695,10 +784,25 @@ pub async fn send_message(
             ));
         }
     }
+    if let Some(id) = attachment_id {
+        let uploader: Option<Uuid> = sqlx::query_scalar(
+            "SELECT uploader_id FROM attachments
+             WHERE id = $1 AND conversation_id = $2 AND message_id IS NULL FOR UPDATE",
+        )
+        .bind(id)
+        .bind(conv)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if uploader != Some(me.user_id) {
+            return Err(ApiError::bad_request(
+                "attachment is not an upload of this member",
+            ));
+        }
+    }
     let row: MsgRow = sqlx::query_as(&format!(
         "INSERT INTO messages (id, conversation_id, server_sequence, change_seq, author_id,
-                               client_nonce, body, reply_to_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {MSG_COLS}"
+                               client_nonce, body, reply_to_id, attachment_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING {MSG_COLS}"
     ))
     .bind(Uuid::new_v4())
     .bind(conv)
@@ -708,8 +812,16 @@ pub async fn send_message(
     .bind(&req.client_nonce)
     .bind(&req.body)
     .bind(reply_to)
+    .bind(attachment_id)
     .fetch_one(&mut *tx)
     .await?;
+    if let Some(id) = attachment_id {
+        sqlx::query("UPDATE attachments SET message_id = $1, expires_at = NULL WHERE id = $2")
+            .bind(row.id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     // The author has seen their own message on the sending device.
     sqlx::query(
         "UPDATE conversation_members
@@ -806,15 +918,25 @@ pub async fn delete_message(
         tx.rollback().await?;
         return Ok(Proto(row.to_proto(me.user_id)));
     }
+    let file_id = row.attachment_id;
     let row: MsgRow = sqlx::query_as(&format!(
-        "UPDATE messages SET body = NULL, deleted_at = now(), change_seq = $2
+        "UPDATE messages SET body = NULL, deleted_at = now(), change_seq = $2, attachment_id = NULL
           WHERE id = $1 RETURNING {MSG_COLS}"
     ))
     .bind(msg)
     .bind(change)
     .fetch_one(&mut *tx)
     .await?;
+    if let Some(id) = file_id {
+        sqlx::query("DELETE FROM attachments WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
+    if let (Some(store), Some(id)) = (&state.attachments, file_id) {
+        store.remove(id).await;
+    }
     fan_out(&state, &acc.members, &row, S::MessageDeleted);
     Ok(Proto(row.to_proto(me.user_id)))
 }

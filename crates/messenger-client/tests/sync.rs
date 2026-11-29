@@ -24,7 +24,16 @@ struct Server {
 }
 
 async fn serve(db: &str, addr: Option<SocketAddr>) -> (SocketAddr, Server) {
+    serve_config(db, addr, None).await
+}
+
+async fn serve_config(
+    db: &str,
+    addr: Option<SocketAddr>,
+    attachments: Option<PathBuf>,
+) -> (SocketAddr, Server) {
     let config = Config {
+        attachment_dir: attachments,
         database_url: Some(db.to_owned()),
         database_pool: 8,
         limits: Limits::relaxed(),
@@ -43,9 +52,16 @@ async fn serve(db: &str, addr: Option<SocketAddr>) -> (SocketAddr, Server) {
     };
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(turbo_pancake_app_server::serve(listener, config, async {
-        let _ = rx.await;
-    }));
+    let task = tokio::spawn(async move {
+        let result = turbo_pancake_app_server::serve(listener, config, async {
+            let _ = rx.await;
+        })
+        .await;
+        if let Err(e) = &result {
+            eprintln!("test server failed: {e}");
+        }
+        result
+    });
     (
         addr,
         Server {
@@ -79,6 +95,8 @@ struct Client {
     errors: Vec<String>,
     /// Live messages from others (notification cues).
     incoming: Vec<IncomingMessage>,
+    files: HashMap<String, PathBuf>,
+    history: HashMap<String, bool>,
 }
 
 fn cache_dir(name: &str) -> PathBuf {
@@ -92,6 +110,10 @@ fn cache_dir(name: &str) -> PathBuf {
 
 impl Client {
     fn start(addr: SocketAddr, cache: &str) -> Self {
+        Self::start_with_limit(addr, cache, 500)
+    }
+
+    fn start_with_limit(addr: SocketAddr, cache: &str, view_limit: u32) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let service = Service::start(
             ServiceConfig {
@@ -99,7 +121,7 @@ impl Client {
                 device_name: format!("test {cache}"),
                 client_version: "test".into(),
                 cache_dir: Some(cache_dir(cache)),
-                view_limit: 500,
+                view_limit,
                 tls: None,
             },
             move |u| {
@@ -121,6 +143,8 @@ impl Client {
             ready: None,
             errors: Vec::new(),
             incoming: Vec::new(),
+            files: HashMap::new(),
+            history: HashMap::new(),
         }
     }
 
@@ -157,6 +181,15 @@ impl Client {
             }
             Update::Error(e) => self.errors.push(e),
             Update::Incoming(m) => self.incoming.push(m),
+            Update::History {
+                conversation_id,
+                has_more,
+            } => {
+                self.history.insert(conversation_id, has_more);
+            }
+            Update::AttachmentReady { id, path } | Update::Downloaded { id, path, .. } => {
+                self.files.insert(id, path);
+            }
         }
     }
 
@@ -167,8 +200,11 @@ impl Client {
             match tokio::time::timeout_at(end, self.rx.recv()).await {
                 Ok(Some(u)) => self.apply(u),
                 _ => panic!(
-                    "timed out waiting for {what}; status {:?}, errors {:?}",
-                    self.status, self.errors
+                    "timed out waiting for {what}; status {:?}, errors {:?}, history {:?}, message counts {:?}",
+                    self.status,
+                    self.errors,
+                    self.history,
+                    self.messages.values().map(Vec::len).collect::<Vec<_>>()
                 ),
             }
         }
@@ -211,8 +247,12 @@ fn database() -> Option<String> {
 
 /// alice and bob signed in with a direct conversation open on alice's side.
 async fn pair(addr: SocketAddr, tag: &str) -> (Client, Client, String) {
-    let mut alice = Client::start(addr, &format!("{tag}-alice"));
-    let mut bob = Client::start(addr, &format!("{tag}-bob"));
+    pair_limited(addr, tag, 500).await
+}
+
+async fn pair_limited(addr: SocketAddr, tag: &str, limit: u32) -> (Client, Client, String) {
+    let mut alice = Client::start_with_limit(addr, &format!("{tag}-alice"), limit);
+    let mut bob = Client::start_with_limit(addr, &format!("{tag}-bob"), limit);
     alice.sign_up("alice").await;
     bob.sign_up("bob").await;
     alice.cmd(Command::StartDirect {
@@ -643,6 +683,7 @@ async fn group_offline_removal_purges_pending_and_stale_events_cannot_restore_ac
                 client_nonce: "existing".into(),
                 body: "existing history".into(),
                 reply_to_id: String::new(),
+                attachment_id: String::new(),
             },
         )
         .await
@@ -754,6 +795,7 @@ async fn group_offline_removal_purges_pending_and_stale_events_cannot_restore_ac
                 client_nonce: "removed-author".into(),
                 body: "former member message".into(),
                 reply_to_id: String::new(),
+                attachment_id: String::new(),
             },
         )
         .await
@@ -1030,4 +1072,150 @@ async fn blocked_send_fails_visibly_and_revoked_session_signs_out() {
     alice.stop().await;
     bob.stop().await;
     srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_survives_offline_restart_and_download_is_verified() {
+    let Some(db) = database() else { return };
+    let dir = std::env::temp_dir().join(format!("tp-client-file-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("photo.png");
+    let bytes = include_bytes!("../../../assets/icon/turbo-pancake-64.png").to_vec();
+    std::fs::write(&source, &bytes).unwrap();
+    let (addr, server) = serve_config(&db, None, Some(dir.clone())).await;
+    let (mut alice, mut bob, conv) = pair(addr, "file").await;
+    alice.cmd(Command::Open {
+        conversation_id: Some(conv.clone()),
+    });
+    bob.cmd(Command::Open {
+        conversation_id: Some(conv.clone()),
+    });
+    server.stop().await;
+    alice.cmd(Command::SendFile {
+        conversation_id: conv.clone(),
+        path: source.clone(),
+        body: "Фото к звонку".into(),
+        reply_to_id: String::new(),
+    });
+    alice
+        .until("file is queued offline", |c| {
+            c.msgs(&conv)
+                .last()
+                .is_some_and(|m| m.state == MessageState::Pending && m.attachment.is_some())
+        })
+        .await;
+    let user = alice.user.clone().unwrap();
+    let token = alice.token.clone();
+    alice.stop().await;
+    let (_, server) = serve_config(&db, Some(addr), Some(dir.clone())).await;
+    let mut resumed = Client::start(addr, "file-alice");
+    resumed.cmd(Command::Resume { token, user });
+    resumed
+        .until("resumed online", |c| c.status == Status::Online)
+        .await;
+    resumed.cmd(Command::Open {
+        conversation_id: Some(conv.clone()),
+    });
+    resumed
+        .until("queued file sent after restart", |c| {
+            c.msgs(&conv).last().is_some_and(|m| {
+                matches!(
+                    m.state,
+                    MessageState::Sent | MessageState::Delivered | MessageState::Read
+                ) && m.attachment.as_ref().is_some_and(|a| !a.sha256.is_empty())
+            })
+        })
+        .await;
+    let file = resumed
+        .msgs(&conv)
+        .last()
+        .unwrap()
+        .attachment
+        .clone()
+        .unwrap();
+    assert!(file.image);
+    bob.until("file reaches the other member", |c| {
+        c.msgs(&conv).last().is_some_and(|m| {
+            m.attachment
+                .as_ref()
+                .is_some_and(|a| a.attachment_id == file.attachment_id)
+        })
+    })
+    .await;
+    bob.cmd(Command::FetchAttachment {
+        attachment: file.clone(),
+        save_as: None,
+    });
+    bob.until("image downloaded", |c| {
+        c.files.contains_key(&file.attachment_id)
+    })
+    .await;
+    assert_eq!(
+        std::fs::read(&bob.files[&file.attachment_id]).unwrap(),
+        bytes
+    );
+    let destination = cache_dir("file-download").join("photo.png");
+    let _ = std::fs::remove_file(&destination);
+    bob.cmd(Command::FetchAttachment {
+        attachment: file.clone(),
+        save_as: Some(destination.clone()),
+    });
+    bob.until("explicit download", |c| {
+        c.files.get(&file.attachment_id) == Some(&destination)
+    })
+    .await;
+    assert_eq!(std::fs::read(destination).unwrap(), bytes);
+    for client in [&mut bob, &mut resumed] {
+        client.stop().await;
+    }
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_loads_older_pages_exactly_once() {
+    let Some(db) = database() else { return };
+    let (addr, server) = serve(&db, None).await;
+    let (mut alice, mut bob, conv) = pair_limited(addr, "history", 50).await;
+    bob.cmd(Command::Open {
+        conversation_id: Some(conv.clone()),
+    });
+    for i in 0..120 {
+        alice.cmd(Command::Send {
+            conversation_id: conv.clone(),
+            body: i.to_string(),
+            reply_to_id: String::new(),
+        });
+    }
+    bob.until("newest fifty", |c| {
+        c.msgs(&conv).len() == 50 && c.msgs(&conv).last().is_some_and(|m| m.body == "119")
+    })
+    .await;
+    let mut api = turbo_pancake_messenger_client::api::Api::new(&format!("http://{addr}"));
+    api.set_token(Some(bob.token.clone()));
+    let page = api.history(&conv, 0, 100).await.unwrap();
+    assert_eq!(page.messages.len(), 100);
+    assert!(page.has_more);
+    bob.cmd(Command::LoadOlder {
+        conversation_id: conv.clone(),
+    });
+    bob.until("first older page", |c| {
+        c.msgs(&conv).len() == 100 && c.history.get(&conv) == Some(&true)
+    })
+    .await;
+    bob.cmd(Command::LoadOlder {
+        conversation_id: conv.clone(),
+    });
+    bob.until("last partial page", |c| {
+        c.msgs(&conv).len() == 120 && c.history.get(&conv) == Some(&false)
+    })
+    .await;
+    let messages = bob.msgs(&conv);
+    assert_eq!(messages.first().unwrap().body, "0");
+    assert_eq!(messages.last().unwrap().body, "119");
+    let ids: std::collections::HashSet<_> = messages.iter().map(|m| &m.message_id).collect();
+    assert_eq!(ids.len(), 120);
+    alice.stop().await;
+    bob.stop().await;
+    server.stop().await;
 }

@@ -91,6 +91,7 @@ fn send_req(nonce: &str) -> Vec<u8> {
         client_nonce: nonce.into(),
         body: "hello".into(),
         reply_to_id: String::new(),
+        attachment_id: String::new(),
     }
     .encode_to_vec()
 }

@@ -8,9 +8,10 @@
 
 ## Decision
 
-1. **Storage.** PostgreSQL ≥ 15 through SQLx (runtime-checked queries, no compile-time
-   database), migrations in `migrations/` embedded with `sqlx::migrate!` and applied at
-   start. IDs are UUIDv4 (immutable, not enumerable). Without `--database-url` the server
+1. **Storage.** PostgreSQL ≥ 15 through the PostgreSQL-only SQLx facade in
+   `crates/pg-sqlx` (runtime-checked queries, no compile-time database). Its migration
+   list embeds the same `migrations/*.sql` and is compared with the directory in a test;
+   migrations are applied at start. IDs are UUIDv4 (immutable, not enumerable). Without `--database-url` the server
    still runs calls (S1–S4 tests, benches) and answers the messenger API with `503`.
 2. **Ordering and sync.** Each conversation row holds two counters bumped in the same
    transaction that writes a message (the row lock serialises writers):

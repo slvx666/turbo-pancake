@@ -15,7 +15,8 @@
 #   windows/client/turbo-pancake.exe      launcher  } the package contents (the client
 #   windows/client/turbo-pancake-desktop.exe client } alone is signed as the update)
 #   tools/turbo-pancake-update.exe        offline signing tool (owner's machine only)
-#   server/install-server.sh, server/src.tar.gz
+#   server/install-server.sh, server/src.tar.gz, server/SERVER_FRIEND_GUIDE.md
+#   server/SHA256SUMS
 #   update/manifest.json, update/files/<v>/...   only with -UpdateKey
 #   release.json, SHA256SUMS
 #
@@ -187,6 +188,12 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail 'install-server.sh not in the tree' }
 } finally { Pop-Location }
 [IO.File]::WriteAllText((Join-Path $server 'install-server.sh'), ($bytes -replace "`r`n", "`n").TrimEnd("`n") + "`n", (New-Object Text.UTF8Encoding($false)))
+# Short administrator checklist alongside the binaries and inside the server bundle.
+$friendGuide = Join-Path $workspacePath 'docs/SERVER_FRIEND_GUIDE.md'
+Copy-Item $friendGuide (Join-Path $Out 'SERVER_FRIEND_GUIDE.md')
+Copy-Item $friendGuide (Join-Path $server 'SERVER_FRIEND_GUIDE.md')
+$serverLines = foreach ($rel in (Files-Of $server)) { "$(Sha256 (Join-Path $server $rel))  $rel" }
+[IO.File]::WriteAllText((Join-Path $server 'SHA256SUMS'), (($serverLines -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
 
 $signed = $false
 if ($UpdateKey) {

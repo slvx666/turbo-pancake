@@ -1,0 +1,19 @@
+export struct MemberRow {
+    peer-id: string,
+    name: string,
+    speaking: bool,
+    volume: float,
+    info: string,
+    initials: string,
+    avatar: int,
+}
+
+export struct ShareRow {
+    peer-id: string,
+    name: string,
+    info: string,
+    watching: bool,
+    preview: image,
+    has-preview: bool,
+    preview-ssrc: int,
+}

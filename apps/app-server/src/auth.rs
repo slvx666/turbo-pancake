@@ -147,11 +147,21 @@ async fn create_session(
     Ok((token, id, ms(expires)))
 }
 
-#[derive(sqlx::FromRow)]
 pub struct UserRow {
     pub id: Uuid,
     pub username_display: String,
     pub display_name: String,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for UserRow {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> sqlx::Result<Self> {
+        use sqlx::Row as _;
+        Ok(Self {
+            id: row.try_get("id")?,
+            username_display: row.try_get("username_display")?,
+            display_name: row.try_get("display_name")?,
+        })
+    }
 }
 
 impl UserRow {
