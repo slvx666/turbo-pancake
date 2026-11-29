@@ -474,6 +474,7 @@ async fn connection(socket: WebSocket, state: AppState, _permit: OwnedSemaphoreP
         && state.registry.unregister(u.user_id, u.conn_id)
         && let Some(pool) = &state.db
     {
+        crate::events::touch_last_seen(pool, &state.registry, u.user_id).await;
         crate::events::announce_presence(pool.clone(), state.registry.clone(), u.user_id);
     }
     tracing::debug!(peer = ?session.peer_id, ?reason, "connection closed");
@@ -572,7 +573,10 @@ async fn handle_frame(bytes: &[u8], s: &mut Session, state: &AppState) -> Flow {
                 return Flow::Close;
             };
             s.display_name = row.display_name.clone();
-            user = Some(row.to_proto(true));
+            state
+                .registry
+                .set_invisible(row.id, row.presence == "invisible");
+            user = Some(row.to_self());
             signed = Some((auth, pool));
         }
         s.peer_id = Some(id.clone());
@@ -600,6 +604,7 @@ async fn handle_frame(bytes: &[u8], s: &mut Session, state: &AppState) -> Flow {
                 conn_id,
             });
             if first {
+                crate::events::touch_last_seen(&pool, &state.registry, auth.user_id).await;
                 crate::events::announce_presence(pool, state.registry.clone(), auth.user_id);
             }
         }

@@ -83,6 +83,12 @@ pub enum ValidationError {
     Token,
     #[error("group title must be 1..={MAX_GROUP_TITLE_CHARS} printable characters, not blank")]
     GroupTitle,
+    #[error("a reaction must be one emoji")]
+    Reaction,
+    #[error("status text must be at most {MAX_STATUS_TEXT_CHARS} printable characters")]
+    StatusText,
+    #[error("about must be at most {MAX_ABOUT_CHARS} characters")]
+    About,
 }
 
 // ---- Messenger limits (S5, ADR 0013) ----
@@ -106,6 +112,117 @@ pub const MAX_CHANGES_PAGE: u32 = 500;
 /// Content type of API bodies.
 pub const API_CONTENT_TYPE: &str = "application/x-protobuf";
 
+// ---- 2.x phases 2, 4, 5 (docs/FEATURES_PLAN.md, migration 0005) ----
+
+/// Attachments of one message (album).
+pub const MAX_ALBUM: usize = 10;
+/// Different emoji one member may put on one message, and on a message in total.
+pub const MAX_REACTIONS_PER_MEMBER: usize = 3;
+pub const MAX_REACTIONS_PER_MESSAGE: usize = 20;
+/// "Delete for me" of at most this many messages at once.
+pub const MAX_HIDE_BATCH: usize = 100;
+/// A member's "typing" reaches the others at most this often...
+pub const TYPING_INTERVAL_MS: u64 = 4_000;
+/// ...and is shown for this long unless repeated (or ended by the member's message).
+pub const TYPING_TTL_MS: u64 = 6_000;
+pub const MAX_STATUS_TEXT_CHARS: usize = 128;
+pub const MAX_ABOUT_CHARS: usize = 190;
+/// Largest picture accepted as an avatar.
+pub const MAX_AVATAR_BYTES: usize = 10 * 1024 * 1024;
+/// Avatar sides served by the server.
+pub const AVATAR_SMALL: u32 = 64;
+pub const AVATAR_LARGE: u32 = 256;
+/// Bars of a voice message waveform.
+pub const MAX_WAVEFORM_BARS: usize = 100;
+/// `muted_until_ms` meaning "for ever".
+pub const MUTED_FOREVER: i64 = -1;
+/// Search page size.
+pub const MAX_SEARCH_PAGE: u32 = 50;
+/// Longest link the server previews.
+pub const MAX_LINK_URL_LEN: usize = 2048;
+
+/// One emoji (also a ZWJ sequence or one with modifiers): no ASCII letters, digits,
+/// spaces or control characters, at most 32 bytes.
+pub fn validate_reaction(emoji: &str) -> Result<(), ValidationError> {
+    let ok = !emoji.is_empty()
+        && emoji.len() <= 32
+        && emoji.chars().count() <= 10
+        && emoji
+            .chars()
+            .all(|c| !c.is_ascii() || c == '#' || c == '*' || c.is_ascii_digit())
+        && !emoji.chars().any(|c| c.is_control() || c.is_whitespace())
+        && emoji.chars().any(|c| !c.is_ascii());
+    if ok {
+        Ok(())
+    } else {
+        Err(ValidationError::Reaction)
+    }
+}
+
+pub fn validate_status_text(text: &str) -> Result<(), ValidationError> {
+    if text.chars().count() <= MAX_STATUS_TEXT_CHARS && !text.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err(ValidationError::StatusText)
+    }
+}
+
+/// "About me": line breaks allowed, other control characters not.
+pub fn validate_about(text: &str) -> Result<(), ValidationError> {
+    if text.chars().count() <= MAX_ABOUT_CHARS
+        && !text.chars().any(|c| c.is_control() && c != '\n')
+    {
+        Ok(())
+    } else {
+        Err(ValidationError::About)
+    }
+}
+
+/// Who a message's text mentions (shared by server and clients, so both agree).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mentions {
+    /// Lowercase usernames (`username_key`), each once, in order of appearance.
+    pub usernames: Vec<String>,
+    /// `@все`, `@всем`, `@all` or `@everyone`.
+    pub all: bool,
+}
+
+/// `@username` where `@` starts the text or follows a character that is not a letter,
+/// digit, `_` or `@` (so e-mail addresses do not count). Text inside `` `code` `` counts
+/// too: the rule stays simple and predictable.
+pub fn mentions(body: &str) -> Mentions {
+    let mut out = Mentions::default();
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let starts = chars[i] == '@'
+            && (i == 0 || {
+                let p = chars[i - 1];
+                !(p.is_alphanumeric() || p == '_' || p == '@')
+            });
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+            j += 1;
+        }
+        let word: String = chars[i + 1..j].iter().collect::<String>().to_lowercase();
+        match word.as_str() {
+            "все" | "всем" | "all" | "everyone" => out.all = true,
+            w if validate_username(w).is_ok() || RESERVED_USERNAMES.contains(&w) => {
+                if validate_username(w).is_ok() && !out.usernames.iter().any(|u| u == w) {
+                    out.usernames.push(w.to_owned());
+                }
+            }
+            _ => {}
+        }
+        i = j.max(i + 1);
+    }
+    out
+}
+
 /// Names nobody may register (service names and names that look like staff).
 const RESERVED_USERNAMES: &[&str] = &[
     "admin",
@@ -127,6 +244,7 @@ const RESERVED_USERNAMES: &[&str] = &[
     "anonymous",
     "everyone",
     "here",
+    "all",
     "me",
     "turbo_pancake",
     "turbopancake",
@@ -472,6 +590,29 @@ mod tests {
             assert!(validate_username(bad).is_err(), "{bad}");
         }
         assert_eq!(username_key("Alice_99"), "alice_99");
+    }
+
+    #[test]
+    fn mentions_and_reactions() {
+        let m = mentions("@Bob, глянь; @все сюда. mail@host.ru @vera_s @bob");
+        assert_eq!(m.usernames, vec!["bob", "vera_s"]);
+        assert!(m.all);
+        assert_eq!(mentions("@ALL").all, true);
+        assert_eq!(mentions("@allan").usernames, vec!["allan"]);
+        assert!(!mentions("@allan").all);
+        assert!(mentions("x@bob").usernames.is_empty());
+        assert!(mentions("@ab").usernames.is_empty(), "too short for a username");
+        for ok in ["👍", "❤️", "👨‍👩‍👧", "🇷🇺", "#️⃣", "🔥"] {
+            assert!(validate_reaction(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "a", "ok", "👍 ", "1", &"😀".repeat(9)] {
+            assert!(validate_reaction(bad).is_err(), "{bad}");
+        }
+        assert!(validate_username("all").is_err(), "reserved for @all");
+        assert!(validate_about("строка\nещё").is_ok());
+        assert!(validate_about(&"я".repeat(191)).is_err());
+        assert!(validate_status_text("в отпуске 🌴").is_ok());
+        assert!(validate_status_text("a\nb").is_err());
     }
 
     #[test]

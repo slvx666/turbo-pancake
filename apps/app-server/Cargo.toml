@@ -41,6 +41,8 @@ prost.workspace = true
 turbo-pancake-tls.workspace = true
 tokio-rustls.workspace = true
 turbo-pancake-update = { workspace = true, default-features = false }
+# Link previews (2.x phase 4): pages are fetched with the same rustls stack as clients.
+reqwest.workspace = true
 
 [dev-dependencies]
 turbo-pancake-pg-test.workspace = true

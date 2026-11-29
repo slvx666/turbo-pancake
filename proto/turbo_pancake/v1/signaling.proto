@@ -79,6 +79,9 @@ message ServerEnvelope {
     ConversationCall call_participant_left = 33;
     ConversationCall call_ended = 34;
     VoiceFeedback voice_feedback = 35;
+    // A member is typing (feature "typing"); clients show it for 6 s or until the
+    // member's next message.
+    TypingChanged typing = 36;
   }
 }
 
@@ -230,6 +233,16 @@ message MessageEvent {
 message PresenceChanged {
   string user_id = 1;
   bool online = 2;
+  // 2.x phase 5 (features "statuses", "last_seen"), as `User` fields 6–9.
+  UserPresence presence = 3;
+  string status_text = 4;
+  int64 status_expires_at_ms = 5;
+  int64 last_seen_at_ms = 6;
+}
+
+message TypingChanged {
+  string conversation_id = 1;
+  string user_id = 2;
 }
 
 message ConversationUpdated {
