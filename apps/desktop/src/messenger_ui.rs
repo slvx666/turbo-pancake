@@ -931,7 +931,7 @@ fn show_header(w: &MainWindow) {
 }
 
 fn update_calls(w: &MainWindow) {
-    let (title, incoming, incoming_title, label, has, ringback) = STATE.with_borrow(|s| {
+    let (title, incoming, incoming_title, label, has, ringback, here) = STATE.with_borrow(|s| {
         let name = |id: &str| {
             s.conversations
                 .iter()
@@ -949,8 +949,11 @@ fn update_calls(w: &MainWindow) {
             .calls
             .iter()
             .find(|c| Some(&c.conversation_id) == s.current.as_ref());
-        let label = if own.is_some_and(|c| Some(&c.conversation_id) == s.current.as_ref()) {
-            "Открыть звонок".into()
+        // Our call is in the open chat: its controls are in the call strip above the
+        // feed, so neither "Открыть звонок" button would do anything — hide both.
+        let here = own.is_some_and(|c| Some(&c.conversation_id) == s.current.as_ref());
+        let label = if here {
+            String::new()
         } else if let Some(c) = selected {
             format!("Войти в звонок ({})", c.participants.len())
         } else {
@@ -976,6 +979,7 @@ fn update_calls(w: &MainWindow) {
             label,
             own.is_some(),
             ringback,
+            here,
         )
     });
     alerts::with(|a| {
@@ -986,6 +990,7 @@ fn update_calls(w: &MainWindow) {
     w.set_active_call_title(title.into());
     w.set_incoming_title(incoming_title.into());
     w.set_chat_call_label(label.into());
+    w.set_call_here(here);
     w.set_has_participation(has);
 }
 
