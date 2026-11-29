@@ -5,8 +5,8 @@
 import { AboutSlint, ComboBox, Slider, Palette, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, RoundButton, RoundKind, CallControl, Toggle, ToggleRow, Pill, SectionHeader, Avatar, Field, Card, Tip, TooltipLayer } from "theme.slint";
 import { ConversationRow, GroupMemberRow, Sidebar, AuthPanel, ChatPanel } from "chat.slint";
-import { MemberRow, ShareRow, MessageRow } from "models.slint";
-export { Theme, ConversationRow, MessageRow, GroupMemberRow, MemberRow, ShareRow }
+import { MemberRow, ShareRow, MessageRow, SessionRow, BlockedRow } from "models.slint";
+export { Theme, ConversationRow, MessageRow, GroupMemberRow, MemberRow, ShareRow, SessionRow, BlockedRow }
 
 // A labelled form row (label over the control).
 component FormLabel inherits Text {
@@ -1409,6 +1409,15 @@ component NavItem inherits Rectangle {
 }
 
 // A theme choice drawn as a tiny window.
+// A group title in the settings section list ("ПОЛЬЗОВАТЕЛЬ", "ПРИЛОЖЕНИЕ").
+component SettingsGroup inherits HorizontalLayout {
+    in property <string> text;
+    padding-left: 10px;
+    padding-top: 10px;
+    height: 32px;
+    SectionHeader { text: root.text; }
+}
+
 component ThemeCard inherits Rectangle {
     in property <bool> dark-look;
     in property <bool> selected;
@@ -1781,7 +1790,23 @@ export component MainWindow inherits Window {
     callback alerts-changed(bool, bool, float);
     callback test-sound();
     // Settings window: 0 general, 1 sound, 2 account.
-    in-out property <int> settings-section;
+    in-out property <int> settings-section: 3;
+    // Settings → account (FEATURES_PLAN 1.5).
+    in property <string> user-username;
+    in property <[SessionRow]> account-sessions;
+    in property <[BlockedRow]> blocked-users;
+    in property <string> account-notice;
+    in property <string> server-about;
+    callback load-account();
+    callback set-display-name(string);
+    callback change-password(string, string);
+    callback revoke-session(string);
+    callback revoke-other-sessions();
+    callback unblock-user(string);
+    callback feed-bubbles-changed(bool);
+    changed app-settings-open => {
+        if root.app-settings-open && root.signed-in { root.load-account(); }
+    }
     // The call view's voice settings panel.
     in-out property <bool> voice-panel-open;
     // Narrow window (S7 step 3): the sidebar collapses behind a rail button.
@@ -1970,7 +1995,7 @@ export component MainWindow inherits Window {
             stop-share => { root.stop-share(); }
             watch(peer) => { root.watch(peer); }
             open-sound-settings => {
-                root.settings-section = 1;
+                root.settings-section = 3;
                 root.app-settings-open = true;
             }
             settings-open <=> root.group-settings-open;
@@ -2106,12 +2131,10 @@ export component MainWindow inherits Window {
         background: #00000001;
     }
 
-    // Settings: a modal window over everything (Esc or a click outside closes it).
+    // Settings: the whole window, sections on the left (FEATURES_PLAN 2.6); Esc or ✕ closes.
     if root.app-settings-open: Rectangle {
-        background: Theme.backdrop;
-        TouchArea {
-            clicked => { root.app-settings-open = false; }
-        }
+        background: Theme.bg-content;
+        TouchArea { }
         settings-keys := FocusScope {
             init => { self.focus(); }
             key-pressed(event) => {
@@ -2121,37 +2144,62 @@ export component MainWindow inherits Window {
                 }
                 reject
             }
-            Card {
-                property <length> w: min(760px, root.width - 32px);
-                property <length> h: min(560px, root.height - 32px);
-                x: (root.width - self.w) / 2;
-                y: (root.height - self.h) / 2;
-                width: self.w;
-                height: self.h;
-                radius: 14px;
-                fill: Theme.bg-content;
-                TouchArea { }
-                HorizontalLayout {
-                    // Section list.
-                    Rectangle {
-                        width: root.compact ? 170px : 210px;
-                        background: Theme.bg-sidebar;
-                        border-top-left-radius: 14px;
-                        border-bottom-left-radius: 14px;
+            HorizontalLayout {
+                // Section list, right-aligned in a wide window like Discord's.
+                Rectangle {
+                    horizontal-stretch: root.compact ? 0 : 1;
+                    min-width: root.compact ? 180px : 220px;
+                    background: Theme.bg-sidebar;
+                    HorizontalLayout {
+                        alignment: end;
                         VerticalLayout {
+                            width: root.compact ? 180px : 220px;
                             padding: 12px;
-                            padding-top: 18px;
+                            padding-top: 24px;
                             spacing: 2px;
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                height: 26px;
-                                SectionHeader { text: "НАСТРОЙКИ"; }
-                            }
-                            NavItem {
-                                text: "Общее";
-                                icon: Icons.gear;
+                            if root.signed-in: SettingsGroup { text: "ПОЛЬЗОВАТЕЛЬ"; }
+                            if root.signed-in: NavItem {
+                                text: "Моя учётная запись";
+                                icon: Icons.users;
                                 selected: root.settings-section == 0;
                                 clicked => { root.settings-section = 0; }
+                            }
+                            if root.signed-in: NavItem {
+                                text: "Конфиденциальность";
+                                icon: Icons.lock;
+                                selected: root.settings-section == 1;
+                                clicked => { root.settings-section = 1; }
+                            }
+                            if root.signed-in: NavItem {
+                                text: "Устройства";
+                                icon: Icons.screen;
+                                selected: root.settings-section == 2;
+                                clicked => { root.settings-section = 2; }
+                            }
+                            SettingsGroup { text: "ПРИЛОЖЕНИЕ"; }
+                            NavItem {
+                                text: "Голос и видео";
+                                icon: Icons.mic;
+                                selected: root.settings-section == 3;
+                                clicked => { root.settings-section = 3; }
+                            }
+                            NavItem {
+                                text: "Уведомления";
+                                icon: Icons.bell;
+                                selected: root.settings-section == 4;
+                                clicked => { root.settings-section = 4; }
+                            }
+                            NavItem {
+                                text: "Внешний вид";
+                                icon: Icons.palette;
+                                selected: root.settings-section == 5;
+                                clicked => { root.settings-section = 5; }
+                            }
+                            NavItem {
+                                text: "Расширенные";
+                                icon: Icons.sliders;
+                                selected: root.settings-section == 6;
+                                clicked => { root.settings-section = 6; }
                                 if root.update-available: Rectangle {
                                     x: parent.width - 18px;
                                     y: (parent.height - self.height) / 2;
@@ -2162,114 +2210,286 @@ export component MainWindow inherits Window {
                                 }
                             }
                             NavItem {
-                                text: "Звук";
-                                icon: Icons.mic;
-                                selected: root.settings-section == 1;
-                                clicked => { root.settings-section = 1; }
+                                text: "О программе";
+                                icon: Icons.info;
+                                selected: root.settings-section == 7;
+                                clicked => { root.settings-section = 7; }
                             }
-                            NavItem {
-                                text: "Аккаунт";
-                                icon: Icons.users;
-                                selected: root.settings-section == 2;
-                                clicked => { root.settings-section = 2; }
+                            Rectangle { height: 8px; }
+                            Rectangle { height: 1px; background: Theme.separator; }
+                            if root.signed-in: NavItem {
+                                text: "Выйти";
+                                icon: Icons.logout;
+                                selected: false;
+                                clicked => {
+                                    root.app-settings-open = false;
+                                    root.logout();
+                                }
                             }
                             Rectangle { vertical-stretch: 1; }
-                            Text {
-                                x: 10px;
-                                text: root.build-info;
-                                color: Theme.text-faint;
-                                font-size: 10px;
-                                wrap: word-wrap;
-                            }
                         }
                     }
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        HorizontalLayout {
-                            height: 56px;
-                            padding-left: 24px;
-                            padding-right: 12px;
-                            Text {
-                                text: root.settings-section == 1 ? "Звук"
-                                    : root.settings-section == 2 ? "Аккаунт" : "Общее";
-                                color: Theme.text-strong;
-                                font-size: 20px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                IconButton {
-                                    icon: Icons.close;
-                                    tooltip: "Закрыть (Esc)";
-                                    round: true;
-                                    clicked => { root.app-settings-open = false; }
+                }
+                // The section itself.
+                Rectangle {
+                    horizontal-stretch: 2;
+                    HorizontalLayout {
+                        VerticalLayout {
+                            max-width: 760px;
+                            horizontal-stretch: 1;
+                            HorizontalLayout {
+                                height: 64px;
+                                padding-left: 32px;
+                                padding-right: 16px;
+                                padding-top: 12px;
+                                Text {
+                                    text: root.settings-section == 0 ? "Моя учётная запись"
+                                        : root.settings-section == 1 ? "Конфиденциальность"
+                                        : root.settings-section == 2 ? "Устройства"
+                                        : root.settings-section == 3 ? "Голос и видео"
+                                        : root.settings-section == 4 ? "Уведомления"
+                                        : root.settings-section == 5 ? "Внешний вид"
+                                        : root.settings-section == 6 ? "Расширенные" : "О программе";
+                                    color: Theme.text-strong;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
                                 }
-                            }
-                        }
-                        ScrollView {
-                            vertical-stretch: 1;
-                            VerticalLayout {
-                                padding: 24px;
-                                padding-top: 4px;
-                                spacing: 10px;
-                                alignment: start;
-                                // General: appearance, notifications, tray and updates.
-                                if root.settings-section == 0: SectionHeader { text: "ТЕМА"; }
-                                if root.settings-section == 0: HorizontalLayout {
-                                    spacing: 12px;
-                                    alignment: start;
-                                    ThemeCard {
-                                        text: "Тёмная";
-                                        dark-look: true;
-                                        selected: Theme.dark;
-                                        clicked => {
-                                            root.apply-theme(true);
-                                            root.theme-changed(true);
-                                        }
-                                    }
-                                    ThemeCard {
-                                        text: "Светлая";
-                                        dark-look: false;
-                                        selected: !Theme.dark;
-                                        clicked => {
-                                            root.apply-theme(false);
-                                            root.theme-changed(false);
-                                        }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconButton {
+                                        icon: Icons.close;
+                                        tooltip: "Закрыть (Esc)";
+                                        round: true;
+                                        clicked => { root.app-settings-open = false; }
                                     }
                                 }
-                                if root.settings-section == 0: Rectangle { height: 8px; }
-                                if root.settings-section == 0: SectionHeader { text: "МАСШТАБ ИНТЕРФЕЙСА"; }
-                                if root.settings-section == 0: HorizontalLayout {
+                            }
+                            if root.account-notice != "": HorizontalLayout {
+                                padding-left: 32px;
+                                padding-right: 32px;
+                                Text {
+                                    text: root.account-notice;
+                                    color: Theme.accent-text;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            ScrollView {
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    padding: 32px;
+                                    padding-top: 8px;
+                                    spacing: 10px;
                                     alignment: start;
-                                    ComboBox {
-                                        width: 160px;
-                                        model: ["100 %", "125 %", "150 %", "175 %", "200 %"];
-                                        current-index <=> root.ui-scale-index;
-                                        selected => { root.ui-scale-changed(self.current-index); }
+                                // Account: name, password.
+                                if root.settings-section == 0: Rectangle {
+                                    border-radius: 12px;
+                                    background: Theme.bg-elevated;
+                                    HorizontalLayout {
+                                        padding: 16px;
+                                        spacing: 14px;
+                                        Avatar {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 64px;
+                                            initials: root.user-initials;
+                                            color-index: root.user-avatar;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Text {
+                                                text: root.user-name;
+                                                color: Theme.text-strong;
+                                                font-size: 18px;
+                                                font-weight: 700;
+                                            }
+                                            Text {
+                                                text: "@" + root.user-username;
+                                                color: Theme.text-muted;
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 0: SectionHeader { text: "ОТОБРАЖАЕМОЕ ИМЯ"; }
+                                if root.settings-section == 0: HorizontalLayout {
+                                    spacing: 8px;
+                                    name-field := Field {
+                                        field-height: 36px;
+                                        text: root.user-name;
+                                        placeholder: "Как вас видят друзья";
+                                        accepted(t) => { root.set-display-name(t); }
+                                    }
+                                    AppButton {
+                                        text: "Сохранить";
+                                        kind: ButtonKind.primary;
+                                        clicked => { root.set-display-name(name-field.text); }
                                     }
                                 }
                                 if root.settings-section == 0: Text {
-                                    text: "Масштаб применяется после перезапуска приложения.";
-                                    color: Theme.text-muted;
+                                    text: "@username изменить нельзя: по нему вас находят друзья.";
+                                    color: Theme.text-faint;
+                                    font-size: 12px;
+                                }
+                                if root.settings-section == 0: Rectangle { height: 8px; }
+                                if root.settings-section == 0: SectionHeader { text: "ПАРОЛЬ"; }
+                                if root.settings-section == 0: VerticalLayout {
+                                    spacing: 8px;
+                                    old-password := Field {
+                                        field-height: 36px;
+                                        input-type: InputType.password;
+                                        placeholder: "Текущий пароль";
+                                    }
+                                    new-password := Field {
+                                        field-height: 36px;
+                                        input-type: InputType.password;
+                                        placeholder: "Новый пароль (от 8 символов)";
+                                    }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        AppButton {
+                                            text: "Сменить пароль";
+                                            clicked => {
+                                                root.change-password(old-password.text, new-password.text);
+                                                old-password.text = "";
+                                                new-password.text = "";
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 0: Text {
+                                    text: "После смены пароля все остальные устройства выйдут из аккаунта.";
+                                    color: Theme.text-faint;
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }
-                                if root.settings-section == 0: SectionHeader { text: "УВЕДОМЛЕНИЯ"; }
-                                if root.settings-section == 0: ToggleRow {
+                                // Privacy: blocked users.
+                                if root.settings-section == 1: SectionHeader { text: "ЗАБЛОКИРОВАННЫЕ — " + root.blocked-users.length; }
+                                if root.settings-section == 1 && root.blocked-users.length == 0: Text {
+                                    text: "Вы никого не блокировали. Заблокировать можно в меню «⋮» личного чата.";
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 1: VerticalLayout {
+                                    spacing: 4px;
+                                    for b in root.blocked-users: Rectangle {
+                                        height: 52px;
+                                        border-radius: 8px;
+                                        background: Theme.bg-elevated;
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 8px;
+                                            spacing: 10px;
+                                            Avatar {
+                                                y: (parent.height - self.height) / 2;
+                                                size: 32px;
+                                                initials: b.initials;
+                                                color-index: b.avatar;
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                Text { text: b.name; color: Theme.text-strong; font-weight: 600; }
+                                                Text { text: "@" + b.username; color: Theme.text-muted; font-size: 12px; }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                AppButton {
+                                                    text: "Разблокировать";
+                                                    small: true;
+                                                    clicked => { root.unblock-user(b.id); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Devices: active sessions.
+                                if root.settings-section == 2: SectionHeader { text: "АКТИВНЫЕ СЕАНСЫ — " + root.account-sessions.length; }
+                                if root.settings-section == 2: VerticalLayout {
+                                    spacing: 4px;
+                                    for d in root.account-sessions: Rectangle {
+                                        height: 56px;
+                                        border-radius: 8px;
+                                        background: Theme.bg-elevated;
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 8px;
+                                            spacing: 12px;
+                                            Icon {
+                                                y: (parent.height - self.height) / 2;
+                                                icon: Icons.screen;
+                                                size: 22px;
+                                                tint: d.current ? Theme.success-text : Theme.text-muted;
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                Text {
+                                                    text: d.device + (d.current ? " · это устройство" : "");
+                                                    color: Theme.text-strong;
+                                                    font-weight: 600;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: "Активность: " + d.last-seen + " · вход: " + d.created;
+                                                    color: Theme.text-muted;
+                                                    font-size: 12px;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            if !d.current: VerticalLayout {
+                                                alignment: center;
+                                                AppButton {
+                                                    text: "Завершить";
+                                                    small: true;
+                                                    kind: ButtonKind.danger;
+                                                    clicked => { root.revoke-session(d.id); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 2 && root.account-sessions.length > 1: HorizontalLayout {
+                                    alignment: start;
+                                    AppButton {
+                                        text: "Завершить все другие сеансы";
+                                        kind: ButtonKind.danger;
+                                        clicked => { root.revoke-other-sessions(); }
+                                    }
+                                }
+                                if root.settings-section == 3: VoiceSettings {
+                                    mic-level: root.mic-level;
+                                    self-speaking: root.self-speaking;
+                                    dsp-available: root.dsp-available;
+                                    voice-activation <=> root.voice-activation;
+                                    vad-threshold <=> root.vad-threshold;
+                                    ns <=> root.ns;
+                                    aec <=> root.aec;
+                                    inputs: root.inputs;
+                                    outputs: root.outputs;
+                                    input-index <=> root.input-index;
+                                    output-index <=> root.output-index;
+                                    remote-volume <=> root.remote-volume;
+                                    dsp-changed(n, a) => { root.dsp-changed(n, a); }
+                                    input-selected(i) => { root.input-selected(i); }
+                                    output-selected(i) => { root.output-selected(i); }
+                                    remote-volume-changed(v) => { root.remote-volume-changed(v); }
+                                    vad-changed(on, t) => { root.vad-changed(on, t); }
+                                }
+                                if root.settings-section == 4: SectionHeader { text: "УВЕДОМЛЕНИЯ"; }
+                                if root.settings-section == 4: ToggleRow {
                                     text: "Уведомления о сообщениях";
                                     description: "Всплывающее уведомление Windows, когда окно свёрнуто или неактивно.";
                                     checked <=> root.notifications-enabled;
                                     toggled => { root.alerts-changed(root.notifications-enabled, root.sounds-enabled, root.sound-volume); }
                                 }
-                                if root.settings-section == 0: ToggleRow {
+                                if root.settings-section == 4: ToggleRow {
                                     text: "Звуки";
                                     description: "Новое сообщение, входящий звонок, вход и выход из звонка.";
                                     checked <=> root.sounds-enabled;
                                     toggled => { root.alerts-changed(root.notifications-enabled, root.sounds-enabled, root.sound-volume); }
                                 }
-                                if root.settings-section == 0: VerticalLayout {
+                                if root.settings-section == 4: VerticalLayout {
                                     padding-left: 10px;
                                     padding-right: 10px;
                                     spacing: 8px;
@@ -2306,28 +2526,54 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                // Voice.
-                                if root.settings-section == 1: VoiceSettings {
-                                    mic-level: root.mic-level;
-                                    self-speaking: root.self-speaking;
-                                    dsp-available: root.dsp-available;
-                                    voice-activation <=> root.voice-activation;
-                                    vad-threshold <=> root.vad-threshold;
-                                    ns <=> root.ns;
-                                    aec <=> root.aec;
-                                    inputs: root.inputs;
-                                    outputs: root.outputs;
-                                    input-index <=> root.input-index;
-                                    output-index <=> root.output-index;
-                                    remote-volume <=> root.remote-volume;
-                                    dsp-changed(n, a) => { root.dsp-changed(n, a); }
-                                    input-selected(i) => { root.input-selected(i); }
-                                    output-selected(i) => { root.output-selected(i); }
-                                    remote-volume-changed(v) => { root.remote-volume-changed(v); }
-                                    vad-changed(on, t) => { root.vad-changed(on, t); }
+                                if root.settings-section == 5: SectionHeader { text: "ТЕМА"; }
+                                if root.settings-section == 5: HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: start;
+                                    ThemeCard {
+                                        text: "Тёмная";
+                                        dark-look: true;
+                                        selected: Theme.dark;
+                                        clicked => {
+                                            root.apply-theme(true);
+                                            root.theme-changed(true);
+                                        }
+                                    }
+                                    ThemeCard {
+                                        text: "Светлая";
+                                        dark-look: false;
+                                        selected: !Theme.dark;
+                                        clicked => {
+                                            root.apply-theme(false);
+                                            root.theme-changed(false);
+                                        }
+                                    }
                                 }
-                                // General application behavior.
-                                if root.settings-section == 0: ToggleRow {
+                                if root.settings-section == 5: Rectangle { height: 8px; }
+                                if root.settings-section == 5: SectionHeader { text: "МАСШТАБ ИНТЕРФЕЙСА"; }
+                                if root.settings-section == 5: HorizontalLayout {
+                                    alignment: start;
+                                    ComboBox {
+                                        width: 160px;
+                                        model: ["100 %", "125 %", "150 %", "175 %", "200 %"];
+                                        current-index <=> root.ui-scale-index;
+                                        selected => { root.ui-scale-changed(self.current-index); }
+                                    }
+                                }
+                                if root.settings-section == 5: Text {
+                                    text: "Масштаб применяется после перезапуска приложения (без перезапуска — в следующих версиях).";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 5: SectionHeader { text: "ЛЕНТА СООБЩЕНИЙ"; }
+                                if root.settings-section == 5: ToggleRow {
+                                    text: "Пузыри";
+                                    description: "Свои сообщения справа, чужие слева (как в Telegram). Выключите для компактного списка.";
+                                    checked <=> root.feed-bubbles;
+                                    toggled(on) => { root.feed-bubbles-changed(on); }
+                                }
+                                if root.settings-section == 6: ToggleRow {
                                     text: "Сворачивать в трей при закрытии окна";
                                     description: root.tray-available
                                         ? "Звонок и переписка продолжают работать в фоне; «Выйти» в меню значка завершает приложение."
@@ -2336,9 +2582,9 @@ export component MainWindow inherits Window {
                                     checked <=> root.close-to-tray;
                                     toggled(on) => { root.close-to-tray-changed(on); }
                                 }
-                                if root.settings-section == 0: Rectangle { height: 6px; }
-                                if root.settings-section == 0: SectionHeader { text: "ОБНОВЛЕНИЯ"; }
-                                if root.settings-section == 0: Rectangle {
+                                if root.settings-section == 6: Rectangle { height: 6px; }
+                                if root.settings-section == 6: SectionHeader { text: "ОБНОВЛЕНИЯ"; }
+                                if root.settings-section == 6: Rectangle {
                                     border-radius: 10px;
                                     background: root.update-available ? Theme.accent-soft : Theme.hover;
                                     HorizontalLayout {
@@ -2369,19 +2615,10 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                if root.settings-section == 2: Rectangle { height: 6px; }
-                                if root.settings-section == 2: SectionHeader { text: "ВЫХОД"; }
-                                if root.settings-section == 2: HorizontalLayout {
-                                    spacing: 8px;
+                                if root.settings-section == 6: Rectangle { height: 6px; }
+                                if root.settings-section == 6: SectionHeader { text: "ВЫХОД"; }
+                                if root.settings-section == 6: HorizontalLayout {
                                     alignment: start;
-                                    if root.signed-in: AppButton {
-                                        text: "Выйти из аккаунта";
-                                        icon: Icons.logout;
-                                        clicked => {
-                                            root.app-settings-open = false;
-                                            root.logout();
-                                        }
-                                    }
                                     AppButton {
                                         text: "Выйти из приложения";
                                         icon: Icons.power;
@@ -2389,12 +2626,27 @@ export component MainWindow inherits Window {
                                         clicked => { root.quit-app(); }
                                     }
                                 }
-                                if root.settings-section == 2: SectionHeader { text: "О ПРИЛОЖЕНИИ"; }
-                                if root.settings-section == 2: AboutSlint {
-                                    height: 150px;
+                                // About: versions, what the server can do, the toolkit.
+                                if root.settings-section == 7: SectionHeader { text: "ВЕРСИЯ"; }
+                                if root.settings-section == 7: Text {
+                                    text: root.build-info;
+                                    color: Theme.text-normal;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 7 && root.signed-in: SectionHeader { text: "СЕРВЕР"; }
+                                if root.settings-section == 7 && root.signed-in: Text {
+                                    text: root.server-about;
+                                    color: Theme.text-normal;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 7: SectionHeader { text: "СДЕЛАНО НА"; }
+                                if root.settings-section == 7: AboutSlint {
+                                    height: 120px;
+                                }
                                 }
                             }
                         }
+                        Rectangle { horizontal-stretch: 0; }
                     }
                 }
             }

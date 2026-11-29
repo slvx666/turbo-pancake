@@ -193,6 +193,7 @@ impl Client {
                 self.files.insert(id, path);
             }
             Update::Server(info) => self.server = Some(info),
+            Update::Account { .. } | Update::Saved(_) => {}
         }
     }
 

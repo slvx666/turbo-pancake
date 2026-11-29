@@ -184,6 +184,23 @@ impl Api {
         self.send(Method::POST, "/v1/me/password", req).await
     }
 
+    /// `PATCH /v1/me`: the display name shown to others.
+    pub async fn update_profile(&self, display_name: &str) -> ApiResult<v1::User> {
+        self.send(
+            Method::PATCH,
+            "/v1/me",
+            &v1::UpdateProfileRequest {
+                display_name: display_name.into(),
+            },
+        )
+        .await
+    }
+
+    /// `GET /v1/blocks`: users this account blocked.
+    pub async fn blocked(&self) -> ApiResult<v1::UserList> {
+        self.get("/v1/blocks").await
+    }
+
     pub async fn sessions(&self) -> ApiResult<v1::SessionList> {
         self.get("/v1/sessions").await
     }

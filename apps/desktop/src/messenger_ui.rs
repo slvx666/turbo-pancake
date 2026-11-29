@@ -18,7 +18,7 @@ use turbo_pancake_messenger_client::{
 };
 use turbo_pancake_protocol::v1;
 
-use crate::{ConversationRow, GroupMemberRow, MainWindow, MessageRow};
+use crate::{BlockedRow, ConversationRow, GroupMemberRow, MainWindow, MessageRow, SessionRow};
 
 /// Scripted use for trials without input (`--login`, `--chat-with`, `--send`).
 #[derive(Clone, Debug, Default)]
@@ -309,6 +309,43 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
         }
     });
     window.on_open_link(|link| open_link(&link));
+    let s = service.clone();
+    let weak = window.as_weak();
+    window.on_load_account(move || {
+        if let Some(w) = weak.upgrade() {
+            w.set_account_notice("".into());
+        }
+        s.send(Command::LoadAccount);
+    });
+    let s = service.clone();
+    window.on_set_display_name(move |name| {
+        s.send(Command::SetDisplayName {
+            display_name: name.to_string(),
+        });
+    });
+    let s = service.clone();
+    window.on_change_password(move |old, new| {
+        s.send(Command::ChangePassword {
+            old_password: old.to_string(),
+            new_password: new.to_string(),
+        });
+    });
+    let s = service.clone();
+    window.on_revoke_session(move |id| {
+        s.send(Command::RevokeSession {
+            session_id: id.to_string(),
+        });
+    });
+    let s = service.clone();
+    window.on_revoke_other_sessions(move || s.send(Command::RevokeOtherSessions));
+    let s = service.clone();
+    window.on_unblock_user(move |id| {
+        s.send(Command::Block {
+            user_id: id.to_string(),
+            blocked: false,
+        });
+        s.send(Command::LoadAccount);
+    });
     let weak = window.as_weak();
     window.on_search_changed(move |text| {
         STATE.with_borrow_mut(|s| s.search = text.to_string());
@@ -1410,6 +1447,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             w.set_auth_busy(false);
             w.set_auth_error("".into());
             w.set_user_name(user.display_name.as_str().into());
+            w.set_user_username(user.username.as_str().into());
             w.set_user_initials(chat::initials(&user.display_name).into());
             w.set_user_avatar(chat::avatar_index(&user.user_id));
             if log {
@@ -1546,7 +1584,53 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             w.set_chat_notice(format!("Файл сохранён: {name}").into());
         }
         Update::AttachmentReady { .. } => {}
+        Update::Account { sessions, blocked } => {
+            let now = now_ms();
+            let rows: Vec<SessionRow> = sessions
+                .iter()
+                .map(|s| SessionRow {
+                    id: s.session_id.clone().into(),
+                    device: if s.device_name.is_empty() {
+                        "Устройство без названия".into()
+                    } else {
+                        s.device_name.clone().into()
+                    },
+                    last_seen: if s.current {
+                        "сейчас".into()
+                    } else {
+                        chat::format_time(s.last_seen_at_ms, local_offset_s(), now).into()
+                    },
+                    created: chat::format_time(s.created_at_ms, local_offset_s(), now).into(),
+                    current: s.current,
+                })
+                .collect();
+            let blocked: Vec<BlockedRow> = blocked
+                .iter()
+                .map(|u| BlockedRow {
+                    id: u.user_id.clone().into(),
+                    name: u.display_name.clone().into(),
+                    username: u.username.clone().into(),
+                    initials: chat::initials(&u.display_name).into(),
+                    avatar: chat::avatar_index(&u.user_id),
+                })
+                .collect();
+            w.set_account_sessions(ModelRc::new(VecModel::from(rows)));
+            w.set_blocked_users(ModelRc::new(VecModel::from(blocked)));
+        }
+        Update::Saved(text) => w.set_account_notice(text.into()),
         Update::Server(info) => {
+            w.set_server_about(
+                format!(
+                    "Версия сервера: {}. {}",
+                    if info.version.is_empty() {
+                        "неизвестна"
+                    } else {
+                        info.version.as_str()
+                    },
+                    chat::features_text(&info.features)
+                )
+                .into(),
+            );
             w.set_server_can_leave(info.has("leave_group"));
             w.set_server_can_clear(info.has("clear_history"));
             w.set_server_members_manage(info.has("member_manage"));
@@ -1562,7 +1646,9 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
         Update::Incoming(m) => alert_message(w, m),
         Update::Error(e) => {
             let text: SharedString = chat::error_text(&e).into();
-            if STATE.with_borrow(|s| s.signed_in) {
+            if STATE.with_borrow(|s| s.signed_in) && w.get_app_settings_open() {
+                w.set_account_notice(text);
+            } else if STATE.with_borrow(|s| s.signed_in) {
                 if current().is_some() {
                     w.set_chat_notice(text);
                 } else {

@@ -149,6 +149,22 @@ pub enum Command {
         user_id: String,
         blocked: bool,
     },
+    // ---- Account settings (FEATURES_PLAN 1.5) ----
+    /// Load the account page: sessions and blocked users (answered by `Account`).
+    LoadAccount,
+    SetDisplayName {
+        display_name: String,
+    },
+    /// Other devices are signed out by the server; this one gets a new token
+    /// (`SignedIn` again, so it is stored).
+    ChangePassword {
+        old_password: String,
+        new_password: String,
+    },
+    RevokeSession {
+        session_id: String,
+    },
+    RevokeOtherSessions,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -212,6 +228,13 @@ pub enum Update {
     },
     /// What the server can do (after every connect).
     Server(crate::api::ServerInfo),
+    /// The account page: active sessions (this one marked) and blocked users.
+    Account {
+        sessions: Vec<v1::SessionInfo>,
+        blocked: Vec<v1::User>,
+    },
+    /// An account setting was saved (shown as a short confirmation).
+    Saved(String),
     /// A live new message from someone else (not from this account, not an edit or a
     /// deletion, not loaded by a resync): the cue for notifications and sounds. Sent
     /// after the views it changed.
@@ -688,6 +711,11 @@ impl Worker {
             } => {
                 self.fetch_attachment(attachment, save_as).await;
             }
+            cmd @ (Command::LoadAccount
+            | Command::SetDisplayName { .. }
+            | Command::ChangePassword { .. }
+            | Command::RevokeSession { .. }
+            | Command::RevokeOtherSessions) => self.account(cmd).await,
             other => {
                 let flush = self.ws.is_some();
                 let Some(engine) = self.engine.as_mut() else {
@@ -864,9 +892,98 @@ impl Worker {
             | Command::LeaveCall { .. }
             | Command::DeclineCall { .. }
             | Command::LoadOlder { .. }
-            | Command::FetchAttachment { .. } => unreachable!("handled by worker"),
+            | Command::FetchAttachment { .. }
+            | Command::LoadAccount
+            | Command::SetDisplayName { .. }
+            | Command::ChangePassword { .. }
+            | Command::RevokeSession { .. }
+            | Command::RevokeOtherSessions => unreachable!("handled by worker"),
         }
         Ok((None, ch))
+    }
+
+    /// Account settings: each change is followed by a fresh account page.
+    async fn account(&mut self, cmd: Command) {
+        let Some(engine) = self.engine.as_mut() else {
+            self.emit(Update::Error("sign in first".into()));
+            return;
+        };
+        let done: Result<Option<&str>, ApiError> = match cmd {
+            Command::LoadAccount => Ok(None),
+            Command::SetDisplayName { display_name } => {
+                let name = display_name.trim().to_owned();
+                match engine.api.update_profile(&name).await {
+                    Ok(user) => {
+                        engine.me = user.clone();
+                        let token = engine.api.token().unwrap_or_default().to_owned();
+                        self.emit(Update::SignedIn { user, token });
+                        Ok(Some("Имя сохранено"))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Command::ChangePassword {
+                old_password,
+                new_password,
+            } => {
+                let req = v1::ChangePasswordRequest {
+                    old_password,
+                    new_password,
+                };
+                match engine.api.change_password(&req).await {
+                    Ok(auth) => {
+                        engine.api.set_token(Some(auth.token.clone()));
+                        let user = auth.user.clone().unwrap_or_else(|| engine.me.clone());
+                        self.emit(Update::SignedIn {
+                            user,
+                            token: auth.token,
+                        });
+                        Ok(Some("Пароль изменён, другие устройства вышли из аккаунта"))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Command::RevokeSession { session_id } => engine
+                .api
+                .revoke_session(&session_id)
+                .await
+                .map(|_| Some("Сеанс завершён")),
+            Command::RevokeOtherSessions => match engine.api.sessions().await {
+                Ok(list) => {
+                    let mut r = Ok(Some("Остальные сеансы завершены"));
+                    for s in list.sessions.iter().filter(|s| !s.current) {
+                        if let Err(e) = engine.api.revoke_session(&s.session_id).await {
+                            r = Err(e);
+                            break;
+                        }
+                    }
+                    r
+                }
+                Err(e) => Err(e),
+            },
+            _ => Ok(None),
+        };
+        match done {
+            Ok(Some(text)) => self.emit(Update::Saved(text.into())),
+            Ok(None) => {}
+            Err(e) if e.is_unauthenticated() => {
+                self.sign_out("session ended, sign in again", true);
+                return;
+            }
+            Err(e) => {
+                self.emit(Update::Error(e.to_string()));
+            }
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let (sessions, blocked) = (engine.api.sessions().await, engine.api.blocked().await);
+        if let (Ok(s), Ok(b)) = (sessions, blocked) {
+            self.emit(Update::Account {
+                sessions: s.sessions,
+                blocked: b.users,
+            });
+        }
     }
 
     async fn connect(&mut self) {

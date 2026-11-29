@@ -57,3 +57,22 @@ export struct MessageRow {
     emoji-only: bool,
     link: string,
 }
+
+// Settings → Devices (FEATURES_PLAN 1.5).
+export struct SessionRow {
+    id: string,
+    device: string,
+    // "сейчас", "сегодня в 14:05", "03.11.2026 22:17".
+    last-seen: string,
+    created: string,
+    current: bool,
+}
+
+// Settings → Privacy: a blocked user.
+export struct BlockedRow {
+    id: string,
+    name: string,
+    username: string,
+    initials: string,
+    avatar: int,
+}

@@ -499,6 +499,29 @@ impl Compose {
     }
 }
 
+/// What the server can do, in words (Settings → About).
+pub fn features_text(features: &[String]) -> String {
+    let has = |f: &str| features.iter().any(|x| x == f);
+    let mut can = Vec::new();
+    if has("attachments") {
+        can.push("файлы и фото");
+    }
+    if has("call_history") {
+        can.push("история звонков");
+    }
+    if has("leave_group") {
+        can.push("выход из групп");
+    }
+    if has("clear_history") {
+        can.push("очистка истории");
+    }
+    if can.is_empty() {
+        "Старый сервер: новые возможности появятся после его обновления.".to_owned()
+    } else {
+        format!("Поддерживает: {}.", can.join(", "))
+    }
+}
+
 /// Russian text for client errors coming from the server or the network.
 pub fn error_text(e: &str) -> String {
     match e {
@@ -511,6 +534,7 @@ pub fn error_text(e: &str) -> String {
         "only the group creator can manage it" => "Только создатель может изменять группу".into(),
         "only groups can be managed" => "Это действие доступно только в группе".into(),
         "service messages cannot be changed" => "Служебные сообщения нельзя изменить".into(),
+        "current password is wrong" => "Текущий пароль неверный".into(),
         "group is full (100 members)" => "В группе уже 100 участников".into(),
         "cannot remove the group creator" => "Создателя группы удалить нельзя".into(),
         e if e.starts_with("group title must be") => {

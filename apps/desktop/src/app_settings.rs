@@ -31,6 +31,8 @@ pub struct AppSettings {
     pub vad_threshold: i32,
     pub noise_suppression: bool,
     pub echo_cancellation: bool,
+    /// The feed as bubbles (FEATURES_PLAN 2.3); off — the compact list.
+    pub feed_bubbles: bool,
 }
 
 impl Default for AppSettings {
@@ -50,6 +52,7 @@ impl Default for AppSettings {
             vad_threshold: -45,
             noise_suppression: true,
             echo_cancellation: true,
+            feed_bubbles: true,
         }
     }
 }
@@ -111,6 +114,7 @@ impl AppSettings {
                 "echo_cancellation" => {
                     s.echo_cancellation = value.unwrap_or(s.echo_cancellation);
                 }
+                "feed_bubbles" => s.feed_bubbles = value.unwrap_or(s.feed_bubbles),
                 "sound_volume" => {
                     if let Ok(v) = raw.parse::<u32>() {
                         s.sound_volume = v.min(100) as u8;
@@ -127,7 +131,7 @@ impl AppSettings {
             "# turbo-pancake settings\nclose_to_tray={}\ndark_theme={}\nui_scale={}\n\
              tray_hint_shown={}\nnotifications={}\nsounds={}\nsound_volume={}\n\
              input_device={}\noutput_device={}\nremote_volume={}\nvoice_activation={}\n\
-             vad_threshold={}\nnoise_suppression={}\necho_cancellation={}\n",
+             vad_threshold={}\nnoise_suppression={}\necho_cancellation={}\nfeed_bubbles={}\n",
             self.close_to_tray,
             self.dark_theme,
             self.ui_scale,
@@ -142,6 +146,7 @@ impl AppSettings {
             self.vad_threshold,
             self.noise_suppression,
             self.echo_cancellation,
+            self.feed_bubbles,
         )
     }
 
@@ -194,6 +199,7 @@ mod tests {
             vad_threshold: -38,
             noise_suppression: false,
             echo_cancellation: false,
+            feed_bubbles: false,
         };
         assert_eq!(AppSettings::parse(&s.to_text()), s);
         assert_eq!(AppSettings::parse(""), AppSettings::default());

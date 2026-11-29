@@ -694,7 +694,7 @@ fn fill(ui: &MainWindow, scene: Scene) {
             ui.set_self_speaking(scene == Scene::CallSettings);
             if scene == Scene::CallSettings {
                 ui.set_app_settings_open(true);
-                ui.set_settings_section(1);
+                ui.set_settings_section(3);
             }
             if scene == Scene::CallShares {
                 let shares = vec![
@@ -738,11 +738,28 @@ fn fill(ui: &MainWindow, scene: Scene) {
             ui.set_chat_avatar(chat::avatar_index("u-bob"));
             ui.set_messages(rows(&direct_messages()));
             ui.set_app_settings_open(true);
+            ui.set_user_username("alice".into());
+            ui.set_account_sessions(ModelRc::new(VecModel::from(vec![
+                SessionRow {
+                    id: "s1".into(),
+                    device: "Рабочий ПК".into(),
+                    last_seen: "сейчас".into(),
+                    created: "01.11.2026 10:00".into(),
+                    current: true,
+                },
+                SessionRow {
+                    id: "s2".into(),
+                    device: "Ноутбук".into(),
+                    last_seen: "вчера в 22:14".into(),
+                    created: "12.11.2026 18:30".into(),
+                    current: false,
+                },
+            ])));
             ui.set_settings_section(match scene {
-                Scene::SettingsLook => 0,
-                Scene::SettingsAlerts => 0,
-                Scene::SettingsAccount => 2,
-                _ => 1,
+                Scene::SettingsLook => 5,
+                Scene::SettingsAlerts => 4,
+                Scene::SettingsAccount => 0,
+                _ => 3,
             });
         }
         Scene::SignIn | Scene::Empty => {}

@@ -862,6 +862,14 @@ fn window_lifecycle(window: &MainWindow, args: &Args, loaded: AppSettings) -> Op
             save();
         });
     }
+    window.set_feed_bubbles(settings.borrow().feed_bubbles);
+    {
+        let (settings, save) = (settings.clone(), save.clone());
+        window.on_feed_bubbles_changed(move |on| {
+            settings.borrow_mut().feed_bubbles = on;
+            save();
+        });
+    }
     {
         let (settings, save) = (settings.clone(), save.clone());
         window.on_theme_changed(move |dark| {
