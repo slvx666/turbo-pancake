@@ -213,6 +213,7 @@ struct ConvRow {
     created_at: time::OffsetDateTime,
     message_seq: i64,
     change_seq: i64,
+    cleared_sequence: i64,
 }
 
 impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ConvRow {
@@ -225,6 +226,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ConvRow {
             created_at: row.try_get("created_at")?,
             message_seq: row.try_get("message_seq")?,
             change_seq: row.try_get("change_seq")?,
+            cleared_sequence: row.try_get("cleared_sequence")?,
         })
     }
 }
@@ -264,9 +266,11 @@ pub(crate) async fn conversations_for(
     only: Option<Uuid>,
 ) -> sqlx::Result<Vec<v1::Conversation>> {
     let convs: Vec<ConvRow> = sqlx::query_as(
-        "SELECT c.id, c.kind, c.title, c.created_at, c.message_seq, c.change_seq
+        "SELECT c.id, c.kind, c.title, c.created_at, c.message_seq, c.change_seq,
+                m.cleared_sequence
            FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id
           WHERE m.user_id = $1 AND m.left_at IS NULL AND ($2::uuid IS NULL OR c.id = $2)
+            AND NOT (m.hidden AND c.message_seq <= m.cleared_sequence)
           ORDER BY c.created_at, c.id",
     )
     .bind(me)
@@ -352,6 +356,7 @@ pub(crate) async fn conversations_for(
                 created_at_ms: ms(c.created_at),
                 blocked_by_me: blocked,
                 can_send,
+                cleared_sequence: c.cleared_sequence,
             }
         })
         .collect())
@@ -413,6 +418,19 @@ pub async fn create_direct(
         .bind(high)
         .execute(&mut *tx)
         .await?;
+    } else {
+        // Opening a chat the caller deleted for themselves brings it back (empty).
+        sqlx::query(
+            "UPDATE conversation_members m SET hidden = false
+               FROM conversations c
+              WHERE c.id = m.conversation_id AND c.kind = 'direct'
+                AND c.direct_low = $1 AND c.direct_high = $2 AND m.user_id = $3",
+        )
+        .bind(low)
+        .bind(high)
+        .bind(me.user_id)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     let id = match created {
@@ -470,6 +488,8 @@ pub(crate) struct Access {
     /// Direct conversation: sending is allowed (no block either way).
     pub(crate) can_send: bool,
     pub(crate) members: Vec<Uuid>,
+    /// The caller's history boundary: messages up to it are not served to them.
+    pub(crate) cleared: i64,
 }
 
 /// `me` is a member of `conv` (else 404, so non-members learn nothing).
@@ -478,19 +498,19 @@ pub(crate) async fn access(pool: &PgPool, conv: Uuid, me: Uuid) -> ApiResult<Acc
 }
 
 async fn access_on(conn: &mut sqlx::PgConnection, conv: Uuid, me: Uuid) -> ApiResult<Access> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT m.user_id, c.kind FROM conversation_members m
+    let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT m.user_id, c.kind, m.cleared_sequence FROM conversation_members m
            JOIN conversations c ON c.id = m.conversation_id
           WHERE m.conversation_id = $1 AND m.left_at IS NULL",
     )
     .bind(conv)
     .fetch_all(&mut *conn)
     .await?;
-    let members: Vec<Uuid> = rows.iter().map(|(u, _)| *u).collect();
-    if !members.contains(&me) {
+    let members: Vec<Uuid> = rows.iter().map(|(u, _, _)| *u).collect();
+    let Some(cleared) = rows.iter().find(|(u, _, _)| *u == me).map(|r| r.2) else {
         return Err(ApiError::not_found());
-    }
-    let direct = rows.first().is_some_and(|(_, k)| k == "direct");
+    };
+    let direct = rows.first().is_some_and(|(_, k, _)| k == "direct");
     let can_send = if direct {
         match members.iter().find(|u| **u != me) {
             Some(other) => {
@@ -510,12 +530,16 @@ async fn access_on(conn: &mut sqlx::PgConnection, conv: Uuid, me: Uuid) -> ApiRe
     } else {
         true
     };
-    Ok(Access { can_send, members })
+    Ok(Access {
+        can_send,
+        members,
+        cleared,
+    })
 }
 
 const BLOCKED: &str = "you cannot message this user";
 
-struct MsgRow {
+pub(crate) struct MsgRow {
     id: Uuid,
     conversation_id: Uuid,
     server_sequence: i64,
@@ -534,6 +558,11 @@ struct MsgRow {
     attachment_size: Option<i64>,
     attachment_hash: Option<String>,
     attachment_image: Option<bool>,
+    service_code: Option<String>,
+    service_user: Option<Uuid>,
+    service_user_name: Option<String>,
+    service_text: String,
+    service_value: i64,
 }
 
 impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for MsgRow {
@@ -558,6 +587,11 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for MsgRow {
             attachment_size: row.try_get("attachment_size")?,
             attachment_hash: row.try_get("attachment_hash")?,
             attachment_image: row.try_get("attachment_image")?,
+            service_code: row.try_get("service_code")?,
+            service_user: row.try_get("service_user")?,
+            service_user_name: row.try_get("service_user_name")?,
+            service_text: row.try_get("service_text")?,
+            service_value: row.try_get("service_value")?,
         })
     }
 }
@@ -570,7 +604,10 @@ const MSG_COLS: &str = "messages.id, messages.conversation_id, messages.server_s
                         (SELECT a.content_type FROM attachments a WHERE a.id = messages.attachment_id) AS attachment_type, \
                         (SELECT a.size_bytes FROM attachments a WHERE a.id = messages.attachment_id) AS attachment_size, \
                         (SELECT a.sha256 FROM attachments a WHERE a.id = messages.attachment_id) AS attachment_hash, \
-                        (SELECT a.image FROM attachments a WHERE a.id = messages.attachment_id) AS attachment_image";
+                        (SELECT a.image FROM attachments a WHERE a.id = messages.attachment_id) AS attachment_image, \
+                        messages.service_code, messages.service_user, \
+                        (SELECT u.display_name FROM users u WHERE u.id = messages.service_user) AS service_user_name, \
+                        messages.service_text, messages.service_value";
 
 impl MsgRow {
     /// The nonce is the author's own idempotency key: others do not get it.
@@ -604,8 +641,199 @@ impl MsgRow {
                     image: self.attachment_image.unwrap_or(false),
                 })
             },
+            service: self.service_code.as_deref().map(|code| v1::ServiceEvent {
+                code: Service::from_db(code).map_or(0, |s| s.code() as i32),
+                target_user_id: self.service_user.map(|u| u.to_string()).unwrap_or_default(),
+                target_display_name: self.service_user_name.clone().unwrap_or_default(),
+                text: self.service_text.clone(),
+                duration_ms: self.service_value,
+            }),
         }
     }
+}
+
+/// What a service message records (stored as `service_code` + parameters).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Service {
+    GroupCreated { title: String },
+    MemberAdded { user: Uuid, name: String },
+    MemberRemoved { user: Uuid, name: String },
+    MemberLeft,
+    GroupRenamed { title: String },
+    CallEnded { duration_ms: i64 },
+    CallMissed,
+    CallDeclined,
+}
+
+impl Service {
+    fn db_code(&self) -> &'static str {
+        match self {
+            Self::GroupCreated { .. } => "group_created",
+            Self::MemberAdded { .. } => "member_added",
+            Self::MemberRemoved { .. } => "member_removed",
+            Self::MemberLeft => "member_left",
+            Self::GroupRenamed { .. } => "group_renamed",
+            Self::CallEnded { .. } => "call_ended",
+            Self::CallMissed => "call_missed",
+            Self::CallDeclined => "call_declined",
+        }
+    }
+
+    /// Enough to map a stored code to its protocol value (parameters come from columns).
+    fn from_db(code: &str) -> Option<Self> {
+        Some(match code {
+            "group_created" => Self::GroupCreated {
+                title: String::new(),
+            },
+            "member_added" => Self::MemberAdded {
+                user: Uuid::nil(),
+                name: String::new(),
+            },
+            "member_removed" => Self::MemberRemoved {
+                user: Uuid::nil(),
+                name: String::new(),
+            },
+            "member_left" => Self::MemberLeft,
+            "group_renamed" => Self::GroupRenamed {
+                title: String::new(),
+            },
+            "call_ended" => Self::CallEnded { duration_ms: 0 },
+            "call_missed" => Self::CallMissed,
+            "call_declined" => Self::CallDeclined,
+            _ => return None,
+        })
+    }
+
+    fn code(&self) -> v1::ServiceCode {
+        use v1::ServiceCode as C;
+        match self {
+            Self::GroupCreated { .. } => C::GroupCreated,
+            Self::MemberAdded { .. } => C::MemberAdded,
+            Self::MemberRemoved { .. } => C::MemberRemoved,
+            Self::MemberLeft => C::MemberLeft,
+            Self::GroupRenamed { .. } => C::GroupRenamed,
+            Self::CallEnded { .. } => C::CallEnded,
+            Self::CallMissed => C::CallMissed,
+            Self::CallDeclined => C::CallDeclined,
+        }
+    }
+
+    /// Readable text for clients that do not know service messages (shown after the
+    /// author's name). The app speaks Russian; the author's gender is unknown.
+    pub(crate) fn fallback(&self) -> String {
+        match self {
+            Self::GroupCreated { title } => format!("создал(а) группу «{title}»"),
+            Self::MemberAdded { name, .. } => format!("добавил(а) в группу: {name}"),
+            Self::MemberRemoved { name, .. } => format!("удалил(а) из группы: {name}"),
+            Self::MemberLeft => "покинул(а) группу".into(),
+            Self::GroupRenamed { title } => format!("переименовал(а) группу в «{title}»"),
+            Self::CallEnded { duration_ms } => {
+                format!("📞 Звонок · {}", call_duration(*duration_ms))
+            }
+            Self::CallMissed => "📞 Пропущенный звонок".into(),
+            Self::CallDeclined => "📞 Звонок отклонён".into(),
+        }
+    }
+
+    fn user(&self) -> Option<Uuid> {
+        match self {
+            Self::MemberAdded { user, .. } | Self::MemberRemoved { user, .. } => Some(*user),
+            _ => None,
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Self::GroupCreated { title } | Self::GroupRenamed { title } => title,
+            _ => "",
+        }
+    }
+
+    fn value(&self) -> i64 {
+        match self {
+            Self::CallEnded { duration_ms } => *duration_ms,
+            _ => 0,
+        }
+    }
+}
+
+/// `0:42`, `12:05`, `1:12:40`.
+pub(crate) fn call_duration(ms: i64) -> String {
+    let s = (ms.max(0) + 500) / 1000;
+    let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Writes a service message inside `tx` (the conversation row is locked by the bump, so
+/// it is ordered with every other write). The author has seen it. Send the returned row
+/// to the members with [`fan_out_created`] after the commit.
+pub(crate) async fn insert_service(
+    tx: &mut Transaction<'_, Postgres>,
+    conv: Uuid,
+    author: Uuid,
+    service: &Service,
+) -> sqlx::Result<MsgRow> {
+    let (seq, change) = bump(tx, conv, true).await?;
+    let row: MsgRow = sqlx::query_as(&format!(
+        "INSERT INTO messages (id, conversation_id, server_sequence, change_seq, author_id,
+                               client_nonce, body, service_code, service_user, service_text,
+                               service_value)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING {MSG_COLS}"
+    ))
+    .bind(Uuid::new_v4())
+    .bind(conv)
+    .bind(seq)
+    .bind(change)
+    .bind(author)
+    .bind(format!("service-{}", Uuid::new_v4()))
+    .bind(service.fallback())
+    .bind(service.db_code())
+    .bind(service.user())
+    .bind(service.text())
+    .bind(service.value())
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE conversation_members
+            SET delivered_sequence = GREATEST(delivered_sequence, $3),
+                read_sequence = GREATEST(read_sequence, $3)
+          WHERE conversation_id = $1 AND user_id = $2",
+    )
+    .bind(conv)
+    .bind(author)
+    .bind(seq)
+    .execute(&mut **tx)
+    .await?;
+    Ok(row)
+}
+
+pub(crate) fn fan_out_created(state: &AppState, members: &[Uuid], row: &MsgRow) {
+    fan_out(state, members, row, S::MessageCreated);
+}
+
+/// A service message in its own transaction (call history: no other write to join).
+pub(crate) async fn post_service(
+    state: &AppState,
+    pool: &PgPool,
+    conv: Uuid,
+    author: Uuid,
+    service: Service,
+) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    let row = insert_service(&mut tx, conv, author, &service).await?;
+    let members: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM conversation_members WHERE conversation_id = $1 AND left_at IS NULL",
+    )
+    .bind(conv)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    fan_out_created(state, &members, &row);
+    Ok(())
 }
 
 fn fan_out(state: &AppState, members: &[Uuid], row: &MsgRow, kind: fn(v1::MessageEvent) -> S) {
@@ -626,7 +854,7 @@ pub async fn history(
     RawQuery(q): RawQuery,
 ) -> ApiResult<Proto<v1::MessagePage>> {
     let conv = parse_id(&conv)?;
-    access(&pool, conv, me.user_id).await?;
+    let cleared = access(&pool, conv, me.user_id).await?.cleared;
     let before = query_num::<i64>(&q, "before")?
         .filter(|b| *b > 0)
         .unwrap_or(i64::MAX);
@@ -637,12 +865,14 @@ pub async fn history(
     let mut rows: Vec<MsgRow> = sqlx::query_as(&format!(
         "SELECT {MSG_COLS} FROM messages
           WHERE conversation_id = $1 AND server_sequence < $2 AND change_seq <= $4
+            AND server_sequence > $5
           ORDER BY server_sequence DESC LIMIT $3"
     ))
     .bind(conv)
     .bind(before)
     .bind(i64::from(limit) + 1)
     .bind(upto)
+    .bind(cleared)
     .fetch_all(&pool)
     .await?;
     let has_more = rows.len() > limit as usize;
@@ -657,7 +887,7 @@ pub async fn changes(
     RawQuery(q): RawQuery,
 ) -> ApiResult<Proto<v1::MessagePage>> {
     let conv = parse_id(&conv)?;
-    access(&pool, conv, me.user_id).await?;
+    let cleared = access(&pool, conv, me.user_id).await?.cleared;
     let after = query_num::<i64>(&q, "after")?.unwrap_or(0).max(0);
     let limit = query_num::<u32>(&q, "limit")?
         .unwrap_or(200)
@@ -666,12 +896,14 @@ pub async fn changes(
     let mut rows: Vec<MsgRow> = sqlx::query_as(&format!(
         "SELECT {MSG_COLS} FROM messages
           WHERE conversation_id = $1 AND change_seq > $2 AND change_seq <= $4
+            AND server_sequence > $5
           ORDER BY change_seq LIMIT $3"
     ))
     .bind(conv)
     .bind(after)
     .bind(i64::from(limit) + 1)
     .bind(upto)
+    .bind(cleared)
     .fetch_all(&pool)
     .await?;
     let has_more = rows.len() > limit as usize;
@@ -857,6 +1089,9 @@ async fn own_message(
     if row.author_id != me {
         return Err(ApiError::forbidden("only the author can change a message"));
     }
+    if row.service_code.is_some() {
+        return Err(ApiError::forbidden("service messages cannot be changed"));
+    }
     Ok(row)
 }
 
@@ -989,4 +1224,48 @@ pub async fn mark_read(
         }
     }
     Ok(Proto(receipt))
+}
+
+/// "Clear history" / "delete chat" for the caller only (see `ClearHistoryRequest`).
+pub async fn clear_history(
+    State(state): State<AppState>,
+    Db(pool): Db,
+    me: AuthUser,
+    Path(conv): Path<String>,
+    Proto(req): Proto<v1::ClearHistoryRequest>,
+) -> ApiResult<Proto<v1::Empty>> {
+    let conv = parse_id(&conv)?;
+    if !state.limiters.message_writes.check(&me.user_id) {
+        return Err(ApiError::rate_limited());
+    }
+    access(&pool, conv, me.user_id).await?;
+    let mut tx = pool.begin().await?;
+    // Ordered with message writes: everything committed so far is below the boundary.
+    sqlx::query("SELECT id FROM conversations WHERE id = $1 FOR UPDATE")
+        .bind(conv)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE conversation_members m
+            SET cleared_sequence = c.message_seq, hidden = $3,
+                delivered_sequence = GREATEST(m.delivered_sequence, c.message_seq),
+                read_sequence = GREATEST(m.read_sequence, c.message_seq)
+           FROM conversations c
+          WHERE c.id = m.conversation_id AND m.conversation_id = $1 AND m.user_id = $2
+            AND m.left_at IS NULL",
+    )
+    .bind(conv)
+    .bind(me.user_id)
+    .bind(req.hide)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    // The caller's other devices drop their copies; nobody else is affected.
+    state.registry.send(
+        me.user_id,
+        S::ConversationUpdated(v1::ConversationUpdated {
+            conversation_id: conv.to_string(),
+        }),
+    );
+    Ok(Proto(v1::Empty {}))
 }

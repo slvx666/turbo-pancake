@@ -4,7 +4,8 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, Pill, SectionHeader, Avatar, Field, Card } from "theme.slint";
-import { MemberRow, ShareRow } from "models.slint";
+import { MemberRow, ShareRow, MessageRow } from "models.slint";
+import { MessageBubble } from "feed.slint";
 import { CallStrip } from "call_strip.slint";
 
 export struct ConversationRow {
@@ -23,39 +24,14 @@ export struct ConversationRow {
     initials: string,
     avatar: int,
     last-time: string,
+    // FEATURES_PLAN 2.1: the draft text, people in the group's voice, missed calls.
+    draft: string,
+    voice-count: int,
+    missed: int,
 }
 
 export struct GroupMemberRow { id: string, name: string, creator: bool, initials: string, avatar: int }
 
-export struct MessageRow {
-    key: string,
-    author: string,
-    time: string,
-    body: string,
-    mine: bool,
-    // Same author as the message above within a few minutes: no header line.
-    grouped: bool,
-    has-reply: bool,
-    reply-author: string,
-    reply-text: string,
-    edited: bool,
-    deleted: bool,
-    // Own messages: "", "отправляется", "отправлено", "доставлено", "прочитано".
-    state: string,
-    failed: bool,
-    error: string,
-    // Presentation (chat.rs): avatar, "14:05" for grouped lines, date separator text.
-    initials: string,
-    avatar: int,
-    clock: string,
-    day: string,
-    attachment-id: string,
-    attachment-name: string,
-    attachment-size: string,
-    attachment-is-image: bool,
-    attachment-image: image,
-    attachment-image-ready: bool,
-}
 
 component ConversationItem inherits Rectangle {
     in property <ConversationRow> item;
@@ -125,7 +101,24 @@ component ConversationItem inherits Rectangle {
                         overflow: elide;
                         horizontal-stretch: 1;
                     }
-                    if root.item.last-time != "": Text {
+                    // People talking in this conversation right now.
+                    if root.item.voice-count > 0: HorizontalLayout {
+                        spacing: 2px;
+                        Icon {
+                            y: (parent.height - self.height) / 2;
+                            icon: Icons.volume;
+                            size: 14px;
+                            tint: Theme.success-text;
+                        }
+                        Text {
+                            text: root.item.voice-count;
+                            color: Theme.success-text;
+                            font-size: 11px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if root.item.last-time != "" && root.item.voice-count == 0: Text {
                         text: root.item.last-time;
                         color: root.item.unread > 0 ? Theme.accent-text : Theme.text-faint;
                         font-size: 11px;
@@ -135,13 +128,20 @@ component ConversationItem inherits Rectangle {
                 HorizontalLayout {
                     spacing: 6px;
                     if root.item.has-draft: Text {
-                        text: "Черновик";
-                        color: Theme.danger-text;
+                        text: "Черновик:";
+                        color: Theme.accent-text;
                         font-size: 12px;
                         font-weight: 600;
                     }
+                    if root.item.missed > 0 && !root.item.has-draft: Icon {
+                        y: (parent.height - self.height) / 2;
+                        icon: Icons.phone;
+                        filled: true;
+                        size: 12px;
+                        tint: Theme.danger-text;
+                    }
                     Text {
-                        text: root.item.has-draft ? "" : root.item.last-text;
+                        text: root.item.has-draft ? root.item.draft : root.item.last-text;
                         color: root.item.unread > 0 ? Theme.text-normal : Theme.text-muted;
                         font-size: 12px;
                         overflow: elide;
@@ -178,8 +178,23 @@ export component Sidebar inherits Rectangle {
     // The voice-connected panel: shown while in a call.
     in property <bool> in-call;
     in property <string> call-name;
+    // `view::CallPhase` (1 connecting, 2 waiting, 3 talking, 4 reconnecting, 5 ended).
+    in property <int> call-phase;
+    property <int> call-seconds;
+    property <string> call-detail: root.call-phase == 1 ? "подключаемся…"
+        : root.call-phase == 2 ? "ждём ответа"
+        : root.call-phase == 4 ? "восстанавливаем связь"
+        : root.call-phase == 3 ? (root.call-seconds >= 3600 ? floor(root.call-seconds / 3600) + ":" + (mod(floor(root.call-seconds / 60), 60) < 10 ? "0" : "") : "")
+            + mod(floor(root.call-seconds / 60), 60) + ":" + (mod(root.call-seconds, 60) < 10 ? "0" : "") + mod(root.call-seconds, 60)
+        : "";
+    in property <bool> sharing;
     in-out property <bool> muted;
+    in-out property <bool> deafened;
     callback mute-changed(bool);
+    callback deafen-changed(bool);
+    callback search-changed(string);
+    changed in-call => { if !root.in-call { root.call-seconds = 0; } }
+    callback share-screen;
     callback leave;
     callback toggle-theme;
     callback open-app-settings;
@@ -189,43 +204,27 @@ export component Sidebar inherits Rectangle {
     callback logout;
     background: Theme.bg-sidebar;
     VerticalLayout {
-        Rectangle {
-            height: 46px;
-            Text {
-                x: 18px;
-                text: "turbo-pancake";
-                color: Theme.text-strong;
-                font-size: 15px;
-                font-weight: 700;
-                vertical-alignment: center;
-            }
-        }
-        // Search and "new group".
+        // "Find or start a conversation": typing filters own chats; Enter opens a chat
+        // with that exact @username (FEATURES_PLAN 2.1).
         Rectangle {
             height: 52px;
             HorizontalLayout {
                 padding-left: 10px;
-                padding-right: 8px;
+                padding-right: 10px;
                 padding-top: 10px;
                 padding-bottom: 10px;
-                spacing: 6px;
                 find := Field {
                     field-height: 32px;
                     icon: Icons.search;
                     enabled: root.signed-in;
-                    placeholder: "Найти по @username";
+                    placeholder: "Найти или начать беседу";
                     field-background: Theme.bg-base;
+                    edited(t) => { root.search-changed(t); }
                     accepted(t) => {
                         root.find-user(t);
                         self.text = "";
+                        root.search-changed("");
                     }
-                }
-                if root.signed-in: IconButton {
-                    icon: root.new-group-open ? Icons.close : Icons.plus;
-                    tooltip: root.new-group-open ? "Закрыть создание группы" : "Создать группу";
-                    tooltip-below: true;
-                    active: root.new-group-open;
-                    clicked => { root.new-group-open = !root.new-group-open; }
                 }
             }
             Rectangle {
@@ -328,13 +327,23 @@ export component Sidebar inherits Rectangle {
                 presence: false;
                 clicked => { root.open-voice(); }
             }
-            HorizontalLayout {
+            if root.signed-in: HorizontalLayout {
                 padding-left: 18px;
-                padding-right: 12px;
+                padding-right: 10px;
                 height: 30px;
                 SectionHeader {
-                    text: "ДИАЛОГИ";
-                    vertical-alignment: bottom;
+                    text: "ЛИЧНЫЕ СООБЩЕНИЯ";
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 24px;
+                    icon-size: 16px;
+                    icon: root.new-group-open ? Icons.close : Icons.plus;
+                    tooltip: root.new-group-open ? "Закрыть" : "Новая группа";
+                    active: root.new-group-open;
+                    clicked => { root.new-group-open = !root.new-group-open; }
                 }
             }
             if root.signed-in && root.conversations.length == 0: Text {
@@ -436,6 +445,85 @@ export component Sidebar inherits Rectangle {
                 }
             }
         }
+        // Ticks once a second only while talking (no timer otherwise: idle CPU 0 %).
+        Timer {
+            interval: 1s;
+            running: root.in-call && root.call-phase == 3;
+            triggered => { root.call-seconds += 1; }
+        }
+        // "Голос подключён" above the user panel while in a call (FEATURES_PLAN 2.1).
+        if root.in-call && root.signed-in: Rectangle {
+            background: Theme.bg-base;
+            Rectangle {
+                height: 1px;
+                y: 0px;
+                background: Theme.separator;
+            }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 6px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 2px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    accessible-role: button;
+                    accessible-label: "Открыть звонок: " + root.call-name;
+                    accessible-action-default => { root.open-voice(); }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Icon {
+                            y: (parent.height - self.height) / 2;
+                            icon: Icons.signal;
+                            size: 15px;
+                            tint: Theme.success-text;
+                        }
+                        Text {
+                            text: "Голос подключён";
+                            color: Theme.success-text;
+                            font-size: 13px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                    }
+                    voice-name := Text {
+                        text: root.call-detail != "" ? root.call-name + " · " + root.call-detail : root.call-name;
+                        color: voice-touch.has-hover ? Theme.text-strong : Theme.text-muted;
+                        font-size: 12px;
+                        overflow: elide;
+                        voice-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-voice(); }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        size: 30px;
+                        icon-size: 18px;
+                        icon: Icons.screen-share;
+                        active: root.sharing;
+                        tooltip: root.sharing ? "Вы показываете экран" : "Показать экран";
+                        clicked => { root.share-screen(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        size: 30px;
+                        icon-size: 18px;
+                        icon: Icons.phone-down;
+                        filled: true;
+                        danger: true;
+                        tint: Theme.danger-text;
+                        tooltip: "Отключиться";
+                        clicked => { root.leave(); }
+                    }
+                }
+            }
+        }
         // User panel.
         Rectangle {
             height: 56px;
@@ -470,14 +558,38 @@ export component Sidebar inherits Rectangle {
                         overflow: elide;
                     }
                 }
+                // Microphone and sound work outside a call too: muted before joining
+                // stays muted (the media engine keeps the setting).
                 VerticalLayout {
                     alignment: center;
                     IconButton {
                         size: 30px;
                         icon-size: 18px;
-                        icon: Theme.dark ? Icons.sun : Icons.moon;
-                        tooltip: Theme.dark ? "Светлая тема" : "Тёмная тема";
-                        clicked => { root.toggle-theme(); }
+                        icon: root.muted ? Icons.mic-off : Icons.mic;
+                        active: root.muted;
+                        danger: true;
+                        tint: root.muted ? Theme.danger-text : Theme.text-muted;
+                        tooltip: root.muted ? "Включить микрофон" : "Выключить микрофон";
+                        clicked => {
+                            root.muted = !root.muted;
+                            root.mute-changed(root.muted);
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        size: 30px;
+                        icon-size: 18px;
+                        icon: root.deafened ? Icons.headphones-off : Icons.headphones;
+                        active: root.deafened;
+                        danger: true;
+                        tint: root.deafened ? Theme.danger-text : Theme.text-muted;
+                        tooltip: root.deafened ? "Включить звук" : "Выключить звук";
+                        clicked => {
+                            root.deafened = !root.deafened;
+                            root.deafen-changed(root.deafened);
+                        }
                     }
                 }
                 VerticalLayout {
@@ -1070,6 +1182,41 @@ component MemberListItem inherits Rectangle {
 }
 
 // The open conversation.
+// One entry of the chat's "⋮" menu.
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> danger;
+    callback clicked;
+    height: 34px;
+    border-radius: 6px;
+    background: touch.has-hover ? (root.danger ? Theme.danger-soft : Theme.hover) : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        Icon {
+            y: (parent.height - self.height) / 2;
+            icon: root.icon;
+            size: 16px;
+            tint: root.danger ? Theme.danger-text : Theme.text-muted;
+        }
+        Text {
+            text: root.text;
+            color: root.danger ? Theme.danger-text : Theme.text-normal;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+    }
+}
+
 export component ChatPanel inherits Rectangle {
     in property <string> active-call-title;
     in property <int> call-phase;
@@ -1113,6 +1260,19 @@ export component ChatPanel inherits Rectangle {
     in property <int> avatar;
     in property <bool> compact;
     callback call;
+    // Bubble feed (FEATURES_PLAN 2.3) or the compact list (Appearance setting).
+    in property <bool> bubbles: true;
+    // What the server can do (FEATURES_PLAN 1.10): hidden when it cannot.
+    in property <bool> can-leave;
+    in property <bool> can-clear;
+    // Every member may add and rename (servers with "member_manage").
+    in property <bool> members-manage;
+    callback copy-text(string);
+    callback open-link(string);
+    callback leave-group();
+    // true: also remove the chat from the list ("Удалить чат").
+    callback clear-history(bool);
+    property <string> confirm;
     callback rename-group(string);
     callback add-member(string);
     callback remove-member(string);
@@ -1173,6 +1333,51 @@ export component ChatPanel inherits Rectangle {
     // Scrolled away from the newest messages (shows the "jump" button).
     property <bool> away: list.content-y > list.visible-height - list.content-height + 120px;
     background: Theme.bg-content;
+    chat-menu := PopupWindow {
+        x: root.width - 250px;
+        y: 50px;
+        width: 240px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            border-radius: 8px;
+            background: Theme.bg-elevated;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: 6px;
+                spacing: 2px;
+                if root.can-clear: MenuRow {
+                    text: "Очистить историю";
+                    icon: Icons.trash;
+                    clicked => { chat-menu.close(); root.confirm = "clear"; }
+                }
+                if root.can-clear && !root.group: MenuRow {
+                    text: "Удалить чат";
+                    icon: Icons.close;
+                    danger: true;
+                    clicked => { chat-menu.close(); root.confirm = "delete"; }
+                }
+                if !root.group: MenuRow {
+                    text: root.blocked-by-me ? "Разблокировать" : "Заблокировать";
+                    icon: Icons.ban;
+                    danger: !root.blocked-by-me;
+                    clicked => { chat-menu.close(); root.toggle-block(); }
+                }
+                if root.group && root.can-leave: MenuRow {
+                    text: "Покинуть группу";
+                    icon: Icons.leave;
+                    danger: true;
+                    clicked => { chat-menu.close(); root.confirm = "leave"; }
+                }
+                if !root.can-clear && (root.group && !root.can-leave): Text {
+                    text: "Сервер друга старой версии: очистка истории и выход из группы появятся после его обновления.";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
     VerticalLayout {
         width: 100%;
         height: 100%;
@@ -1236,35 +1441,35 @@ export component ChatPanel inherits Rectangle {
                         overflow: elide;
                     }
                 }
+                // Quiet icons with hints (FEATURES_PLAN 2.1); dangerous actions are in "⋮".
                 VerticalLayout {
                     alignment: center;
-                    AppButton {
-                        text: root.call-label;
+                    IconButton {
                         icon: Icons.phone;
-                        icon-filled: true;
-                        kind: ButtonKind.primary;
+                        filled: true;
+                        tooltip: root.call-label;
+                        tooltip-below: true;
                         enabled: root.can-send;
                         clicked => { root.call(); }
                     }
                 }
                 if root.group: VerticalLayout {
                     alignment: center;
-                    AppButton {
-                        text: root.compact ? "" : "Участники";
+                    IconButton {
                         icon: Icons.users;
-                        kind: root.settings-open ? ButtonKind.secondary : ButtonKind.ghost;
+                        tooltip: root.settings-open ? "Скрыть участников" : "Участники";
+                        tooltip-below: true;
+                        active: root.settings-open;
                         clicked => { root.settings-open = !root.settings-open; }
                     }
                 }
-                if !root.group: VerticalLayout {
+                VerticalLayout {
                     alignment: center;
-                    IconButton {
-                        icon: Icons.ban;
-                        tooltip: root.blocked-by-me ? "Разблокировать" : "Заблокировать";
+                    more := IconButton {
+                        icon: Icons.more;
+                        tooltip: "Ещё";
                         tooltip-below: true;
-                        active: root.blocked-by-me;
-                        danger: true;
-                        clicked => { root.toggle-block(); }
+                        clicked => { chat-menu.show(); }
                     }
                 }
             }
@@ -1292,16 +1497,34 @@ export component ChatPanel inherits Rectangle {
                                 root.load-older();
                             }
                         }
-                        for m in root.messages: MessageItem {
-                            msg: m;
-                            download(id) => { root.download-attachment(id); }
-                            preview(id) => { root.preview-attachment(id); }
-                            can-write: root.can-send;
-                            reply => { root.reply-to(m.key); }
-                            edit => { root.edit-message(m.key); }
-                            delete => { root.delete-message(m.key); }
-                            retry => { root.retry(m.key); }
-                            discard => { root.discard(m.key); }
+                        for m in root.messages: VerticalLayout {
+                            if root.bubbles: MessageBubble {
+                                msg: m;
+                                group: root.group;
+                                feed-width: list.visible-width;
+                                can-write: root.can-send;
+                                download(id) => { root.download-attachment(id); }
+                                preview(id) => { root.preview-attachment(id); }
+                                reply => { root.reply-to(m.key); }
+                                edit => { root.edit-message(m.key); }
+                                delete => { root.delete-message(m.key); }
+                                retry => { root.retry(m.key); }
+                                discard => { root.discard(m.key); }
+                                copy-text(t) => { root.copy-text(t); }
+                                open-link(l) => { root.open-link(l); }
+                                call-back => { root.call(); }
+                            }
+                            if !root.bubbles: MessageItem {
+                                msg: m;
+                                download(id) => { root.download-attachment(id); }
+                                preview(id) => { root.preview-attachment(id); }
+                                can-write: root.can-send;
+                                reply => { root.reply-to(m.key); }
+                                edit => { root.edit-message(m.key); }
+                                delete => { root.delete-message(m.key); }
+                                retry => { root.retry(m.key); }
+                                discard => { root.discard(m.key); }
+                            }
                         }
                     }
                     if root.messages.length == 0: VerticalLayout {
@@ -1538,7 +1761,7 @@ export component ChatPanel inherits Rectangle {
                 VerticalLayout {
                     padding-top: 12px;
                     spacing: 6px;
-                    if root.can-manage: VerticalLayout {
+                    if root.can-manage || root.members-manage: VerticalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
                         spacing: 6px;
@@ -1592,6 +1815,63 @@ export component ChatPanel inherits Rectangle {
                             member: member;
                             can-remove: root.can-manage && !member.creator;
                             remove => { root.remove-member(member.id); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Confirmation of an action that cannot be undone.
+    if root.confirm != "": Rectangle {
+        background: Theme.backdrop;
+        TouchArea { clicked => { root.confirm = ""; } }
+        Rectangle {
+            width: min(400px, root.width - 40px);
+            height: box.preferred-height;
+            border-radius: 12px;
+            background: Theme.bg-elevated;
+            border-width: 1px;
+            border-color: Theme.border;
+            TouchArea {}
+            box := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: root.confirm == "leave" ? "Покинуть «" + root.title + "»?"
+                        : root.confirm == "delete" ? "Удалить чат с " + root.title + "?"
+                        : "Очистить историю?";
+                    color: Theme.text-strong;
+                    font-size: 17px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.confirm == "leave"
+                        ? "Вы больше не будете получать сообщения группы. Вернуть вас сможет любой участник."
+                        : root.confirm == "delete"
+                        ? "Переписка исчезнет только у вас и уйдёт из списка, пока не придёт новое сообщение. У собеседника всё останется."
+                        : "Сообщения исчезнут только у вас, на всех ваших устройствах. У остальных всё останется.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    AppButton {
+                        text: "Отмена";
+                        kind: ButtonKind.ghost;
+                        clicked => { root.confirm = ""; }
+                    }
+                    AppButton {
+                        text: root.confirm == "leave" ? "Покинуть" : root.confirm == "delete" ? "Удалить" : "Очистить";
+                        kind: ButtonKind.danger;
+                        clicked => {
+                            if root.confirm == "leave" {
+                                root.leave-group();
+                            } else {
+                                root.clear-history(root.confirm == "delete");
+                            }
+                            root.confirm = "";
                         }
                     }
                 }

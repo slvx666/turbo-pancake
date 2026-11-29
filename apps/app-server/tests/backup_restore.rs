@@ -352,11 +352,12 @@ async fn backup_retention_restore_and_check() {
         reqwest::StatusCode::OK
     );
     let next = send(&api2, &g, &alice.token, "b-6", "after restore").await;
-    assert_eq!(next.server_sequence, 5);
+    // 1 = the "group created" service line, then five texts before the backup.
+    assert_eq!(next.server_sequence, 6);
 
     // check-db catches a broken copy (a hole in a conversation's sequence).
     let pool = sqlx::PgPool::connect(&check_url).await.unwrap();
-    sqlx::query("DELETE FROM messages WHERE conversation_id = $1::uuid AND server_sequence = 3 AND reply_to_id IS NULL")
+    sqlx::query("DELETE FROM messages WHERE conversation_id = $1::uuid AND server_sequence = 4 AND reply_to_id IS NULL")
         .bind(&g)
         .execute(&pool)
         .await

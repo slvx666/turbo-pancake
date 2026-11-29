@@ -94,6 +94,15 @@ pub enum Command {
         conversation_id: String,
         user_id: String,
     },
+    LeaveGroup {
+        conversation_id: String,
+    },
+    /// Clears the history for this user; `hide` also removes the chat from the list
+    /// until something new arrives ("delete chat").
+    ClearHistory {
+        conversation_id: String,
+        hide: bool,
+    },
     /// The conversation on screen (`None` = none): its messages are marked read.
     Open {
         conversation_id: Option<String>,
@@ -201,6 +210,8 @@ pub enum Update {
         path: PathBuf,
         image: bool,
     },
+    /// What the server can do (after every connect).
+    Server(crate::api::ServerInfo),
     /// A live new message from someone else (not from this account, not an edit or a
     /// deletion, not loaded by a resync): the cue for notifications and sounds. Sent
     /// after the views it changed.
@@ -755,6 +766,15 @@ impl Worker {
                         .await?,
                 );
             }
+            Command::LeaveGroup { conversation_id } => {
+                ch.merge(engine.leave_group(&conversation_id).await?);
+            }
+            Command::ClearHistory {
+                conversation_id,
+                hide,
+            } => {
+                ch.merge(engine.clear_history(&conversation_id, hide).await?);
+            }
             Command::Open { conversation_id } => {
                 ch.merge(
                     engine
@@ -907,6 +927,11 @@ impl Worker {
                 self.ws = Some(ws);
                 self.backoff = MIN_BACKOFF;
                 self.emit(Update::Status(Status::Online));
+                if let Some(e) = self.engine.as_ref()
+                    && let Ok(info) = e.api.server_info().await
+                {
+                    self.emit(Update::Server(info));
+                }
                 // Resync after every connect: whatever happened while away.
                 let r = match self.engine.as_mut() {
                     Some(e) => e.sync().await,
@@ -992,6 +1017,11 @@ fn incoming(engine: &Engine, body: &S) -> Option<IncomingMessage> {
     if m.author_id == engine.me.user_id || m.deleted {
         return None;
     }
+    if let Some(e) = &m.service
+        && !crate::lines::is_missed_call(e, false)
+    {
+        return None;
+    }
     // At or below the applied cursor: a duplicate or already fetched by a resync.
     let known = engine
         .cache
@@ -1003,7 +1033,9 @@ fn incoming(engine: &Engine, body: &S) -> Option<IncomingMessage> {
         conversation_id: m.conversation_id.clone(),
         message_id: m.message_id.clone(),
         author_name: m.author_display_name.clone(),
-        body: if m.body.is_empty() {
+        body: if m.service.is_some() {
+            "Пропущенный звонок".into()
+        } else if m.body.is_empty() {
             m.attachment.as_ref().map_or("Файл".into(), |a| {
                 if a.image {
                     "Фото".into()

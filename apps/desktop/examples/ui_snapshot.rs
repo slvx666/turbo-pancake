@@ -121,7 +121,37 @@ fn message(
         server_sequence: 1,
         pending_nonce: String::new(),
         attachment: None,
+        service: None,
     }
+}
+
+/// A service line (group event or call) with its Russian text, as the engine builds it.
+fn service_line(
+    key: &str,
+    author: (&str, &str),
+    at: i64,
+    code: turbo_pancake_protocol::v1::ServiceCode,
+    direct: bool,
+) -> MessageView {
+    let event = turbo_pancake_protocol::v1::ServiceEvent {
+        code: code as i32,
+        target_user_id: "u-gleb".into(),
+        target_display_name: "Глеб".into(),
+        text: "Команда проекта".into(),
+        duration_ms: 4_360_000,
+    };
+    let body = turbo_pancake_messenger_client::lines::service_text(
+        &event,
+        &turbo_pancake_messenger_client::lines::LineContext {
+            author_name: author.1,
+            author_is_me: author.0 == "u-me",
+            my_user_id: "u-me",
+            direct,
+        },
+    );
+    let mut m = message(key, author, at, &body, MessageState::Received);
+    m.service = Some(event);
+    m
 }
 
 fn direct_messages() -> Vec<MessageView> {
@@ -211,6 +241,26 @@ fn direct_messages() -> Vec<MessageView> {
         deleted: false,
     });
     list[9].server_sequence = 0;
+    list.insert(
+        5,
+        service_line(
+            "c1",
+            bob,
+            t - 20 * MIN,
+            turbo_pancake_protocol::v1::ServiceCode::CallMissed,
+            true,
+        ),
+    );
+    list.insert(
+        5,
+        service_line(
+            "c2",
+            me,
+            y + 25 * MIN,
+            turbo_pancake_protocol::v1::ServiceCode::CallEnded,
+            true,
+        ),
+    );
     list[2].attachment = Some(turbo_pancake_protocol::v1::Attachment {
         attachment_id: "file-1".into(),
         file_name: "Макет интерфейса.pdf".into(),
@@ -287,6 +337,16 @@ fn group_messages() -> Vec<MessageView> {
         sha256: String::new(),
         image: true,
     });
+    list.insert(
+        0,
+        service_line(
+            "s1",
+            vera,
+            t - MIN,
+            turbo_pancake_protocol::v1::ServiceCode::MemberAdded,
+            false,
+        ),
+    );
     list
 }
 
@@ -330,6 +390,14 @@ fn rows(list: &[MessageView]) -> ModelRc<MessageRow> {
                 Image::default()
             },
             attachment_image_ready: r.attachment.as_ref().is_some_and(|a| a.image),
+            service: r.service,
+            call_line: r.call_line,
+            missed: r.missed,
+            series_last: r.series_last,
+            ticks: r.ticks,
+            new_divider: r.new_divider,
+            emoji_only: r.emoji_only,
+            link: r.link.into(),
         })
         .collect();
     ModelRc::new(VecModel::from(rows))
@@ -365,6 +433,9 @@ fn conversation(
         initials: chat::initials(title).into(),
         avatar: chat::avatar_index(if group { id } else { peer }),
         last_time: chat::short_when(NOW_MS - ago_ms, 0, NOW_MS).into(),
+        draft: "".into(),
+        voice_count: 0,
+        missed: 0,
     }
 }
 
@@ -433,6 +504,10 @@ fn conversations() -> ModelRc<ConversationRow> {
         ),
     ];
     list[4].has_draft = true;
+    list[4].draft = "Скинь, пожалуйста, ссылку на релиз".into();
+    // The group talks right now; Борис has a missed call.
+    list[1].voice_count = 2;
+    list[0].missed = 1;
     ModelRc::new(VecModel::from(list))
 }
 

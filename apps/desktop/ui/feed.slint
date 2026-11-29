@@ -1,0 +1,475 @@
+// The conversation feed as bubbles (FEATURES_PLAN 2.3, Telegram-like): own messages on
+// the right in a muted accent, others on the left; time and ticks inside the bubble;
+// the reply inside the bubble; centred service lines (group events, calls); date pills;
+// the "НОВОЕ" line above the first unread message. Every value is prepared in Rust
+// (chat.rs): this file only draws.
+
+import { Theme, Icons, Icon, IconButton, Avatar } from "theme.slint";
+import { MessageRow } from "models.slint";
+
+component LinkText inherits Text {
+    callback clicked;
+    font-size: 12px;
+    font-weight: 600;
+    color: touch.has-hover ? Theme.text-strong : Theme.accent-text;
+    accessible-role: button;
+    accessible-label: self.text;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// "14:05 ✓✓" (plus "изменено") at the bottom right of a bubble.
+component Meta inherits HorizontalLayout {
+    in property <MessageRow> msg;
+    in property <color> tint;
+    spacing: 3px;
+    alignment: end;
+    if root.msg.edited && !root.msg.deleted: Text {
+        text: "изменено";
+        color: root.tint;
+        font-size: 11px;
+        font-italic: true;
+        vertical-alignment: center;
+    }
+    Text {
+        text: root.msg.clock;
+        color: root.tint;
+        font-size: 11px;
+        vertical-alignment: center;
+    }
+    if root.msg.ticks == 1: Icon {
+        y: (parent.height - self.height) / 2;
+        icon: Icons.clock;
+        size: 12px;
+        tint: root.tint;
+        accessible-role: text;
+        accessible-label: "отправляется";
+    }
+    if root.msg.ticks == 2: Icon {
+        y: (parent.height - self.height) / 2;
+        icon: Icons.check;
+        size: 14px;
+        tint: root.tint;
+        accessible-role: text;
+        accessible-label: "отправлено";
+    }
+    if root.msg.ticks == 3 || root.msg.ticks == 4: Icon {
+        y: (parent.height - self.height) / 2;
+        icon: Icons.checks;
+        size: 15px;
+        tint: root.msg.ticks == 4 ? Theme.accent-text : root.tint;
+        accessible-role: text;
+        accessible-label: root.msg.ticks == 4 ? "прочитано" : "доставлено";
+    }
+    if root.msg.ticks == 5: Icon {
+        y: (parent.height - self.height) / 2;
+        icon: Icons.alert;
+        size: 13px;
+        tint: Theme.danger-text;
+        accessible-role: text;
+        accessible-label: "не отправлено";
+    }
+}
+
+// The always-present place of the quick reply button (keeps every bubble's edge).
+component ReplySlot inherits VerticalLayout {
+    in property <bool> shown;
+    callback clicked;
+    alignment: center;
+    width: 28px;
+    IconButton {
+        visible: root.shown;
+        size: 26px;
+        icon-size: 15px;
+        icon: Icons.reply;
+        tooltip: "Ответить (двойной щелчок)";
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MessageBubble inherits Rectangle {
+    in property <MessageRow> msg;
+    // A group: others' names and avatars are shown.
+    in property <bool> group;
+    in property <bool> can-write;
+    // Width of the feed: a bubble takes at most 65 % of it and never more than 480 px.
+    in property <length> feed-width;
+    callback reply;
+    callback edit;
+    callback delete;
+    callback retry;
+    callback discard;
+    callback download(string);
+    callback preview(string);
+    callback copy-text(string);
+    callback open-link(string);
+    // A call line was clicked: call this conversation back.
+    callback call-back;
+    property <bool> busy: root.msg.ticks == 1;
+    property <bool> quick-reply: !root.msg.emoji-only && !root.msg.deleted && !root.msg.failed && !root.busy && root.can-write;
+    property <bool> others-avatar: root.group && !root.msg.mine;
+    property <length> max-bubble: min(480px, max(220px, root.feed-width * 0.65));
+    property <color> meta-tint: root.msg.mine ? Theme.bubble-meta-mine : Theme.text-faint;
+    init => {
+        if root.msg.attachment-is-image && !root.msg.attachment-image-ready {
+            root.preview(root.msg.attachment-id);
+        }
+    }
+    hover := TouchArea {
+    VerticalLayout {
+        padding-top: root.msg.grouped ? 2px : 6px;
+        padding-bottom: root.msg.series-last ? 2px : 0px;
+        // Date pill.
+        if root.msg.day != "": HorizontalLayout {
+            alignment: center;
+            padding-top: 8px;
+            padding-bottom: 6px;
+            Rectangle {
+                height: 24px;
+                width: day-text.preferred-width + 20px;
+                border-radius: 12px;
+                background: Theme.service-pill;
+                day-text := Text {
+                    text: root.msg.day;
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        // "НОВОЕ": the first message that was unread when the chat was opened.
+        if root.msg.new-divider: HorizontalLayout {
+            height: 26px;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+            Rectangle {
+                horizontal-stretch: 1;
+                Rectangle { height: 1px; background: Theme.danger; }
+            }
+            Text {
+                text: "НОВОЕ";
+                color: Theme.danger-text;
+                font-size: 11px;
+                font-weight: 800;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                width: 16px;
+                Rectangle { height: 1px; background: Theme.danger; }
+            }
+        }
+        // A service line: centred, no bubble; call lines call back on click.
+        if root.msg.service: HorizontalLayout {
+            alignment: center;
+            padding-top: 2px;
+            padding-bottom: 4px;
+            padding-left: 24px;
+            padding-right: 24px;
+            Rectangle {
+                height: max(26px, line.preferred-height + 8px);
+                border-radius: 13px;
+                background: service-touch.has-hover && root.msg.call-line ? Theme.hover : Theme.service-pill;
+                accessible-role: button;
+                accessible-label: root.msg.body + " · " + root.msg.clock;
+                accessible-action-default => { if root.msg.call-line { root.call-back(); } }
+                service-touch := TouchArea {
+                    mouse-cursor: root.msg.call-line ? pointer : default;
+                    clicked => { if root.msg.call-line { root.call-back(); } }
+                }
+                line := HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 6px;
+                    if root.msg.call-line: Icon {
+                        y: (parent.height - self.height) / 2;
+                        icon: Icons.phone;
+                        filled: true;
+                        size: 13px;
+                        tint: root.msg.missed ? Theme.danger-text : Theme.text-muted;
+                    }
+                    Text {
+                        text: root.msg.body;
+                        color: root.msg.missed ? Theme.danger-text : Theme.text-muted;
+                        font-size: 12px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        max-width: root.feed-width - 120px;
+                    }
+                    Text {
+                        text: root.msg.clock;
+                        color: Theme.text-faint;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+        if !root.msg.service: HorizontalLayout {
+            alignment: root.msg.mine ? end : start;
+            padding-left: 12px;
+            padding-right: 16px;
+            spacing: 8px;
+            // Others in a group: the avatar sits next to the last bubble of a series.
+            if root.others-avatar: VerticalLayout {
+                alignment: end;
+                width: 32px;
+                if root.msg.series-last: Avatar {
+                    size: 32px;
+                    initials: root.msg.initials;
+                    color-index: root.msg.avatar;
+                    ring-color: Theme.bg-content;
+                }
+            }
+            if root.msg.mine: ReplySlot {
+                shown: hover.has-hover && root.quick-reply;
+                clicked => { root.reply(); }
+            }
+            // One to three emoji: large, without a bubble.
+            if root.msg.emoji-only: Rectangle {
+                ContextMenuArea {
+                    Menu {
+                        MenuItem { title: "Ответить"; enabled: root.can-write; activated => { root.reply(); } }
+                        MenuItem { title: "Копировать"; activated => { root.copy-text(root.msg.body); } }
+                        if root.msg.mine && root.can-write: MenuItem { title: "Изменить"; activated => { root.edit(); } }
+                        if root.msg.mine: MenuItem { title: "Удалить у всех"; activated => { root.delete(); } }
+                    }
+                    TouchArea {
+                        double-clicked => { if root.can-write { root.reply(); } }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: root.msg.body;
+                        font-size: 40px;
+                        horizontal-alignment: root.msg.mine ? right : left;
+                    }
+                    Meta {
+                        msg: root.msg;
+                        tint: Theme.text-faint;
+                    }
+                }
+            }
+            if !root.msg.emoji-only: bubble := Rectangle {
+                max-width: root.max-bubble;
+                border-radius: 12px;
+                // The tail: the corner at the author's side is sharp on the last bubble.
+                border-bottom-right-radius: root.msg.mine && root.msg.series-last ? 3px : 12px;
+                border-bottom-left-radius: !root.msg.mine && root.msg.series-last ? 3px : 12px;
+                background: root.msg.failed ? Theme.danger-soft
+                    : root.msg.mine ? (touch.has-hover ? Theme.bubble-mine-hover : Theme.bubble-mine)
+                    : (touch.has-hover ? Theme.bubble-other-hover : Theme.bubble-other);
+                border-width: root.msg.mine || Theme.dark ? 0px : 1px;
+                border-color: Theme.border;
+                animate background { duration: 80ms; }
+                ContextMenuArea {
+                    touch := TouchArea {
+                        // Double click answers, like Telegram Desktop.
+                        double-clicked => { if root.can-write && !root.msg.deleted && !root.msg.failed { root.reply(); } }
+                    }
+                    Menu {
+                        if !root.msg.deleted && !root.msg.failed && root.can-write: MenuItem {
+                            title: "Ответить";
+                            activated => { root.reply(); }
+                        }
+                        if !root.msg.deleted && root.msg.body != "": MenuItem {
+                            title: "Копировать текст";
+                            activated => { root.copy-text(root.msg.body); }
+                        }
+                        if root.msg.link != "": MenuItem {
+                            title: "Копировать ссылку";
+                            activated => { root.copy-text(root.msg.link); }
+                        }
+                        if root.msg.attachment-id != "" && !root.msg.deleted: MenuItem {
+                            title: "Сохранить файл";
+                            activated => { root.download(root.msg.attachment-id); }
+                        }
+                        if root.msg.mine && !root.msg.deleted && !root.msg.failed && !root.busy && root.can-write && root.msg.body != "": MenuItem {
+                            title: "Изменить";
+                            activated => { root.edit(); }
+                        }
+                        if root.msg.failed: MenuItem {
+                            title: "Отправить снова";
+                            activated => { root.retry(); }
+                        }
+                        if root.msg.failed || (root.busy && root.msg.attachment-id != ""): MenuItem {
+                            title: "Убрать";
+                            activated => { root.discard(); }
+                        }
+                        if root.msg.mine && !root.msg.deleted && !root.msg.failed && !root.busy: MenuItem {
+                            title: "Удалить у всех";
+                            activated => { root.delete(); }
+                        }
+                    }
+                }
+                content := VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 6px;
+                    padding-bottom: 5px;
+                    spacing: 3px;
+                    // Others in a group: a coloured name on the first bubble of a series.
+                    if root.others-avatar && !root.msg.grouped: Text {
+                        text: root.msg.author;
+                        color: Theme.name-color(root.msg.avatar);
+                        font-size: 13px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    // The reply inside the bubble: a coloured bar, the name and the text.
+                    if root.msg.has-reply: Rectangle {
+                        border-radius: 6px;
+                        background: root.msg.mine ? #00000014 : Theme.hover;
+                        clip: true;
+                        HorizontalLayout {
+                            Rectangle {
+                                width: 3px;
+                                background: Theme.accent;
+                            }
+                            VerticalLayout {
+                                padding: 5px;
+                                padding-left: 8px;
+                                Text {
+                                    text: root.msg.reply-author;
+                                    color: Theme.accent-text;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.msg.reply-text;
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                    if root.msg.deleted: HorizontalLayout {
+                        spacing: 6px;
+                        Icon {
+                            y: (parent.height - self.height) / 2;
+                            icon: Icons.trash;
+                            size: 13px;
+                            tint: Theme.text-faint;
+                        }
+                        Text {
+                            text: "Сообщение удалено";
+                            color: Theme.text-faint;
+                            font-italic: true;
+                        }
+                    }
+                    if root.msg.attachment-id != "" && !root.msg.deleted: Rectangle {
+                        width: min(320px, root.max-bubble - 20px);
+                        height: root.msg.attachment-image-ready ? 200px : 48px;
+                        border-radius: 8px;
+                        clip: true;
+                        background: root.msg.attachment-image-ready ? transparent : (root.msg.mine ? #00000014 : Theme.hover);
+                        accessible-role: button;
+                        accessible-label: "Скачать " + root.msg.attachment-name;
+                        accessible-action-default => { root.download(root.msg.attachment-id); }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.download(root.msg.attachment-id); }
+                        }
+                        if root.msg.attachment-image-ready: Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.msg.attachment-image;
+                            image-fit: cover;
+                            accessible-role: image;
+                            accessible-label: root.msg.attachment-name;
+                        }
+                        if !root.msg.attachment-image-ready: HorizontalLayout {
+                            padding: 6px;
+                            spacing: 10px;
+                            Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                border-radius: 18px;
+                                background: Theme.accent;
+                                Icon {
+                                    icon: root.busy ? Icons.clock : Icons.download;
+                                    size: 18px;
+                                    tint: Theme.text-on-accent;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: root.msg.attachment-name;
+                                    color: Theme.text-strong;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.busy ? root.msg.attachment-size + " · отправляется" : root.msg.attachment-size;
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                    if !root.msg.deleted && root.msg.body != "": Text {
+                        text: root.msg.body;
+                        wrap: word-wrap;
+                        color: root.busy ? Theme.text-muted : Theme.text-strong;
+                        font-size: 14px;
+                    }
+                    if root.msg.link != "": HorizontalLayout {
+                        spacing: 5px;
+                        alignment: start;
+                        Icon {
+                            y: (parent.height - self.height) / 2;
+                            icon: Icons.link;
+                            size: 13px;
+                            tint: Theme.accent-text;
+                        }
+                        LinkText {
+                            text: "Открыть ссылку";
+                            clicked => { root.open-link(root.msg.link); }
+                        }
+                    }
+                    if root.msg.failed: HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        Text {
+                            text: "Не отправлено";
+                            color: Theme.danger-text;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        LinkText {
+                            text: "Повторить";
+                            clicked => { root.retry(); }
+                        }
+                        LinkText {
+                            text: "Убрать";
+                            clicked => { root.discard(); }
+                        }
+                    }
+                    Meta {
+                        msg: root.msg;
+                        tint: root.meta-tint;
+                    }
+                }
+            }
+            // Quick reply on hover, on the inner side of the bubble (the menu has the rest).
+            if !root.msg.mine: ReplySlot {
+                shown: hover.has-hover && root.quick-reply;
+                clicked => { root.reply(); }
+            }
+        }
+    }
+    }
+}

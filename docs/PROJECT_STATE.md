@@ -7,7 +7,56 @@ Current stage: **S9 — macOS + Linux port: NOT_STARTED** (after S8; needs the o
 Stage status: S0 = DONE; **S1 = DONE (Windows)** (2026-11-02; owner-assisted pending: measured two-home trial log, by-ear AEC check); **S2 = DONE** (2026-11-03); **S3 = DONE (Windows)** (2026-11-04; owner-assisted pending: camera screen-to-screen latency, two machines, GUI switch between two physical monitors); **S4 = DONE (Windows)** (2026-11-04; owner-assisted pending: RTX 4070 Super numbers, 1440p120 capture on a 1440p ≥ 120 Hz monitor, camera latency, target-server load); **S5 = DONE (Windows)** (2026-11-04; owner-assisted pending: two separate machines, target server); S6 = DONE (Windows); **S7 = DONE (Windows)** (2026-11-06; owner-assisted pending: keyboard focus order, real tray/message-box clicks, Authenticode, release update key, true cold start, 120 Hz display, real network loss); **S8 = DONE (Windows)** (2026-11-09; target server PASS incl. reboot; owner-assisted pending: real uplink with remote clients, Authenticode, release update key); S9 (macOS + Linux port) = NOT_STARTED, after S8
 Last verified upstream commit: 58021ec (CI [41854775355](https://github.com/slvx666/turbo-pancake/actions/runs/41854775355): success; checked 2026-11-05). Local Windows baseline on branch `codex/windows-environment`: fmt/clippy PASS; 141 tests PASS, 0 failed (details below). Earlier: 25c6523, CI 41826651545 Windows green; dbfc33a, CI 41831401852 audit green with issue 41 exception; 48b5fc2, CI 41744388558 on 3 OS
 Platform matrix: Windows = PASS (S6 local automated/native acceptance; no remote S6 CI run). macOS / Linux = deferred to S9 (ADR 0012); CI runs Windows only since 2026-11-04 (last macOS/Linux green: CI 41744388558)
-Last session: 2026-11-29 (final verification of 1.0.0: regression 13/13 PASS, profile 33 MiB idle; release built for the owner server); before: 2026-11-28 (minimalist 1.0.0 implementation, attachments/history; final acceptance, performance and release in progress); before: 2026-11-20, second part (call and chat made obvious at a glance: labelled call controls, call stage line, mute / share strips); before: 2026-11-20 (product polish: redesign, notifications and sounds, ADR 0021); before: 2026-11-16 (owner-server release 0.1.4 built; server redeployed with it); before: 2026-11-15, second part (the open items of the audit: repair window, listeners' loss feedback, stereo share audio, pitch-period delay correction, GPU presentation in the share window, SFU worker process, session module split; ADR 0019, 0020); before: 2026-11-15 (owner-requested audit and fixes: opaque windows, audio-class scheduling, adaptive voice resilience, delay correction without cuts, share restart; ADR 0018); before: 2026-11-09 (S8 on the target server: 3 Linux defects found and fixed, all steps PASS, reboot PASS); before: 2026-11-09 (S8 step 7: release build with checksums, server procedures, ADMIN.md; S8 DONE (Windows)); before: 2026-11-09 (S8 steps 2–6: groups of 100 under load; media load with accounts; hardening; backup/restore; regression suite); before: 2026-11-06 (S8 plan; S8 step 1: messenger sessions/presence load tool); before: 2026-11-06 (S7 step 7: profiles, renderer decision, Windows E2E; S7 DONE (Windows)); before: 2026-11-06 (S7 steps 4–6: reconnect banner; signed updates; per-user installer); before: 2026-11-05 (S7 steps 1–3)
+Last session: 2026-11-29, later (2.x phase 1 foundation: service lines, leave/clear, features, bubble feed, Discord-like sidebar; branch feat/phase1-foundation); before: 2026-11-29 (final verification of 1.0.0: regression 13/13 PASS, profile 33 MiB idle; release built for the owner server); before: 2026-11-28 (minimalist 1.0.0 implementation, attachments/history; final acceptance, performance and release in progress); before: 2026-11-20, second part (call and chat made obvious at a glance: labelled call controls, call stage line, mute / share strips); before: 2026-11-20 (product polish: redesign, notifications and sounds, ADR 0021); before: 2026-11-16 (owner-server release 0.1.4 built; server redeployed with it); before: 2026-11-15, second part (the open items of the audit: repair window, listeners' loss feedback, stereo share audio, pitch-period delay correction, GPU presentation in the share window, SFU worker process, session module split; ADR 0019, 0020); before: 2026-11-15 (owner-requested audit and fixes: opaque windows, audio-class scheduling, adaptive voice resilience, delay correction without cuts, share restart; ADR 0018); before: 2026-11-09 (S8 on the target server: 3 Linux defects found and fixed, all steps PASS, reboot PASS); before: 2026-11-09 (S8 step 7: release build with checksums, server procedures, ADMIN.md; S8 DONE (Windows)); before: 2026-11-09 (S8 steps 2–6: groups of 100 under load; media load with accounts; hardening; backup/restore; regression suite); before: 2026-11-06 (S8 plan; S8 step 1: messenger sessions/presence load tool); before: 2026-11-06 (S7 step 7: profiles, renderer decision, Windows E2E; S7 DONE (Windows)); before: 2026-11-06 (S7 steps 4–6: reconnect banner; signed updates; per-user installer); before: 2026-11-05 (S7 steps 1–3)
+
+## Session log 2026-11-29, later — 2.x phase 1 foundation (owner request: start the approved plan, most important and hardest first)
+
+Plan: `docs/FEATURES_PLAN.md` (approved by the owner 2026-11-29). Branch
+`feat/phase1-foundation`. No stage number changes (S9 stays next for macOS/Linux).
+
+* **Server + protocol (PostgreSQL migration 4, additive only):** service lines in the feed
+  (`ChatMessage.service` = 14, `ServiceEvent`, `ServiceCode` 1–8) for group created /
+  member added / removed / left / renamed and call history (ended with duration, missed,
+  declined; written in the background when a call ends); `POST /v1/conversations/{id}/leave`
+  (creator hands the group over); `POST /v1/conversations/{id}/clear` with `hide` ("delete
+  chat" until a new message) and `Conversation.cleared_sequence` = 10; any member renames
+  and adds (removal stays with the creator); `/v1/version` → `features`. Service lines
+  cannot be edited/deleted. Docs: `docs/API.md` "Server features, service lines…".
+* **Client core:** `Update::Server(ServerInfo)` (old servers: 1.x = files, 0.1.x = nothing),
+  `Command::LeaveGroup` / `ClearHistory`, SQLite migration 5 (service column, cleared
+  boundary; feeds refetched once), Russian line texts in `lines.rs` (neutral "(а)" forms),
+  `missed_calls` per conversation, missed-call notification cue.
+* **Desktop UI (FEATURES_PLAN 1.1, 1.2, 1.4, 1.6, 1.10, part of 1.13):** Telegram-style bubble
+  feed (`ui/feed.slint`): own right / others left, time + ✓/✓✓/clock/❗ inside, "изменено"
+  inline, reply inside the bubble, series with tails, coloured names and avatars in groups,
+  date pills, centred service lines (call lines call back), "НОВОЕ" line, big 1–3 emoji,
+  "Открыть ссылку" for the first http(s) link, right-click menu (reply, copy text/link,
+  save file, edit, delete, retry), double click = reply; the old list stays behind
+  `feed-bubbles`. Header: quiet icons; "⋮" menu with clear history / delete chat /
+  block / leave group (+ confirmation), hidden when the server lacks the feature.
+  Discord-like sidebar: "Найти или начать беседу" (filters chats, Enter starts one),
+  "ЛИЧНЫЕ СООБЩЕНИЯ +", "Черновик: …" in accent, 🔊 N for conversations in voice, missed
+  call mark; "Голос подключён" panel (open call, share screen, disconnect); user panel with
+  microphone and headphones toggles (work before a call; the engine keeps the state).
+  The call strip above the chat is gone. Files on a server without them: explained.
+  Default window height 800.
+* **Checks (local, Windows):** `cargo fmt --check` PASS; workspace Clippy `-D warnings` PASS;
+  full workspace run (real PostgreSQL, `own_sound_is_excluded` filtered) 275 PASS, 4 FAIL →
+  all four fixed and their packages re-run: app-server + messenger-client + protocol +
+  desktop **166 PASS, 0 FAIL**. New tests: server `phase1_group_lines_leave_clear_and_call_history`,
+  client `phase1_server_features_clear_leave_and_missed_call`, contract
+  `phase1_service_lines_and_clear_are_additive_and_pinned`, unit tests for lines, feed rows,
+  emoji/links, call outcomes, server features. Found and fixed a real server race: an
+  event (presence) could reach a new WebSocket before `Welcome`; `Welcome` is now queued
+  before the connection is registered for events. Offscreen snapshots of the new feed and
+  sidebar reviewed (dark/light). Not run: `regression.ps1`, native window trials, profile.
+* **Not done yet (next):** ▾ device menus on mic/headphones, right profile/members panel,
+  full-page settings (1.5), emoji panel and composer (1.3), call screen tiles + incoming
+  card (1.9), Ctrl+K etc. (1.12), remembering window size (1.13), group from a direct chat
+  (1.14 UI), jump to the replied message, opening the chat at the "НОВОЕ" line. Colour emoji:
+  the software renderer draws Segoe UI Emoji glyphs monochrome (risk from the plan,
+  confirmed in snapshots) — PNG sprite fallback still to do. Performance budget
+  (1000-message scroll, idle profile) not yet measured for the new feed: **UNVERIFIED**.
 
 ## Session log 2026-11-29 — final verification of 1.0.0 (owner request: finish the previous session's work)
 
@@ -1711,7 +1760,24 @@ audit green; macOS runner not acquired (cancelled, 0 steps).
 * Local checks need the APM environment (see the 2026-11-03 log): fmt, clippy -D warnings,
   `cargo test --workspace --locked --no-fail-fast` all green.
 
-## Exact next task — after S8 (Windows done)
+## Exact next task — 2.x phase 1, continued (owner's plan `docs/FEATURES_PLAN.md`)
+
+Continue phase 1 on `feat/phase1-foundation` (or a follow-up branch after its PR):
+1. Performance gate for the bubble feed: scroll 1000 messages without stutter, idle profile
+   (`s7-profile-trial.ps1`) ≤ 50 MiB / 0 % CPU; colour emoji fallback (PNG sprites loaded
+   only with the emoji panel).
+2. 1.5 full-page settings (account name/password, devices, blocked list, voice check,
+   input profiles, notification sounds list, scale without restart, about with server
+   features); 1.3 composer (emoji panel, attachment preview with caption, ↑ edits last);
+   1.9 call screen tiles + always-on-top incoming card; mic/headphone ▾ device menus;
+   right profile / members panel; 1.12 keys; 1.13 remember window size; 1.14 "👤+".
+3. Server update for friends: one package with migration 4 and the instruction
+   (`docs/SERVER_FRIEND_GUIDE.md`); the client keeps working with the old server
+   (features hidden).
+
+S9 (macOS + Linux) stays after S8 per ADR 0012 and needs the owner's go-ahead.
+
+## Earlier next task — after S8 (Windows done)
 
 S0–S8 are DONE on Windows. Next by ADR 0012 is **S9 (macOS + Linux port)**; it needs the
 owner's decision to start and their Mac / Linux machines — ask before planning it. Until

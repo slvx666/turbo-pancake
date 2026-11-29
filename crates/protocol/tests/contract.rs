@@ -599,6 +599,7 @@ fn chat_message_field_numbers_are_pinned() {
         edited_at_ms: 10,
         deleted: true,
         attachment: None,
+        service: None,
     };
     assert_eq!(
         m.encode_to_vec(),
@@ -800,4 +801,52 @@ fn conversation_call_contracts_are_additive_and_pinned() {
         .encode_to_vec(),
         vec![24, 7, 32, 2]
     );
+}
+
+#[test]
+fn phase1_service_lines_and_clear_are_additive_and_pinned() {
+    // ChatMessage.service = 14 { code = 1, target_user_id = 2, target_display_name = 3,
+    // text = 4, duration_ms = 5 }.
+    let m = v1::ChatMessage {
+        service: Some(v1::ServiceEvent {
+            code: v1::ServiceCode::CallEnded as i32,
+            target_user_id: "u".into(),
+            target_display_name: "n".into(),
+            text: "t".into(),
+            duration_ms: 7,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        m.encode_to_vec(),
+        vec![
+            0x72, 13, 0x08, 6, 0x12, 1, b'u', 0x1A, 1, b'n', 0x22, 1, b't', 0x28, 7
+        ]
+    );
+    use v1::ServiceCode as C;
+    let codes = [
+        (C::GroupCreated, 1),
+        (C::MemberAdded, 2),
+        (C::MemberRemoved, 3),
+        (C::MemberLeft, 4),
+        (C::GroupRenamed, 5),
+        (C::CallEnded, 6),
+        (C::CallMissed, 7),
+        (C::CallDeclined, 8),
+    ];
+    for (c, n) in codes {
+        assert_eq!(c as i32, n);
+    }
+    let conv = v1::Conversation {
+        cleared_sequence: 3,
+        ..Default::default()
+    };
+    assert_eq!(conv.encode_to_vec(), vec![0x50, 3]);
+    assert_eq!(
+        v1::ClearHistoryRequest { hide: true }.encode_to_vec(),
+        vec![0x08, 1]
+    );
+    // An old message without the field still decodes (and the other way round).
+    let old = v1::ChatMessage::decode(&[0x3A, 1, b'b'][..]).unwrap();
+    assert!(old.service.is_none());
 }

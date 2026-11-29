@@ -28,6 +28,9 @@ struct Call {
     recipients: Vec<Uuid>,
     participants: HashMap<Uuid, Participant>,
     invitation_deadline: Option<Instant>,
+    started_at: Instant,
+    /// A second member joined (the call was answered).
+    answered_at: Option<Instant>,
 }
 
 impl Call {
@@ -60,6 +63,42 @@ impl Call {
             started_by: self.started_by.to_string(),
             end_reason: reason.into(),
         }
+    }
+
+    /// What the conversation's history keeps about this call once it ended.
+    fn outcome(&self, reason: &str, now: Instant) -> Option<crate::chat::Service> {
+        use crate::chat::Service;
+        if reason == "blocked" {
+            return None;
+        }
+        Some(match self.answered_at {
+            Some(answered) => Service::CallEnded {
+                duration_ms: now
+                    .duration_since(if self.direct {
+                        answered
+                    } else {
+                        self.started_at
+                    })
+                    .as_millis() as i64,
+            },
+            None if reason == "declined" => Service::CallDeclined,
+            None => Service::CallMissed,
+        })
+    }
+
+    /// Writes the call into the conversation (in the background: the control lock is
+    /// held here and the history line must not delay the call's end).
+    fn record(&self, state: &AppState, reason: &str) {
+        let (Some(pool), Some(service)) = (state.db.clone(), self.outcome(reason, Instant::now()))
+        else {
+            return;
+        };
+        let (state, conv, author) = (state.clone(), self.conversation, self.started_by);
+        tokio::spawn(async move {
+            if let Err(e) = crate::chat::post_service(&state, &pool, conv, author, service).await {
+                tracing::warn!(error = %e, "call history not written");
+            }
+        });
     }
 
     fn announce(&self, state: &AppState, kind: fn(v1::ConversationCall) -> S, reason: &str) {
@@ -120,6 +159,7 @@ impl Book {
         call.revision += 1;
         if call.participants.is_empty() {
             call.announce(state, S::CallEnded, reason);
+            call.record(state, reason);
             self.calls.remove(&call_id);
         } else {
             call.announce(state, S::CallParticipantLeft, "");
@@ -160,6 +200,7 @@ impl Book {
             call.participants.clear();
             call.revision += 1;
             call.announce(state, S::CallEnded, reason);
+            call.record(state, reason);
         }
     }
 
@@ -288,6 +329,7 @@ impl Book {
         );
         if call.participants.len() > 1 {
             call.invitation_deadline = None;
+            call.answered_at.get_or_insert_with(Instant::now);
         }
         call.revision += 1;
         call.announce(
@@ -384,6 +426,8 @@ pub async fn create(
             recipients: members,
             participants: HashMap::new(),
             invitation_deadline: direct.then(|| Instant::now() + Duration::from_secs(30)),
+            started_at: Instant::now(),
+            answered_at: None,
         },
     );
     let result = book.join(&state, &me, id);
@@ -522,4 +566,53 @@ pub fn supervise(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::Service;
+
+    fn call(direct: bool, answered: Option<Duration>) -> (Call, Instant) {
+        let start = Instant::now();
+        let call = Call {
+            id: Uuid::new_v4(),
+            conversation: Uuid::new_v4(),
+            direct,
+            started_by: Uuid::new_v4(),
+            revision: 1,
+            recipients: Vec::new(),
+            participants: HashMap::new(),
+            invitation_deadline: None,
+            started_at: start,
+            answered_at: answered.map(|d| start + d),
+        };
+        (call, start)
+    }
+
+    #[test]
+    fn call_outcomes_for_history() {
+        let (c, t0) = call(true, None);
+        assert_eq!(c.outcome("timeout", t0), Some(Service::CallMissed));
+        assert_eq!(c.outcome("left", t0), Some(Service::CallMissed));
+        assert_eq!(c.outcome("declined", t0), Some(Service::CallDeclined));
+        assert_eq!(c.outcome("blocked", t0), None);
+        // Direct: counted from the answer; group: from the start.
+        let (c, t0) = call(true, Some(Duration::from_secs(5)));
+        assert_eq!(
+            c.outcome("left", t0 + Duration::from_secs(65)),
+            Some(Service::CallEnded {
+                duration_ms: 60_000
+            })
+        );
+        let (c, t0) = call(false, Some(Duration::from_secs(5)));
+        assert_eq!(
+            c.outcome("left", t0 + Duration::from_secs(65)),
+            Some(Service::CallEnded {
+                duration_ms: 65_000
+            })
+        );
+        assert_eq!(crate::chat::call_duration(4_352_000), "1:12:32");
+        assert_eq!(crate::chat::call_duration(42_400), "0:42");
+    }
 }

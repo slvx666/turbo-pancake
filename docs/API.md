@@ -12,7 +12,7 @@ Status legend: **implemented** (code + tests exist), **planned** (stage in brack
 |---|---|---|---|
 | GET | `/healthz` | implemented | `200 ok` while the process serves requests |
 | GET | `/readyz` | implemented | `200 ready`; `503 connection limit reached` (WebSockets) or `503 database unavailable` (no answer to `SELECT 1` within 2 s, S8) |
-| GET | `/v1/version` | implemented | `{"server_version":"x.y.z","protocol_version":1,"messenger":true}` |
+| GET | `/v1/version` | implemented | `{"server_version":"x.y.z","protocol_version":1,"messenger":true,"features":[…]}`; `features` since 2.x (see "Server features") |
 | GET | `/v1/server-stats` | implemented (S8) | operator metrics, aggregate counts only: `{"connections","max_connections","db_pool":{"max","size","idle","in_use"},"password_hashing":{"concurrency","queue","running","waiting","peak_running","refused","done"}}` (`db_pool` is `null` without the messenger) |
 | GET | `/v1/signal` | implemented | WebSocket upgrade (below); `503` when connection limit reached |
 | POST | `/v1/auth/register` | implemented (S5) | `RegisterRequest` → `201 AuthResponse`; `409` username taken |
@@ -35,7 +35,9 @@ Status legend: **implemented** (code + tests exist), **planned** (stage in brack
 | PATCH / DELETE | `/v1/conversations/{id}/messages/{message_id}` | implemented (S5) | `EditMessageRequest` → `ChatMessage`; DELETE → tombstone; author only (`403`) |
 | GET | `/v1/conversations/{id}/changes?after=&limit=` | implemented (S5) | → `MessagePage` of changes after a `change_seq` (≤ 500), tombstones included |
 | POST | `/v1/conversations/{id}/read` | implemented (S5) | `MarkReadRequest` → `Receipt` (only goes up, clamped to the newest message) |
-| POST | `/v1/conversations/{id}/members` | planned (S6) | groups |
+| POST | `/v1/conversations/{id}/members` | implemented (S6) | groups (see "Group conversations") |
+| POST | `/v1/conversations/{id}/leave` | implemented (2.x) | `Empty` → `Empty`; groups only, the caller leaves |
+| POST | `/v1/conversations/{id}/clear` | implemented (2.x) | `ClearHistoryRequest{hide}` → `Empty`; history boundary for the caller only |
 | POST | `/v1/calls`, `/v1/calls/{id}/join`, `/v1/calls/{id}/leave` | planned (S1/S2/S6) | |
 | GET | `/v1/update/manifest` | implemented (S7) | signed envelope `{"key_id","manifest":base64,"signature":base64}` (JSON, ≤ 64 KiB, `no-cache`); `404` none published; no authentication (ADR 0016) |
 | GET | `/v1/update/files/{version}/{*path}` | implemented (S7) | release file, `application/octet-stream` with `Content-Length`; `404` for paths outside the rules (`x.y.z`, `[A-Za-z0-9._-]` segments); `503` + `Retry-After` above 8 concurrent downloads |
@@ -147,8 +149,9 @@ All group endpoints require a valid account token. Bodies and snapshots use prot
 Creation includes the caller as creator and resolves 1–99 distinct other accounts by
 exact case-insensitive username; invalid/missing accounts roll back the whole creation.
 Titles contain 1–100 printable Unicode characters, cannot be blank, and are trimmed.
-Only the creator can rename or change membership (403 for other active members, 404
-for outsiders); the creator cannot be removed. These endpoints cannot manage direct
+Since 2.x (feature `member_manage`) every active member can rename the group and add
+members (a group of friends); only the creator removes members (403 for other active
+members, 404 for outsiders); the creator cannot be removed. These endpoints cannot manage direct
 conversations. Creation and management use the per-user conversation rate limit.
 
 The limit is 100 active members including the creator (409 for a new member when
@@ -170,6 +173,37 @@ History messages carry `author_display_name` (ChatMessage field 12), so removing
 author from the active member list does not erase the author label in old messages
 or replies. SQLite migration 3 refreshes existing group cursors to fill that field;
 the cached message bodies and pending operations remain intact.
+
+### Server features, service lines, leaving and clearing (2.x, FEATURES_PLAN phase 1)
+
+`/v1/version` lists `features` the server offers: `leave_group`, `clear_history`,
+`service_messages`, `call_history`, `member_manage`, and `attachments` when file storage
+is configured. A server without the field is older: `1.x` has `attachments`, `0.1.x`
+nothing optional. Clients hide or explain what the server cannot do.
+
+**Service lines** (PostgreSQL migration 4). The server writes a message about an event
+into the conversation: group created, member added / removed / left, group renamed, and
+when a call ends — `CALL_ENDED` (duration: direct from the answer, group from the
+start), `CALL_MISSED` (direct: no answer or the caller hung up; group: nobody joined),
+`CALL_DECLINED`. The line is a normal message in the order and change feed
+(`ChatMessage.service`, field 14: `ServiceEvent{code, target_user_id,
+target_display_name, text, duration_ms}`), authored by the member who caused it, so
+offline catch-up, unread counts and notifications need nothing new. `body` keeps a
+readable Russian fallback for older clients. Service lines cannot be edited or deleted
+(403). Call lines are written in the background after the call ended.
+
+**Leave** (`POST /v1/conversations/{id}/leave`): groups only (403 for a direct one). The
+`MEMBER_LEFT` line is written first, then the caller loses access like a removed member
+(`ConversationUpdated` to everybody, 404 afterwards). A creator who leaves hands the
+group to the member who has been in it longest.
+
+**Clear** (`POST /v1/conversations/{id}/clear`, `ClearHistoryRequest{hide}`): only for the
+caller. Under the conversation lock the caller's `cleared_sequence` becomes the newest
+`server_sequence`; history and change pages stop serving older messages to them, and the
+conversation counts as read. `Conversation.cleared_sequence` (field 10) tells the
+caller's devices to drop their cached copies. `hide: true` ("delete chat") also leaves
+the conversation out of the caller's list until a newer message arrives or the caller
+opens it again with `POST /v1/conversations/direct`. Nobody else is affected.
 
 ### Rooms and relay
 

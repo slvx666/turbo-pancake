@@ -342,6 +342,11 @@ pub static MIGRATOR: std::sync::LazyLock<sqlx::migrate::Migrator> =
                     "attachments",
                     include_str!("../../../migrations/0003_attachments.sql"),
                 ),
+                migration(
+                    4,
+                    "service messages and clear",
+                    include_str!("../../../migrations/0004_service_messages_and_clear.sql"),
+                ),
             ]),
             ..Migrator::DEFAULT
         }
@@ -381,6 +386,8 @@ pub fn router(state: AppState) -> Router {
             axum::routing::patch(groups::rename),
         )
         .route("/v1/conversations/{id}/members", post(groups::add_member))
+        .route("/v1/conversations/{id}/leave", post(groups::leave))
+        .route("/v1/conversations/{id}/clear", post(chat::clear_history))
         .route(
             "/v1/conversations/{id}/members/{user_id}",
             delete(groups::remove_member),
@@ -474,11 +481,31 @@ async fn server_stats(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+/// Optional abilities this server offers (`/v1/version` → `features`), so a client can
+/// hide or explain what an older server cannot do. Servers before 2.x send no list.
+pub fn features(state: &AppState) -> Vec<&'static str> {
+    let mut f = Vec::new();
+    if state.db.is_some() {
+        f.extend([
+            "leave_group",
+            "clear_history",
+            "service_messages",
+            "call_history",
+            "member_manage",
+        ]);
+        if state.attachments.is_some() {
+            f.push("attachments");
+        }
+    }
+    f
+}
+
 async fn version(State(state): State<AppState>) -> impl IntoResponse {
     axum::Json(serde_json::json!({
         "server_version": SERVER_VERSION,
         "protocol_version": turbo_pancake_protocol::PROTOCOL_VERSION,
         "messenger": state.db.is_some(),
+        "features": features(&state),
     }))
 }
 

@@ -73,6 +73,18 @@ pub struct ConversationRowData {
     pub avatar: i32,
     /// When the last message came: "14:05", "вчера", "12.11" ("" without messages).
     pub last_time: String,
+    /// The unsent draft (first line), shown as "Черновик: …".
+    pub draft: String,
+    /// Unanswered calls to this user since the last read.
+    pub missed: i32,
+}
+
+/// Does the conversation match the sidebar search ("" matches everything)? Case- and
+/// "ё"-insensitive, by title and @username.
+pub fn matches_search(row: &ConversationRowData, query: &str) -> bool {
+    let norm = |s: &str| s.to_lowercase().replace('ё', "е");
+    let q = norm(query.trim().trim_start_matches('@'));
+    q.is_empty() || norm(&row.title).contains(&q) || norm(&row.username).contains(&q)
 }
 
 pub fn conversation_rows(
@@ -107,6 +119,15 @@ pub fn conversation_rows(
                 } else {
                     String::new()
                 },
+                draft: c
+                    .draft
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(80)
+                    .collect(),
+                missed: c.missed_calls.min(i64::from(i32::MAX)) as i32,
             }
         })
         .collect()
@@ -136,23 +157,82 @@ pub struct MessageRowData {
     /// is the first one of its local day, else "".
     pub day: String,
     pub attachment: Option<turbo_pancake_protocol::v1::Attachment>,
+    // ---- Bubble feed (FEATURES_PLAN 2.3) ----
+    /// A line written by the server (group event, call): centred, no bubble.
+    pub service: bool,
+    /// A call line (handset icon; a click calls back).
+    pub call_line: bool,
+    /// A call to this user nobody answered (shown in the danger colour).
+    pub missed: bool,
+    /// The next message continues this series (no tail, no avatar under this one).
+    pub series_last: bool,
+    /// 0 none, 1 sending (clock), 2 sent ✓, 3 delivered ✓✓, 4 read ✓✓ accent, 5 failed.
+    pub ticks: i32,
+    /// The first message that was unread when the chat was opened ("НОВОЕ" above it).
+    pub new_divider: bool,
+    /// Only one to three emoji: shown large without a bubble.
+    pub emoji_only: bool,
+    /// The first http(s) link in the text ("" when none), opened on click.
+    pub link: String,
 }
 
 /// Messages from one author within this window are shown without a new header.
 const GROUP_MS: i64 = 7 * 60 * 1000;
 
 pub fn message_rows(list: &[MessageView], utc_offset_s: i32, now_ms: i64) -> Vec<MessageRowData> {
+    message_rows_since(list, utc_offset_s, now_ms, None)
+}
+
+/// Two messages belong to one series (one header, one tail).
+fn same_series(p: &MessageView, m: &MessageView, utc_offset_s: i32) -> bool {
+    m.reply.is_none()
+        && p.service.is_none()
+        && m.service.is_none()
+        && local_day(p.created_at_ms, utc_offset_s) == local_day(m.created_at_ms, utc_offset_s)
+        && p.author_id == m.author_id
+        && (m.created_at_ms - p.created_at_ms).abs() < GROUP_MS
+}
+
+/// Like [`message_rows`]; `read_before`: the user's read position when the chat was
+/// opened, so the first newer message from someone else gets the "НОВОЕ" line.
+pub fn message_rows_since(
+    list: &[MessageView],
+    utc_offset_s: i32,
+    now_ms: i64,
+    read_before: Option<i64>,
+) -> Vec<MessageRowData> {
     let mut out: Vec<MessageRowData> = Vec::with_capacity(list.len());
+    let first_new = read_before.and_then(|read| {
+        list.iter()
+            .position(|m| !m.mine && m.server_sequence > read && m.server_sequence > 0)
+    });
     for (i, m) in list.iter().enumerate() {
         let prev = i.checked_sub(1).map(|p| &list[p]);
+        let next = list.get(i + 1);
         let new_day = prev.is_none_or(|p| {
             local_day(p.created_at_ms, utc_offset_s) != local_day(m.created_at_ms, utc_offset_s)
         });
-        let grouped = m.reply.is_none()
-            && !new_day
-            && prev.is_some_and(|p| {
-                p.author_id == m.author_id && (m.created_at_ms - p.created_at_ms).abs() < GROUP_MS
-            });
+        let new_divider = first_new == Some(i);
+        let grouped = !new_divider && prev.is_some_and(|p| same_series(p, m, utc_offset_s));
+        let series_last =
+            !next.is_some_and(|n| first_new != Some(i + 1) && same_series(m, n, utc_offset_s));
+        let ticks = match &m.state {
+            _ if m.service.is_some() => 0,
+            MessageState::Received => 0,
+            MessageState::Pending => 1,
+            MessageState::Sent => 2,
+            MessageState::Delivered => 3,
+            MessageState::Read => 4,
+            MessageState::Failed(_) => 5,
+        };
+        let (service, call_line, missed) = match &m.service {
+            Some(e) => (
+                true,
+                turbo_pancake_messenger_client::lines::is_call(e),
+                turbo_pancake_messenger_client::lines::is_missed_call(e, m.mine),
+            ),
+            None => (false, false, false),
+        };
         let (state, failed, error) = match &m.state {
             MessageState::Received => (String::new(), false, String::new()),
             MessageState::Pending => ("отправляется…".to_owned(), false, String::new()),
@@ -220,9 +300,76 @@ pub fn message_rows(list: &[MessageView], utc_offset_s: i32, now_ms: i64) -> Vec
                 String::new()
             },
             attachment: m.attachment.clone(),
+            service,
+            call_line,
+            missed,
+            series_last,
+            ticks,
+            new_divider,
+            emoji_only: !service && !m.deleted && m.attachment.is_none() && emoji_only(&m.body),
+            link: if service || m.deleted {
+                String::new()
+            } else {
+                first_link(&m.body)
+            },
         });
     }
     out
+}
+
+/// One to three emoji and nothing else (whitespace allowed between them).
+pub fn emoji_only(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let mut count = 0;
+    let mut joined = false;
+    for c in t.chars() {
+        let u = c as u32;
+        match u {
+            // Zero-width joiner: the next pictograph is part of the same emoji.
+            0x200D => joined = true,
+            // Variation selector, skin tones, keycap, tags: modifiers of the previous one.
+            0xFE0F | 0x1F3FB..=0x1F3FF | 0x20E3 | 0xE0020..=0xE007F => {}
+            _ if c.is_whitespace() => {}
+            0x1F000..=0x1FAFF
+            | 0x2600..=0x27BF
+            | 0x2B00..=0x2BFF
+            | 0x2300..=0x23FF
+            | 0x3030
+            | 0x303D
+            | 0x2190..=0x21FF
+            | 0x00A9
+            | 0x00AE
+            | 0x2122
+            | 0x2934
+            | 0x2935 => {
+                if !std::mem::take(&mut joined) {
+                    count += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    (1..=3).contains(&count)
+}
+
+/// The first `http://` or `https://` link in `text`, without trailing punctuation.
+pub fn first_link(text: &str) -> String {
+    let Some(start) = text.find("https://").or_else(|| text.find("http://")) else {
+        return String::new();
+    };
+    let rest = &text[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '«' | '»'))
+        .unwrap_or(rest.len());
+    let link = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '\'']);
+    if link.len() > "https://".len() && link.len() <= 2048 {
+        link.to_owned()
+    } else {
+        String::new()
+    }
 }
 
 fn local_day(ms: i64, utc_offset_s: i32) -> i64 {
@@ -362,6 +509,8 @@ pub fn error_text(e: &str) -> String {
         "you cannot call this user" => "Вы не можете позвонить этому пользователю".into(),
         "user is busy" => "Собеседник занят другим звонком".into(),
         "only the group creator can manage it" => "Только создатель может изменять группу".into(),
+        "only groups can be managed" => "Это действие доступно только в группе".into(),
+        "service messages cannot be changed" => "Служебные сообщения нельзя изменить".into(),
         "group is full (100 members)" => "В группе уже 100 участников".into(),
         "cannot remove the group creator" => "Создателя группы удалить нельзя".into(),
         e if e.starts_with("group title must be") => {
@@ -498,7 +647,59 @@ mod tests {
             server_sequence: 1,
             pending_nonce: String::new(),
             attachment: None,
+            service: None,
         }
+    }
+
+    #[test]
+    fn bubble_series_ticks_new_line_and_service_rows() {
+        let mut list = vec![
+            msg("a", "bob", 0, MessageState::Received),
+            msg("b", "bob", 60_000, MessageState::Received),
+            msg("c", "bob", 90_000, MessageState::Received),
+            msg("d", "me", 120_000, MessageState::Read),
+            msg("e", "me", 130_000, MessageState::Pending),
+            msg("f", "bob", 140_000, MessageState::Received),
+        ];
+        for (i, m) in list.iter_mut().enumerate() {
+            m.server_sequence = i as i64 + 1;
+        }
+        list[5].service = Some(turbo_pancake_protocol::v1::ServiceEvent {
+            code: turbo_pancake_protocol::v1::ServiceCode::CallMissed as i32,
+            ..Default::default()
+        });
+        // Read up to "b" when opened: "c" is the first new one and starts a series.
+        let rows = message_rows_since(&list, 0, 0, Some(2));
+        assert!(!rows[0].grouped && !rows[0].series_last);
+        assert!(
+            rows[1].grouped && rows[1].series_last,
+            "the new line breaks the series"
+        );
+        assert!(rows[2].new_divider && !rows[2].grouped && rows[2].series_last);
+        assert_eq!(rows.iter().filter(|r| r.new_divider).count(), 1);
+        assert_eq!((rows[3].ticks, rows[4].ticks), (4, 1));
+        assert!(!rows[3].series_last && rows[4].series_last);
+        assert!(rows[5].service && rows[5].call_line && rows[5].missed);
+        assert_eq!(rows[5].ticks, 0);
+        assert!(!rows[5].grouped, "service lines stand alone");
+        assert!(message_rows(&list, 0, 0).iter().all(|r| !r.new_divider));
+    }
+
+    #[test]
+    fn big_emoji_and_links() {
+        for yes in ["👍", "😂😂", " 🔥 ❤️ 🎉 ", "👨‍👩‍👧", "👍🏽"] {
+            assert!(emoji_only(yes), "{yes}");
+        }
+        for no in ["", "ок 👍", "👍👍👍👍", "1", "hi"] {
+            assert!(!emoji_only(no), "{no}");
+        }
+        assert_eq!(
+            first_link("смотри https://example.com/a?b=1, круто"),
+            "https://example.com/a?b=1"
+        );
+        assert_eq!(first_link("(http://x.test/path)."), "http://x.test/path");
+        assert_eq!(first_link("нет ссылки https://"), "");
+        assert_eq!(first_link("просто текст"), "");
     }
 
     #[test]

@@ -9,7 +9,9 @@
 pub mod api;
 pub mod cache;
 pub mod engine;
+pub mod lines;
 pub mod service;
 
+pub use api::ServerInfo;
 pub use engine::{Changes, ConversationView, Engine, MessageState, MessageView, ReplyView};
 pub use service::{Command, IncomingMessage, Service, ServiceConfig, Status, Update};

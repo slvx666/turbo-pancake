@@ -4,8 +4,8 @@
 
 import { AboutSlint, ComboBox, Slider, Palette, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, RoundButton, RoundKind, CallControl, Toggle, ToggleRow, Pill, SectionHeader, Avatar, Field, Card, Tip, TooltipLayer } from "theme.slint";
-import { ConversationRow, MessageRow, GroupMemberRow, Sidebar, AuthPanel, ChatPanel } from "chat.slint";
-import { MemberRow, ShareRow } from "models.slint";
+import { ConversationRow, GroupMemberRow, Sidebar, AuthPanel, ChatPanel } from "chat.slint";
+import { MemberRow, ShareRow, MessageRow } from "models.slint";
 export { Theme, ConversationRow, MessageRow, GroupMemberRow, MemberRow, ShareRow }
 
 // A labelled form row (label over the control).
@@ -457,7 +457,7 @@ component CallView inherits Rectangle {
     // 0 not in a call, 1 connecting, 2 waiting for the others, 3 talking,
     // 4 reconnecting, 5 failed / ended (`view::CallPhase`).
     in property <int> phase;
-    property <bool> share-menu-open;
+    in-out property <bool> share-menu-open;
     property <bool> details-open;
     property <bool> show-people: !root.compact || root.call-tab == 0;
     property <bool> show-screens: !root.compact || root.call-tab == 1;
@@ -1615,7 +1615,7 @@ export component MainWindow inherits Window {
     in property <int> unread-total;
     title: root.unread-total > 0 ? "(" + root.unread-total + ") turbo-pancake" : "turbo-pancake";
     preferred-width: 1280px;
-    preferred-height: 700px;
+    preferred-height: 800px;
     min-width: 640px;
     min-height: 420px;
     background: Theme.bg-content;
@@ -1679,6 +1679,16 @@ export component MainWindow inherits Window {
     in property <bool> history-more;
     in property <int> history-tick;
     in property <string> chat-notice;
+    // FEATURES_PLAN 2.x: bubble feed (Appearance), the server's abilities (1.10).
+    in-out property <bool> feed-bubbles: true;
+    in property <bool> server-can-leave;
+    in property <bool> server-can-clear;
+    in property <bool> server-members-manage;
+    callback copy-text(string);
+    callback open-link(string);
+    callback search-changed(string);
+    callback leave-group();
+    callback clear-history(bool);
 
     in-out property <string> room-text;
     in property <bool> in-room;
@@ -1853,7 +1863,17 @@ export component MainWindow inherits Window {
             in-call: root.signed-in ? root.active-call-title != "" : root.in-room;
             call-name: root.signed-in ? root.active-call-title : root.call-title;
             muted <=> root.muted;
+            deafened <=> root.deafened;
+            call-phase: root.call-phase;
+            sharing: root.sharing;
             mute-changed(m) => { root.mute-changed(m); }
+            deafen-changed(on) => { root.deafen-changed(on); }
+            search-changed(t) => { root.search-changed(t); }
+            share-screen => {
+                root.sidebar-open = false;
+                root.open-voice();
+                root.share-options-open = true;
+            }
             leave => { root.leave(); }
             toggle-theme => {
                 root.apply-theme(!Theme.dark);
@@ -1924,7 +1944,9 @@ export component MainWindow inherits Window {
         if !root.voice-selected && root.signed-in && root.current-conversation != "": chat := ChatPanel {
             width: parent.width;
             height: parent.height;
-            active-call-title: root.active-call-title;
+            // No call strip over the chat any more: the sidebar's "Голос подключён"
+            // panel controls the call (FEATURES_PLAN 2.5).
+            active-call-title: "";
             call-phase: root.call-phase;
             call-error: root.call-error;
             user-name: root.user-name;
@@ -1990,10 +2012,19 @@ export component MainWindow inherits Window {
             history-more: root.history-more;
             history-tick: root.history-tick;
             notice: root.chat-notice;
+            bubbles: root.feed-bubbles;
+            can-leave: root.server-can-leave;
+            can-clear: root.server-can-clear;
+            members-manage: root.server-members-manage;
+            copy-text(t) => { root.copy-text(t); }
+            open-link(l) => { root.open-link(l); }
+            leave-group => { root.leave-group(); }
+            clear-history(hide) => { root.clear-history(hide); }
         }
         if root.voice-selected: CallView {
             width: parent.width;
             height: parent.height;
+            share-menu-open <=> root.share-options-open;
             managed: root.signed-in;
             has-participation: root.has-participation;
             compact: root.compact;

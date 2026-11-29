@@ -11,8 +11,8 @@ use tokio::sync::mpsc;
 use turbo_pancake_app_server::Config;
 use turbo_pancake_app_server::ratelimit::Limits;
 use turbo_pancake_messenger_client::{
-    Command, ConversationView, IncomingMessage, MessageState, MessageView, Service, ServiceConfig,
-    Status, Update,
+    Command, ConversationView, IncomingMessage, MessageState, MessageView, ServerInfo, Service,
+    ServiceConfig, Status, Update,
 };
 use turbo_pancake_protocol::v1;
 
@@ -97,6 +97,7 @@ struct Client {
     incoming: Vec<IncomingMessage>,
     files: HashMap<String, PathBuf>,
     history: HashMap<String, bool>,
+    server: Option<ServerInfo>,
 }
 
 fn cache_dir(name: &str) -> PathBuf {
@@ -145,6 +146,7 @@ impl Client {
             incoming: Vec::new(),
             files: HashMap::new(),
             history: HashMap::new(),
+            server: None,
         }
     }
 
@@ -190,6 +192,7 @@ impl Client {
             Update::AttachmentReady { id, path } | Update::Downloaded { id, path, .. } => {
                 self.files.insert(id, path);
             }
+            Update::Server(info) => self.server = Some(info),
         }
     }
 
@@ -223,8 +226,25 @@ impl Client {
         self.messages.get(conv).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Texts of the members' own messages (service lines left out).
     fn bodies(&self, conv: &str) -> Vec<String> {
-        self.msgs(conv).iter().map(|m| m.body.clone()).collect()
+        self.texts(conv).iter().map(|m| m.body.clone()).collect()
+    }
+
+    fn texts(&self, conv: &str) -> Vec<&MessageView> {
+        self.msgs(conv)
+            .iter()
+            .filter(|m| m.service.is_none())
+            .collect()
+    }
+
+    /// Readable texts of the service lines (group events, calls).
+    fn lines(&self, conv: &str) -> Vec<String> {
+        self.msgs(conv)
+            .iter()
+            .filter(|m| m.service.is_some())
+            .map(|m| m.body.clone())
+            .collect()
     }
 
     fn conv(&self, id: &str) -> Option<&ConversationView> {
@@ -417,17 +437,16 @@ async fn group_services_sync_members_rights_removal_and_offline_rename() {
         c.conv(&cid).is_some_and(|v| v.members.len() == 3)
     })
     .await;
+    // Any member renames (a group of friends); removing stays with the creator.
     bob.cmd(Command::RenameGroup {
         conversation_id: cid.clone(),
-        title: "not allowed".into(),
+        title: "Имя от Боба".into(),
     });
-    bob.until("server denies non-creator", |c| !c.errors.is_empty())
+    alice
+        .until("member rename", |c| {
+            c.conv(&cid).is_some_and(|v| v.title == "Имя от Боба")
+        })
         .await;
-    assert_eq!(
-        bob.errors.last().unwrap(),
-        "only the group creator can manage it"
-    );
-    bob.errors.clear();
     bob.cmd(Command::Open {
         conversation_id: Some(cid.clone()),
     });
@@ -473,7 +492,7 @@ async fn group_services_sync_members_rights_removal_and_offline_rename() {
     });
     alice
         .until("second message committed", |c| {
-            c.msgs(&cid).len() == 2 && c.msgs(&cid)[1].server_sequence == 2
+            c.texts(&cid).len() == 2 && c.texts(&cid)[1].server_sequence > 0
         })
         .await;
     let mut cara = Client::start(addr, "groups-cara");
@@ -588,7 +607,7 @@ async fn call_service_invite_join_switch_leave_and_chat_continuity() {
     });
     alice
         .until("chat saved during call", |c| {
-            c.msgs(&cid).len() == 1 && c.msgs(&cid)[0].server_sequence == 1
+            c.texts(&cid).len() == 1 && c.texts(&cid)[0].server_sequence > 0
         })
         .await;
     alice.cmd(Command::CreateGroup {
@@ -738,14 +757,13 @@ async fn group_offline_removal_purges_pending_and_stale_events_cannot_restore_ac
     engine.sync().await.unwrap();
     let page = api.changes(&cid, 0, 100).await.unwrap();
     assert_eq!(
-        page.messages.len(),
+        page.messages.iter().filter(|m| m.service.is_none()).count(),
         1,
         "queued pre-removal send was never retried on re-add"
     );
-    assert_eq!(
-        engine.message_views(&cid, 100).unwrap()[0].message_id,
-        original.message_id
-    );
+    let views = engine.message_views(&cid, 100).unwrap();
+    let texts: Vec<_> = views.iter().filter(|m| m.service.is_none()).collect();
+    assert_eq!(texts[0].message_id, original.message_id);
     assert!(engine.cache.pending().unwrap().is_empty());
     // Remove AND re-add while offline: list membership is present at reconnect,
     // so only its revision exposes the intervening loss of access.
@@ -786,7 +804,11 @@ async fn group_offline_removal_purges_pending_and_stale_events_cannot_restore_ac
             .membership_revision,
         revision + 1
     );
-    assert_eq!(api.changes(&cid, 0, 100).await.unwrap().messages.len(), 1);
+    let page = api.changes(&cid, 0, 100).await.unwrap();
+    assert_eq!(
+        page.messages.iter().filter(|m| m.service.is_none()).count(),
+        1
+    );
     let authored = engine
         .api
         .send_message(
@@ -1218,4 +1240,130 @@ async fn history_loads_older_pages_exactly_once() {
     alice.stop().await;
     bob.stop().await;
     server.stop().await;
+}
+
+// FEATURES_PLAN phase 1 through the real service: what the server can do, clearing and
+// deleting a chat for oneself, service lines, leaving a group, a missed call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase1_server_features_clear_leave_and_missed_call() {
+    let db = database().expect("phase 1 requires PostgreSQL");
+    let (addr, srv) = serve(&db, None).await;
+    let (mut alice, mut bob, conv) = pair(addr, "phase1").await;
+    alice
+        .until("server abilities", |c| c.server.is_some())
+        .await;
+    let info = alice.server.clone().unwrap();
+    assert!(info.has("leave_group") && info.has("clear_history"));
+    assert!(!info.has("attachments"), "no file storage configured");
+
+    for text in ["старое 1", "старое 2"] {
+        bob.cmd(Command::Send {
+            conversation_id: conv.clone(),
+            body: text.into(),
+            reply_to_id: String::new(),
+        });
+    }
+    alice
+        .until("history arrived", |c| c.bodies(&conv).len() == 2)
+        .await;
+    alice.cmd(Command::ClearHistory {
+        conversation_id: conv.clone(),
+        hide: false,
+    });
+    alice
+        .until("cleared for alice only", |c| {
+            c.msgs(&conv).is_empty() && c.conv(&conv).is_some_and(|v| v.unread == 0)
+        })
+        .await;
+    bob.cmd(Command::Open {
+        conversation_id: Some(conv.clone()),
+    });
+    bob.until("bob keeps his copy", |c| c.bodies(&conv).len() == 2)
+        .await;
+    alice.cmd(Command::ClearHistory {
+        conversation_id: conv.clone(),
+        hide: true,
+    });
+    alice
+        .until("chat deleted from the list", |c| c.conv(&conv).is_none())
+        .await;
+    bob.cmd(Command::Send {
+        conversation_id: conv.clone(),
+        body: "новое".into(),
+        reply_to_id: String::new(),
+    });
+    alice
+        .until("back with only the new message", |c| {
+            c.conv(&conv).is_some_and(|v| v.last_text == "новое")
+        })
+        .await;
+    alice.cmd(Command::Open {
+        conversation_id: Some(conv.clone()),
+    });
+    alice
+        .until("only the new message", |c| c.bodies(&conv) == ["новое"])
+        .await;
+
+    // A call nobody answered: a line for both, a missed-call cue and count for bob.
+    bob.cmd(Command::Open {
+        conversation_id: None,
+    });
+    alice.cmd(Command::StartCall {
+        conversation_id: conv.clone(),
+    });
+    alice.until("call ready", |c| c.ready.is_some()).await;
+    let p = alice.ready.take().unwrap();
+    alice.cmd(Command::LeaveCall {
+        call_id: p.call.as_ref().unwrap().call_id.clone(),
+        participation_id: p.participation_id.clone(),
+    });
+    alice
+        .until("outgoing unanswered line", |c| {
+            c.lines(&conv) == ["Звонок без ответа"]
+        })
+        .await;
+    bob.until("missed call counted", |c| {
+        c.conv(&conv)
+            .is_some_and(|v| v.missed_calls == 1 && v.last_text == "Пропущенный звонок")
+            && c.incoming.iter().any(|m| m.body == "Пропущенный звонок")
+    })
+    .await;
+
+    // Group lines and leaving.
+    alice.cmd(Command::CreateGroup {
+        title: "Друзья".into(),
+        usernames: vec!["bob".into()],
+    });
+    alice
+        .until("group opened", |c| {
+            c.opened.as_ref().is_some_and(|id| *id != conv)
+        })
+        .await;
+    let gid = alice.opened.clone().unwrap();
+    bob.until("group listed", |c| c.conv(&gid).is_some()).await;
+    bob.cmd(Command::Open {
+        conversation_id: Some(gid.clone()),
+    });
+    bob.until("creation line", |c| {
+        c.lines(&gid) == ["ALICE создал(а) группу «Друзья»"]
+    })
+    .await;
+    bob.cmd(Command::LeaveGroup {
+        conversation_id: gid.clone(),
+    });
+    bob.until("left: gone from the list", |c| {
+        c.conv(&gid).is_none() && c.msgs(&gid).is_empty()
+    })
+    .await;
+    alice
+        .until("goodbye line", |c| {
+            c.lines(&gid).last().map(String::as_str) == Some("BOB покинул(а) группу")
+                && c.conv(&gid).is_some_and(|v| v.members.len() == 1)
+        })
+        .await;
+    assert!(alice.errors.is_empty(), "{:?}", alice.errors);
+    assert!(bob.errors.is_empty(), "{:?}", bob.errors);
+    alice.stop().await;
+    bob.stop().await;
+    srv.stop().await;
 }

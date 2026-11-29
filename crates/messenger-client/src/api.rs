@@ -298,6 +298,43 @@ impl Api {
         .await
     }
 
+    /// `POST /v1/conversations/{id}/leave` (servers with feature `leave_group`).
+    pub async fn leave_group(&self, conv: &str) -> ApiResult<v1::Empty> {
+        self.send(
+            Method::POST,
+            &format!("/v1/conversations/{conv}/leave"),
+            &v1::Empty {},
+        )
+        .await
+    }
+
+    /// `POST /v1/conversations/{id}/clear` (servers with feature `clear_history`).
+    pub async fn clear_history(&self, conv: &str, hide: bool) -> ApiResult<v1::Empty> {
+        self.send(
+            Method::POST,
+            &format!("/v1/conversations/{conv}/clear"),
+            &v1::ClearHistoryRequest { hide },
+        )
+        .await
+    }
+
+    /// `GET /v1/version` (JSON): the server's version and optional abilities.
+    pub async fn server_info(&self) -> ApiResult<ServerInfo> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/version", self.base))
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(without_url(e)))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| ApiError::Network(without_url(e)))?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .map(|v| ServerInfo::from_json(&v))
+            .map_err(|_| ApiError::Network("malformed server answer".into()))
+    }
+
     pub async fn remove_group_member(&self, conv: &str, user: &str) -> ApiResult<v1::Conversation> {
         self.bare(
             Method::DELETE,
@@ -575,5 +612,55 @@ fn without_url(e: reqwest::Error) -> String {
         describe(&e)
     } else {
         e.without_url().to_string()
+    }
+}
+
+/// What `/v1/version` says about the server (FEATURES_PLAN 1.10).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub version: String,
+    pub features: Vec<String>,
+}
+
+impl ServerInfo {
+    /// Servers before 2.x send no `features`: 1.x has files, 0.1.x nothing optional.
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        let version = v["server_version"].as_str().unwrap_or("").to_owned();
+        let features = match v["features"].as_array() {
+            Some(list) => list
+                .iter()
+                .filter_map(|f| f.as_str().map(str::to_owned))
+                .collect(),
+            None if version
+                .split('.')
+                .next()
+                .and_then(|m| m.parse::<u32>().ok())
+                >= Some(1) =>
+            {
+                vec!["attachments".into()]
+            }
+            None => Vec::new(),
+        };
+        Self { version, features }
+    }
+
+    pub fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+}
+
+#[cfg(test)]
+mod server_info_tests {
+    use super::ServerInfo;
+
+    #[test]
+    fn features_of_old_and_new_servers() {
+        let info = |j: &str| ServerInfo::from_json(&serde_json::from_str(j).unwrap());
+        let old = info(r#"{"server_version":"0.1.4","messenger":true}"#);
+        assert!(old.features.is_empty());
+        let v1 = info(r#"{"server_version":"1.0.0","messenger":true}"#);
+        assert!(v1.has("attachments") && !v1.has("leave_group"));
+        let new = info(r#"{"server_version":"2.0.0","features":["leave_group"]}"#);
+        assert!(new.has("leave_group") && !new.has("attachments"));
     }
 }

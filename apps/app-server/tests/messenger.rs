@@ -345,6 +345,14 @@ impl Live {
     }
 }
 
+/// The members' own messages of a page (service lines left out).
+fn texts(page: v1::MessagePage) -> Vec<v1::ChatMessage> {
+    page.messages
+        .into_iter()
+        .filter(|m| m.service.is_none())
+        .collect()
+}
+
 fn created(body: S) -> Option<v1::ChatMessage> {
     match body {
         S::MessageCreated(e) => e.message,
@@ -682,9 +690,9 @@ async fn conversation_calls_enforce_account_ownership_blocks_and_removal() {
     api.send(&alice.token, &cid, "after-call", "history after call")
         .await
         .unwrap();
-    let history = api.changes(&alice.token, &cid, 0).await;
-    assert_eq!(history.messages.len(), 2);
-    assert_eq!(history.messages[0].message_id, first.message_id);
+    let history = texts(api.changes(&alice.token, &cid, 0).await);
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].message_id, first.message_id);
     srv.stop().await;
 }
 
@@ -871,7 +879,10 @@ async fn group_100_members_fanout_capacity_permissions_and_restart() {
         .await
         .unwrap();
     for ws in &mut live {
-        assert_eq!(ws.expect(created).await.message_id, first.message_id);
+        let text = ws
+            .expect(|b| created(b).filter(|m| m.service.is_none()))
+            .await;
+        assert_eq!(text.message_id, first.message_id);
     }
     // Direct blocks don't suppress shared-group messages.
     let blocked_id = &accounts[49].user.as_ref().unwrap().user_id;
@@ -890,14 +901,18 @@ async fn group_100_members_fanout_capacity_permissions_and_restart() {
         .await
         .unwrap();
     for a in &accounts[..100] {
+        // 1 = "group created", then the three texts.
         let page = api.changes(&a.token, &cid, 0).await;
-        assert_eq!(page.messages.len(), 3);
         assert_eq!(
             page.messages
                 .iter()
                 .map(|m| m.server_sequence)
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3]
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            page.messages[0].service.as_ref().unwrap().code,
+            v1::ServiceCode::GroupCreated as i32
         );
         let receipt: v1::Receipt = api
             .call(
@@ -905,19 +920,28 @@ async fn group_100_members_fanout_capacity_permissions_and_restart() {
                 &format!("{conv_path}/read"),
                 Some(&a.token),
                 Some(&v1::MarkReadRequest {
-                    delivered_sequence: 3,
-                    read_sequence: 3,
+                    delivered_sequence: 4,
+                    read_sequence: 4,
                 }),
             )
             .await
             .unwrap();
-        assert_eq!(receipt.read_sequence, 3);
+        assert_eq!(receipt.read_sequence, 4);
     }
-    // Non-creators and outsiders cannot manage; outsiders cannot read/write.
-    for (token, status) in [
-        (&accounts[1].token, StatusCode::FORBIDDEN),
-        (&accounts[100].token, StatusCode::NOT_FOUND),
-    ] {
+    // Only the creator removes members; outsiders cannot manage, read or write.
+    assert_eq!(
+        api.call::<v1::Conversation>(
+            Method::DELETE,
+            &format!("{member_path}/{blocked_id}"),
+            Some(&accounts[1].token),
+            None
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    for (token, status) in [(&accounts[100].token, StatusCode::NOT_FOUND)] {
         assert_eq!(
             api.call::<v1::Conversation>(
                 Method::PATCH,
@@ -1098,7 +1122,7 @@ async fn group_100_members_fanout_capacity_permissions_and_restart() {
     let snapshot = api.conversations(owner).await;
     assert_eq!(snapshot[0].title, "После reconnect");
     assert_eq!(snapshot[0].members.len(), 100);
-    assert_eq!(api.changes(owner, &cid, 0).await.messages.len(), 3);
+    assert_eq!(texts(api.changes(owner, &cid, 0).await).len(), 3);
     assert!(api.conversations(&accounts[99].token).await.is_empty());
     // Re-add restores the same history and receipt cursors, no duplicate rows.
     let user = &accounts[100].user.as_ref().unwrap().user_id;
@@ -1140,13 +1164,10 @@ async fn group_100_members_fanout_capacity_permissions_and_restart() {
             .find(|m| m.user.as_ref().unwrap().username == "member099")
             .unwrap()
             .read_sequence,
-        3
+        4
     );
     assert_eq!(
-        api.changes(&accounts[99].token, &cid, 0)
-            .await
-            .messages
-            .len(),
+        texts(api.changes(&accounts[99].token, &cid, 0).await).len(),
         3
     );
     srv.stop().await;
@@ -1330,9 +1351,10 @@ async fn group_removal_wins_against_a_message_waiting_for_the_row_lock() {
         .bind(&cid).bind(&bob.user.as_ref().unwrap().user_id).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(task.await.unwrap().unwrap_err().0, StatusCode::NOT_FOUND);
+    // Only the "group created" line: the racing message did not commit.
     let snapshot = api.conversations(&alice.token).await;
-    assert_eq!(snapshot[0].last_sequence, 0);
-    assert_eq!(snapshot[0].change_seq, 0);
+    assert_eq!(snapshot[0].last_sequence, 1);
+    assert_eq!(snapshot[0].change_seq, 1);
     pool.close().await;
     srv.stop().await;
 }
@@ -2348,4 +2370,346 @@ async fn messenger_without_database_answers_503() {
     assert_eq!(e.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(e.1.code, ApiErrorCode::Unavailable as i32);
     assert!(status.is_some());
+}
+
+/// Polls the change feed until a service line with `code` appears (call history is
+/// written in the background after the call ended).
+async fn wait_service(
+    api: &Api,
+    token: &str,
+    conv: &str,
+    code: v1::ServiceCode,
+) -> v1::ChatMessage {
+    let deadline = tokio::time::Instant::now() + STEP;
+    loop {
+        let page = api.changes(token, conv, 0).await;
+        if let Some(m) = page
+            .messages
+            .into_iter()
+            .find(|m| m.service.as_ref().is_some_and(|s| s.code == code as i32))
+        {
+            return m;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no {code:?} line");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// FEATURES_PLAN phase 1 (1.6, 1.7, 1.8, 1.10, 1.14): any member adds and renames, service
+// lines, leaving a group, clearing / hiding a chat for oneself, call history, features.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase1_group_lines_leave_clear_and_call_history() {
+    let db = database().expect("phase 1 requires PostgreSQL");
+    let srv = Server::start(&db, |_| {}).await;
+    let api = srv.api();
+    let (alice, bob, carol) = (
+        api.register("alice").await,
+        api.register("bob").await,
+        api.register("carol").await,
+    );
+    let id = |a: &v1::AuthResponse| a.user.as_ref().unwrap().user_id.clone();
+    let version: serde_json::Value = serde_json::from_str(
+        &api.http
+            .get(api.url("/v1/version"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    for f in [
+        "leave_group",
+        "clear_history",
+        "service_messages",
+        "call_history",
+        "member_manage",
+    ] {
+        assert!(
+            version["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == f),
+            "{version}"
+        );
+    }
+
+    // A member who is not the creator adds and renames; each change is one line.
+    let group: v1::Conversation = api
+        .call(
+            Method::POST,
+            "/v1/conversations/group",
+            Some(&alice.token),
+            Some(&v1::CreateGroupRequest {
+                title: "Команда".into(),
+                usernames: vec!["bob".into()],
+            }),
+        )
+        .await
+        .unwrap();
+    let cid = group.conversation_id.clone();
+    let mut bob_live = Live::connect(srv.addr, &bob.token).await.unwrap();
+    let _: v1::Conversation = api
+        .call(
+            Method::POST,
+            &format!("/v1/conversations/{cid}/members"),
+            Some(&bob.token),
+            Some(&v1::AddGroupMemberRequest {
+                username: "carol".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    let added = bob_live
+        .expect(|b| created(b).filter(|m| m.service.is_some()))
+        .await;
+    let event = added.service.clone().unwrap();
+    assert_eq!(event.code, v1::ServiceCode::MemberAdded as i32);
+    assert_eq!(event.target_user_id, id(&carol));
+    assert_eq!(event.target_display_name, "carol display");
+    assert_eq!(added.author_id, id(&bob));
+    assert!(added.body.contains("carol display"), "{}", added.body);
+    for title in ["Друзья", "Друзья"] {
+        let _: v1::Conversation = api
+            .call(
+                Method::PATCH,
+                &format!("/v1/conversations/{cid}"),
+                Some(&carol.token),
+                Some(&v1::RenameGroupRequest {
+                    title: title.into(),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    let page = api.changes(&alice.token, &cid, 0).await;
+    let codes: Vec<i32> = page
+        .messages
+        .iter()
+        .map(|m| m.service.as_ref().unwrap().code)
+        .collect();
+    use v1::ServiceCode as Code;
+    assert_eq!(
+        codes,
+        [Code::GroupCreated, Code::MemberAdded, Code::GroupRenamed].map(|c| c as i32)
+    );
+    assert_eq!(page.messages[2].service.as_ref().unwrap().text, "Друзья");
+    // Removing stays with the creator; service lines cannot be changed by anyone.
+    let removal = format!("/v1/conversations/{cid}/members/{}", id(&carol));
+    assert_eq!(
+        api.call::<v1::Conversation>(Method::DELETE, &removal, Some(&bob.token), None)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let line = &page.messages[1];
+    let line_path = format!("/v1/conversations/{cid}/messages/{}", line.message_id);
+    assert_eq!(
+        api.call::<v1::ChatMessage>(
+            Method::PATCH,
+            &line_path,
+            Some(&bob.token),
+            Some(&v1::EditMessageRequest { body: "x".into() })
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.call::<v1::ChatMessage>(Method::DELETE, &line_path, Some(&bob.token), None)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // The creator leaves: access ends, the longest member becomes the creator.
+    let _: v1::Empty = api
+        .call(
+            Method::POST,
+            &format!("/v1/conversations/{cid}/leave"),
+            Some(&alice.token),
+            Some(&v1::Empty {}),
+        )
+        .await
+        .unwrap();
+    assert!(api.conversations(&alice.token).await.is_empty());
+    assert_eq!(
+        api.call::<v1::MessagePage>(
+            Method::GET,
+            &format!("/v1/conversations/{cid}/changes"),
+            Some(&alice.token),
+            None
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let left = wait_service(&api, &bob.token, &cid, Code::MemberLeft).await;
+    assert_eq!(left.author_id, id(&alice));
+    let snapshot = &api.conversations(&bob.token).await[0];
+    assert_eq!(snapshot.members.len(), 2);
+    let role = |c: &v1::Conversation, user: &str| {
+        c.members
+            .iter()
+            .find(|m| m.user.as_ref().unwrap().user_id == user)
+            .unwrap()
+            .role
+    };
+    assert_eq!(role(snapshot, &id(&bob)), v1::MemberRole::Creator as i32);
+    let _: v1::Conversation = api
+        .call(Method::DELETE, &removal, Some(&bob.token), None)
+        .await
+        .unwrap();
+    let removed = wait_service(&api, &bob.token, &cid, Code::MemberRemoved).await;
+    assert_eq!(removed.service.unwrap().target_user_id, id(&carol));
+
+    // Direct chats cannot be left; history is cleared only for the caller.
+    let direct = api.direct(&alice.token, &id(&bob)).await;
+    let did = direct.conversation_id.clone();
+    assert_eq!(
+        api.call::<v1::Empty>(
+            Method::POST,
+            &format!("/v1/conversations/{did}/leave"),
+            Some(&alice.token),
+            Some(&v1::Empty {})
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    for n in 1..=2 {
+        api.send(&bob.token, &did, &format!("d-{n}"), "old")
+            .await
+            .unwrap();
+    }
+    let clear = |hide| {
+        let api = api.clone();
+        let (token, did) = (alice.token.clone(), did.clone());
+        async move {
+            api.call::<v1::Empty>(
+                Method::POST,
+                &format!("/v1/conversations/{did}/clear"),
+                Some(&token),
+                Some(&v1::ClearHistoryRequest { hide }),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    clear(false).await;
+    assert!(api.changes(&alice.token, &did, 0).await.messages.is_empty());
+    let history: v1::MessagePage = api
+        .call(
+            Method::GET,
+            &format!("/v1/conversations/{did}/messages"),
+            Some(&alice.token),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(history.messages.is_empty());
+    let mine = api.conversations(&alice.token).await;
+    let d = mine.iter().find(|c| c.conversation_id == did).unwrap();
+    assert_eq!(d.cleared_sequence, 2);
+    let me = d
+        .members
+        .iter()
+        .find(|m| m.user.as_ref().unwrap().user_id == id(&alice))
+        .unwrap();
+    assert_eq!(me.read_sequence, 2);
+    assert_eq!(api.changes(&bob.token, &did, 0).await.messages.len(), 2);
+    api.send(&bob.token, &did, "d-3", "new").await.unwrap();
+    let after = api.changes(&alice.token, &did, 0).await;
+    assert_eq!(after.messages.len(), 1);
+    assert_eq!(after.messages[0].body, "new");
+
+    // "Delete chat": hidden until something new arrives or the caller opens it again.
+    let listed = |list: Vec<v1::Conversation>| list.iter().any(|c| c.conversation_id == did);
+    clear(true).await;
+    assert!(!listed(api.conversations(&alice.token).await));
+    assert!(listed(api.conversations(&bob.token).await));
+    api.send(&bob.token, &did, "d-4", "back").await.unwrap();
+    assert!(listed(api.conversations(&alice.token).await));
+    clear(true).await;
+    assert!(!listed(api.conversations(&alice.token).await));
+    let reopened = api.direct(&alice.token, &id(&bob)).await;
+    assert_eq!(reopened.conversation_id, did);
+    assert!(listed(api.conversations(&alice.token).await));
+    assert!(api.changes(&alice.token, &did, 0).await.messages.is_empty());
+
+    // Call history: hung up before an answer, declined, answered.
+    let start = |token: String| {
+        let api = api.clone();
+        let did = did.clone();
+        async move {
+            api.call::<v1::CallParticipation>(
+                Method::POST,
+                "/v1/calls",
+                Some(&token),
+                Some(&v1::CreateCallRequest {
+                    conversation_id: did,
+                }),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let leave = |token: String, p: v1::CallParticipation| {
+        let api = api.clone();
+        async move {
+            let call = p.call.unwrap().call_id;
+            api.call::<v1::Empty>(
+                Method::POST,
+                &format!("/v1/calls/{call}/leave"),
+                Some(&token),
+                Some(&v1::LeaveCallRequest {
+                    participation_id: p.participation_id,
+                }),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let p = start(alice.token.clone()).await;
+    leave(alice.token.clone(), p).await;
+    let missed = wait_service(&api, &bob.token, &did, Code::CallMissed).await;
+    assert_eq!(missed.author_id, id(&alice));
+    let p = start(alice.token.clone()).await;
+    let call = p.call.as_ref().unwrap().call_id.clone();
+    let _: v1::Empty = api
+        .call(
+            Method::POST,
+            &format!("/v1/calls/{call}/decline"),
+            Some(&bob.token),
+            Some(&v1::Empty {}),
+        )
+        .await
+        .unwrap();
+    wait_service(&api, &alice.token, &did, Code::CallDeclined).await;
+    let p = start(alice.token.clone()).await;
+    let call = p.call.as_ref().unwrap().call_id.clone();
+    let joined: v1::CallParticipation = api
+        .call(
+            Method::POST,
+            &format!("/v1/calls/{call}/join"),
+            Some(&bob.token),
+            Some(&v1::Empty {}),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    leave(bob.token.clone(), joined).await;
+    leave(alice.token.clone(), p).await;
+    let ended = wait_service(&api, &bob.token, &did, Code::CallEnded).await;
+    let duration = ended.service.unwrap().duration_ms;
+    assert!((1000..10_000).contains(&duration), "{duration}");
+    assert!(ended.body.starts_with("📞 Звонок · 0:0"), "{}", ended.body);
+    srv.stop().await;
 }

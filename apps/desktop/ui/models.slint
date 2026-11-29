@@ -17,3 +17,43 @@ export struct ShareRow {
     has-preview: bool,
     preview-ssrc: int,
 }
+
+export struct MessageRow {
+    key: string,
+    author: string,
+    time: string,
+    body: string,
+    mine: bool,
+    // Same author as the message above within a few minutes: no header line.
+    grouped: bool,
+    has-reply: bool,
+    reply-author: string,
+    reply-text: string,
+    edited: bool,
+    deleted: bool,
+    // Own messages: "", "отправляется", "отправлено", "доставлено", "прочитано".
+    state: string,
+    failed: bool,
+    error: string,
+    // Presentation (chat.rs): avatar, "14:05" for grouped lines, date separator text.
+    initials: string,
+    avatar: int,
+    clock: string,
+    day: string,
+    attachment-id: string,
+    attachment-name: string,
+    attachment-size: string,
+    attachment-is-image: bool,
+    attachment-image: image,
+    attachment-image-ready: bool,
+    // Bubble feed (chat.rs, FEATURES_PLAN 2.3).
+    service: bool,
+    call-line: bool,
+    missed: bool,
+    series-last: bool,
+    // 0 none, 1 sending, 2 sent, 3 delivered, 4 read, 5 failed.
+    ticks: int,
+    new-divider: bool,
+    emoji-only: bool,
+    link: string,
+}

@@ -53,6 +53,41 @@ fn read_attachment(text: &str) -> Option<v1::Attachment> {
         })
 }
 
+#[derive(Serialize, Deserialize)]
+struct ServiceJson {
+    code: i32,
+    target_user_id: String,
+    target_display_name: String,
+    text: String,
+    duration_ms: i64,
+}
+
+fn service_json(s: Option<&v1::ServiceEvent>) -> String {
+    s.and_then(|s| {
+        serde_json::to_string(&ServiceJson {
+            code: s.code,
+            target_user_id: s.target_user_id.clone(),
+            target_display_name: s.target_display_name.clone(),
+            text: s.text.clone(),
+            duration_ms: s.duration_ms,
+        })
+        .ok()
+    })
+    .unwrap_or_default()
+}
+
+fn read_service(text: &str) -> Option<v1::ServiceEvent> {
+    serde_json::from_str::<ServiceJson>(text)
+        .ok()
+        .map(|s| v1::ServiceEvent {
+            code: s.code,
+            target_user_id: s.target_user_id,
+            target_display_name: s.target_display_name,
+            text: s.text,
+            duration_ms: s.duration_ms,
+        })
+}
+
 /// Ordered migrations; index + 1 is the schema version they produce.
 const MIGRATIONS: &[&str] = &[
     r#"
@@ -117,6 +152,11 @@ CREATE TABLE drafts (
     "ALTER TABLE messages ADD COLUMN attachment TEXT NOT NULL DEFAULT '';
      ALTER TABLE pending ADD COLUMN attachment TEXT NOT NULL DEFAULT '';
      ALTER TABLE pending ADD COLUMN attachment_path TEXT NOT NULL DEFAULT '';",
+    // 2.x phase 1: service lines; the user's own history boundary. Feeds are fetched
+    // again so lines written before this version do not stay plain text.
+    "ALTER TABLE messages ADD COLUMN service TEXT NOT NULL DEFAULT '';
+     ALTER TABLE conversations ADD COLUMN cleared_sequence INTEGER NOT NULL DEFAULT 0;
+     UPDATE conversations SET applied_change_seq = 0;",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -177,6 +217,8 @@ pub struct StoredConversation {
     pub created_at_ms: i64,
     pub blocked_by_me: bool,
     pub can_send: bool,
+    /// Messages up to this server_sequence were cleared by this user (not shown).
+    pub cleared_sequence: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -299,12 +341,13 @@ impl Cache {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO conversations (id, kind, title, last_sequence, server_change_seq,
-                                        created_at, blocked_by_me, can_send)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                                        created_at, blocked_by_me, can_send, cleared_sequence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, title = excluded.title,
                  last_sequence = MAX(last_sequence, excluded.last_sequence),
                  server_change_seq = MAX(server_change_seq, excluded.server_change_seq),
-                 blocked_by_me = excluded.blocked_by_me, can_send = excluded.can_send",
+                 blocked_by_me = excluded.blocked_by_me, can_send = excluded.can_send,
+                 cleared_sequence = MAX(cleared_sequence, excluded.cleared_sequence)",
             params![
                 c.conversation_id,
                 c.kind,
@@ -313,8 +356,14 @@ impl Cache {
                 c.change_seq,
                 c.created_at_ms,
                 c.blocked_by_me,
-                c.can_send
+                c.can_send,
+                c.cleared_sequence
             ],
+        )?;
+        // Cleared on this or another device: the copies go too (secure_delete zeroes them).
+        tx.execute(
+            "DELETE FROM messages WHERE conversation_id = ?1 AND server_sequence <= ?2",
+            params![c.conversation_id, c.cleared_sequence],
         )?;
         tx.execute(
             "DELETE FROM members WHERE conversation_id = ?1",
@@ -380,7 +429,7 @@ impl Cache {
             .conn
             .query_row(
                 "SELECT id, kind, title, last_sequence, server_change_seq, applied_change_seq,
-                        created_at, blocked_by_me, can_send
+                        created_at, blocked_by_me, can_send, cleared_sequence
                    FROM conversations WHERE id = ?1",
                 [id],
                 Self::conv_row,
@@ -391,7 +440,7 @@ impl Cache {
     pub fn conversations(&self) -> Result<Vec<StoredConversation>> {
         let mut st = self.conn.prepare(
             "SELECT id, kind, title, last_sequence, server_change_seq, applied_change_seq,
-                    created_at, blocked_by_me, can_send
+                    created_at, blocked_by_me, can_send, cleared_sequence
                FROM conversations ORDER BY created_at, id",
         )?;
         let rows = st.query_map([], Self::conv_row)?;
@@ -409,6 +458,7 @@ impl Cache {
             created_at_ms: r.get(6)?,
             blocked_by_me: r.get(7)?,
             can_send: r.get(8)?,
+            cleared_sequence: r.get(9)?,
         })
     }
 
@@ -475,17 +525,21 @@ impl Cache {
     /// Stores a message unless the cache already has the same or a newer version.
     /// Returns whether anything changed.
     pub fn apply_message(&self, m: &v1::ChatMessage) -> Result<bool> {
-        if self.conversation(&m.conversation_id)?.is_none() {
+        let Some(conv) = self.conversation(&m.conversation_id)? else {
+            return Ok(false);
+        };
+        if m.server_sequence <= conv.cleared_sequence {
             return Ok(false);
         }
         let changed = self.conn.execute(
             "INSERT INTO messages (id, conversation_id, server_sequence, change_seq, author_id,
-                                   body, reply_to_id, created_at, edited_at, deleted, author_display_name, attachment)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                                   body, reply_to_id, created_at, edited_at, deleted, author_display_name, attachment,
+                                   service)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT (id) DO UPDATE SET change_seq = excluded.change_seq,
                  body = excluded.body, edited_at = excluded.edited_at,
                  deleted = excluded.deleted, author_display_name = excluded.author_display_name,
-                 attachment = excluded.attachment
+                 attachment = excluded.attachment, service = excluded.service
              WHERE excluded.change_seq > messages.change_seq OR
                  (excluded.change_seq = messages.change_seq AND messages.author_display_name = '' AND excluded.author_display_name <> '')",
             params![
@@ -500,7 +554,8 @@ impl Cache {
                 m.edited_at_ms,
                 m.deleted,
                 m.author_display_name,
-                attachment_json(m.attachment.as_ref())
+                attachment_json(m.attachment.as_ref()),
+                service_json(m.service.as_ref())
             ],
         )? > 0;
         if changed {
@@ -523,7 +578,7 @@ impl Cache {
     ) -> Result<Vec<v1::ChatMessage>> {
         let mut st = self.conn.prepare(
             "SELECT id, conversation_id, server_sequence, change_seq, author_id, body,
-                    reply_to_id, created_at, edited_at, deleted, author_display_name, attachment
+                    reply_to_id, created_at, edited_at, deleted, author_display_name, attachment, service
                FROM messages WHERE conversation_id = ?1 AND server_sequence < ?2
               ORDER BY server_sequence DESC LIMIT ?3",
         )?;
@@ -541,7 +596,8 @@ impl Cache {
             .conn
             .query_row(
                 "SELECT id, conversation_id, server_sequence, change_seq, author_id, body,
-                        reply_to_id, created_at, edited_at, deleted, author_display_name, attachment
+                        reply_to_id, created_at, edited_at, deleted, author_display_name, attachment,
+                        service
                    FROM messages WHERE id = ?1",
                 [id],
                 Self::msg_row,
@@ -581,6 +637,7 @@ impl Cache {
             edited_at_ms: r.get(8)?,
             deleted: r.get(9)?,
             attachment: read_attachment(&r.get::<_, String>(11)?),
+            service: read_service(&r.get::<_, String>(12)?),
         })
     }
 
@@ -744,9 +801,10 @@ mod tests {
         let mut cache = Cache { conn, path: None };
         cache.prepare().unwrap();
         assert_eq!(cache.members("c").unwrap()[0].membership_revision, 1);
+        // Migration 5 refetches every feed once (service lines get their structure).
         assert_eq!(
             cache.conversation("c").unwrap().unwrap().applied_change_seq,
-            1
+            0
         );
         assert_eq!(cache.message("m").unwrap().unwrap().body, "history");
         assert_eq!(cache.pending().unwrap()[0].body, "queued");

@@ -374,11 +374,14 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
         },
     ))
     .unwrap();
+    // The members' two texts survive the calls; call history lines come in addition.
     assert_eq!(
         rt.block_on(api.changes(&cid, 0, 100))
             .unwrap()
             .messages
-            .len(),
+            .iter()
+            .filter(|m| m.service.is_none())
+            .count(),
         2
     );
     a.quit();
@@ -406,7 +409,9 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
         rt.block_on(api.changes(&cid, 0, 100))
             .unwrap()
             .messages
-            .len(),
+            .iter()
+            .filter(|m| m.service.is_none())
+            .count(),
         2
     );
     let _ = stop.send(());

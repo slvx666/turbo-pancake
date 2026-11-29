@@ -13,7 +13,8 @@ use turbo_pancake_desktop::chat::{self, Compose};
 use turbo_pancake_desktop::credentials;
 use turbo_pancake_desktop::session::{Command as MediaCommand, CommandSender};
 use turbo_pancake_messenger_client::{
-    Command, ConversationView, IncomingMessage, MessageView, Service, ServiceConfig, Status, Update,
+    Command, ConversationView, IncomingMessage, MessageView, ServerInfo, Service, ServiceConfig,
+    Status, Update,
 };
 use turbo_pancake_protocol::v1;
 
@@ -70,6 +71,13 @@ struct UiState {
     preview_order: VecDeque<String>,
     preview_requested: HashSet<String>,
     history_known: HashSet<String>,
+    /// The open chat's read position when it was opened: the "НОВОЕ" line goes above
+    /// the first newer message from someone else (None: nothing was unread).
+    read_before: Option<i64>,
+    /// What the server can do (`None` until the first connect answered).
+    server: Option<ServerInfo>,
+    /// The sidebar search text (filters the list).
+    search: String,
 }
 
 thread_local! {
@@ -267,6 +275,45 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
                 conversation_id: id,
                 username: username.to_string(),
             });
+        }
+    });
+    let s = service.clone();
+    window.on_leave_group(move || {
+        if let Some(id) = current() {
+            s.send(Command::LeaveGroup {
+                conversation_id: id,
+            });
+        }
+    });
+    let s = service.clone();
+    window.on_clear_history(move |hide| {
+        if let Some(id) = current() {
+            s.send(Command::ClearHistory {
+                conversation_id: id,
+                hide,
+            });
+        }
+    });
+    let weak = window.as_weak();
+    window.on_copy_text(move |text| {
+        let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string()));
+        if let Some(w) = weak.upgrade() {
+            w.set_chat_notice(
+                if ok.is_ok() {
+                    "Скопировано"
+                } else {
+                    "Не удалось скопировать"
+                }
+                .into(),
+            );
+        }
+    });
+    window.on_open_link(|link| open_link(&link));
+    let weak = window.as_weak();
+    window.on_search_changed(move |text| {
+        STATE.with_borrow_mut(|s| s.search = text.to_string());
+        if let Some(w) = weak.upgrade() {
+            show_conversations(&w);
         }
     });
     let s = service.clone();
@@ -687,11 +734,143 @@ fn queue_thumbnail(window: slint::Weak<MainWindow>, id: String, path: PathBuf) {
     let _ = tx.send(ThumbnailJob { window, id, path });
 }
 
+/// Puts the conversation list on screen: the search filter, people in voice, presence.
+/// Returns every row (unfiltered) for the unread total.
+fn show_conversations(w: &MainWindow) -> Vec<ConversationRow> {
+    let (list, presence, search, calls) = STATE.with_borrow(|s| {
+        (
+            s.conversations.clone(),
+            s.server_online,
+            s.search.clone(),
+            s.calls.clone(),
+        )
+    });
+    let rows = chat::conversation_rows(&list, local_offset_s(), now_ms());
+    let mut shown = Vec::with_capacity(rows.len());
+    let all: Vec<ConversationRow> = rows
+        .into_iter()
+        .map(|r| {
+            let visible = chat::matches_search(&r, &search);
+            let voice = calls
+                .iter()
+                .find(|c| c.conversation_id == r.id)
+                .map_or(0, |c| c.participants.len() as i32);
+            let row = ConversationRow {
+                id: r.id.into(),
+                title: r.title.into(),
+                username: r.username.into(),
+                peer_id: r.peer_id.into(),
+                online: r.online && presence,
+                unread: r.unread,
+                last_text: r.last_text.into(),
+                can_send: r.can_send,
+                blocked_by_me: r.blocked_by_me,
+                has_draft: r.has_draft,
+                group: r.group,
+                initials: r.initials.into(),
+                avatar: r.avatar,
+                last_time: r.last_time.into(),
+                draft: r.draft.into(),
+                voice_count: voice,
+                missed: r.missed,
+            };
+            if visible {
+                shown.push(row.clone());
+            }
+            row
+        })
+        .collect();
+    update_model(w.get_conversations(), shown, |m| w.set_conversations(m));
+    all
+}
+
+/// Opens an http(s) link in the default browser (nothing else is ever executed).
+#[allow(unsafe_code)]
+fn open_link(link: &str) {
+    if !(link.starts_with("https://") || link.starts_with("http://")) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{HSTRING, w};
+        // SAFETY: plain Win32 call with valid, NUL-terminated strings.
+        unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &HSTRING::from(link),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+/// A prepared feed row (chat.rs) as the Slint model row.
+fn to_row(r: chat::MessageRowData) -> MessageRow {
+    let preview = r
+        .attachment
+        .as_ref()
+        .and_then(|a| STATE.with_borrow(|s| s.previews.get(&a.attachment_id).cloned()));
+    MessageRow {
+        key: r.key.into(),
+        author: r.author.into(),
+        time: r.time.into(),
+        body: r.body.into(),
+        mine: r.mine,
+        grouped: r.grouped,
+        has_reply: r.has_reply,
+        reply_author: r.reply_author.into(),
+        reply_text: r.reply_text.into(),
+        edited: r.edited,
+        deleted: r.deleted,
+        state: r.state.into(),
+        failed: r.failed,
+        error: chat::error_text(&r.error).into(),
+        initials: r.initials.into(),
+        avatar: r.avatar,
+        clock: r.clock.into(),
+        day: r.day.into(),
+        attachment_id: r
+            .attachment
+            .as_ref()
+            .map_or(SharedString::default(), |a| a.attachment_id.clone().into()),
+        attachment_name: r
+            .attachment
+            .as_ref()
+            .map_or(SharedString::default(), |a| a.file_name.clone().into()),
+        attachment_size: file_size(r.attachment.as_ref().map_or(0, |a| a.size_bytes)).into(),
+        attachment_is_image: r
+            .attachment
+            .as_ref()
+            .is_some_and(|a| a.image || a.content_type.starts_with("image/")),
+        attachment_image_ready: preview.is_some(),
+        attachment_image: preview.unwrap_or_default(),
+        service: r.service,
+        call_line: r.call_line,
+        missed: r.missed,
+        series_last: r.series_last,
+        ticks: r.ticks,
+        new_divider: r.new_divider,
+        emoji_only: r.emoji_only,
+        link: r.link.into(),
+    }
+}
+
 fn send_file(w: &MainWindow, service: &Service, path: PathBuf) {
     let Some(conversation_id) = current() else {
         return;
     };
     if !w.get_chat_can_send() {
+        return;
+    }
+    if STATE.with_borrow(|s| s.server.as_ref().is_some_and(|i| !i.has("attachments"))) {
+        w.set_chat_notice(
+            "Сервер не поддерживает файлы: попросите владельца сервера обновить его".into(),
+        );
         return;
     }
     if !std::fs::metadata(&path).is_ok_and(|m| {
@@ -812,7 +991,14 @@ fn open(w: &MainWindow, service: &Service, id: &str) {
         s.compose = Compose::New;
         s.history_known.remove(id);
         s.preview_requested.clear();
-        s.conversations.iter().find(|c| c.id == id).cloned()
+        let conv = s.conversations.iter().find(|c| c.id == id).cloned();
+        s.read_before = conv.as_ref().filter(|c| c.unread > 0).and_then(|c| {
+            c.members
+                .iter()
+                .find(|m| m.user_id == s.user_id)
+                .map(|m| m.read_sequence)
+        });
+        conv
     });
     w.set_voice_selected(false);
     w.set_current_conversation(id.into());
@@ -1071,6 +1257,8 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                 media.send(MediaCommand::Leave);
             }
             update_calls(w);
+            // People in voice are shown next to each conversation.
+            show_conversations(w);
             let decline = STATE.with_borrow_mut(|s| {
                 if s.script.auto_decline && s.incoming.is_some() {
                     s.script.auto_decline = false;
@@ -1269,30 +1457,8 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             }
         }
         Update::Conversations(list) => {
-            let rows = chat::conversation_rows(&list, local_offset_s(), now_ms());
-            let presence = STATE.with_borrow_mut(|s| {
-                s.conversations = list;
-                s.server_online
-            });
-            let model: Vec<ConversationRow> = rows
-                .into_iter()
-                .map(|r| ConversationRow {
-                    id: r.id.into(),
-                    title: r.title.into(),
-                    username: r.username.into(),
-                    peer_id: r.peer_id.into(),
-                    online: r.online && presence,
-                    unread: r.unread,
-                    last_text: r.last_text.into(),
-                    can_send: r.can_send,
-                    blocked_by_me: r.blocked_by_me,
-                    has_draft: r.has_draft,
-                    group: r.group,
-                    initials: r.initials.into(),
-                    avatar: r.avatar,
-                    last_time: r.last_time.into(),
-                })
-                .collect();
+            STATE.with_borrow_mut(|s| s.conversations = list);
+            let model = show_conversations(w);
             let unread: i32 = model.iter().map(|r| r.unread).sum();
             alerts::with(|a| a.set_unread_total(unread.max(0) as u32));
             if log {
@@ -1301,7 +1467,6 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                     model.len()
                 );
             }
-            update_model(w.get_conversations(), model, |m| w.set_conversations(m));
             show_header(w);
             let open = STATE.with_borrow_mut(|s| {
                 let title = s.script.open_group.as_ref()?;
@@ -1328,7 +1493,8 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             if !STATE.with_borrow(|s| s.history_known.contains(&conversation_id)) {
                 w.set_history_more(messages.len() >= 50);
             }
-            let rows = chat::message_rows(&messages, local_offset_s(), now_ms());
+            let read_before = STATE.with_borrow(|s| s.read_before);
+            let rows = chat::message_rows_since(&messages, local_offset_s(), now_ms(), read_before);
             STATE.with_borrow_mut(|s| s.messages = messages);
             if log {
                 let last = rows.last();
@@ -1340,57 +1506,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                     rows.iter().filter(|r| r.failed).count(),
                 );
             }
-            let model: Vec<MessageRow> = rows
-                .into_iter()
-                .map(|r| MessageRow {
-                    key: r.key.into(),
-                    author: r.author.into(),
-                    time: r.time.into(),
-                    body: r.body.into(),
-                    mine: r.mine,
-                    grouped: r.grouped,
-                    has_reply: r.has_reply,
-                    reply_author: r.reply_author.into(),
-                    reply_text: r.reply_text.into(),
-                    edited: r.edited,
-                    deleted: r.deleted,
-                    state: r.state.into(),
-                    failed: r.failed,
-                    error: chat::error_text(&r.error).into(),
-                    initials: r.initials.into(),
-                    avatar: r.avatar,
-                    clock: r.clock.into(),
-                    day: r.day.into(),
-                    attachment_id: r
-                        .attachment
-                        .as_ref()
-                        .map_or(SharedString::default(), |a| a.attachment_id.clone().into()),
-                    attachment_name: r
-                        .attachment
-                        .as_ref()
-                        .map_or(SharedString::default(), |a| a.file_name.clone().into()),
-                    attachment_size: file_size(r.attachment.as_ref().map_or(0, |a| a.size_bytes))
-                        .into(),
-                    attachment_is_image: r
-                        .attachment
-                        .as_ref()
-                        .is_some_and(|a| a.image || a.content_type.starts_with("image/")),
-                    attachment_image: STATE
-                        .with_borrow(|s| {
-                            s.previews
-                                .get(
-                                    &r.attachment
-                                        .as_ref()
-                                        .map_or(String::new(), |a| a.attachment_id.clone()),
-                                )
-                                .cloned()
-                        })
-                        .unwrap_or_default(),
-                    attachment_image_ready: r.attachment.as_ref().is_some_and(|a| {
-                        STATE.with_borrow(|s| s.previews.contains_key(&a.attachment_id))
-                    }),
-                })
-                .collect();
+            let model: Vec<MessageRow> = rows.into_iter().map(to_row).collect();
             sync_messages(w, model);
         }
         Update::Opened { conversation_id } => {
@@ -1430,6 +1546,19 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             w.set_chat_notice(format!("Файл сохранён: {name}").into());
         }
         Update::AttachmentReady { .. } => {}
+        Update::Server(info) => {
+            w.set_server_can_leave(info.has("leave_group"));
+            w.set_server_can_clear(info.has("clear_history"));
+            w.set_server_members_manage(info.has("member_manage"));
+            if log {
+                println!(
+                    "TURBO_PANCAKE_CHAT server={} features={}",
+                    info.version,
+                    info.features.join(",")
+                );
+            }
+            STATE.with_borrow_mut(|s| s.server = Some(info));
+        }
         Update::Incoming(m) => alert_message(w, m),
         Update::Error(e) => {
             let text: SharedString = chat::error_text(&e).into();

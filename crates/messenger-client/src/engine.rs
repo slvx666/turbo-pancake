@@ -81,7 +81,11 @@ pub struct ConversationView {
     pub title: String,
     pub kind: v1::ConversationKind,
     pub members: Vec<StoredMember>,
+    /// The group's creator (removes members; adding/renaming is open to every member on
+    /// servers with `member_manage`).
     pub can_manage: bool,
+    /// Calls to this user nobody answered, after the last read (FEATURES_PLAN 1.7).
+    pub missed_calls: i64,
     /// Direct conversations: the other member.
     pub peer_user_id: String,
     pub peer_username: String,
@@ -135,6 +139,9 @@ pub struct MessageView {
     /// Nonce of the pending operation shown on this message (retry / discard), or "".
     pub pending_nonce: String,
     pub attachment: Option<v1::Attachment>,
+    /// A line written by the server (group event, call); `body` is then its readable
+    /// text for this user, built by [`crate::lines::service_text`].
+    pub service: Option<v1::ServiceEvent>,
 }
 
 /// Feed page size used for catching up.
@@ -662,6 +669,20 @@ impl Engine {
         self.refresh_list().await
     }
 
+    /// Leaves a group: the server drops our access, the refreshed list drops the cache.
+    pub async fn leave_group(&mut self, conv: &str) -> Result<Changes> {
+        self.api.leave_group(conv).await?;
+        self.refresh_list().await
+    }
+
+    /// Clears the history for this user (`hide`: "delete chat" until something new).
+    pub async fn clear_history(&mut self, conv: &str, hide: bool) -> Result<Changes> {
+        self.api.clear_history(conv, hide).await?;
+        let mut ch = self.refresh_list().await?;
+        ch.conv(conv);
+        Ok(ch)
+    }
+
     pub fn save_draft(&mut self, conv: &str, body: &str, reply_to: &str) -> Result<()> {
         if self.cache.conversation(conv)?.is_none() {
             return Err(Error::Invalid("unknown conversation".into()));
@@ -682,13 +703,21 @@ impl Engine {
                 .find(|m| kind == v1::ConversationKind::Direct && m.user_id != self.me.user_id);
             let my_read = me.map_or(0, |m| m.read_sequence);
             let msgs = self.cache.messages(&c.id, None, 200)?;
-            let unread = msgs
-                .iter()
-                .filter(|m| {
+            let unread_msgs = || {
+                msgs.iter().filter(|m| {
                     m.server_sequence > my_read && m.author_id != self.me.user_id && !m.deleted
+                })
+            };
+            let unread = unread_msgs().count() as i64;
+            let missed_calls = unread_msgs()
+                .filter(|m| {
+                    m.service
+                        .as_ref()
+                        .is_some_and(|e| crate::lines::is_missed_call(e, false))
                 })
                 .count() as i64;
             let last = msgs.last();
+            let direct = kind == v1::ConversationKind::Direct;
             let (draft, draft_reply_to) = self.cache.draft(&c.id)?;
             out.push(ConversationView {
                 title: if c.title.is_empty() {
@@ -702,7 +731,23 @@ impl Engine {
                 unread,
                 last_text: last
                     .map(|m| {
-                        if m.body.is_empty() && !m.deleted {
+                        if let Some(e) = &m.service {
+                            let author = members
+                                .iter()
+                                .find(|p| p.user_id == m.author_id)
+                                .map_or(m.author_display_name.as_str(), |p| {
+                                    p.display_name.as_str()
+                                });
+                            crate::lines::service_text(
+                                e,
+                                &crate::lines::LineContext {
+                                    author_name: author,
+                                    author_is_me: m.author_id == self.me.user_id,
+                                    my_user_id: &self.me.user_id,
+                                    direct,
+                                },
+                            )
+                        } else if m.body.is_empty() && !m.deleted {
                             m.attachment.as_ref().map_or(String::new(), |a| {
                                 if a.image {
                                     "Фото".into()
@@ -720,6 +765,7 @@ impl Engine {
                 blocked_by_me: c.blocked_by_me,
                 draft,
                 draft_reply_to,
+                missed_calls,
                 id: c.id,
                 kind,
                 can_manage: kind == v1::ConversationKind::Group
@@ -735,6 +781,10 @@ impl Engine {
     /// The newest `limit` messages of `conv` plus pending operations, oldest first.
     pub fn message_views(&self, conv: &str, limit: u32) -> Result<Vec<MessageView>> {
         let members = self.cache.members(conv)?;
+        let direct = self
+            .cache
+            .conversation(conv)?
+            .is_some_and(|c| c.kind == v1::ConversationKind::Direct as i32);
         let name = |id: &str| {
             members
                 .iter()
@@ -811,7 +861,19 @@ impl Engine {
                 server_sequence: m.server_sequence,
                 pending_nonce: String::new(),
                 attachment: m.attachment.clone(),
+                service: m.service.clone(),
             };
+            if let Some(e) = &v.service {
+                v.body = crate::lines::service_text(
+                    e,
+                    &crate::lines::LineContext {
+                        author_name: &v.author_name,
+                        author_is_me: mine,
+                        my_user_id: &self.me.user_id,
+                        direct,
+                    },
+                );
+            }
             // A queued edit or delete shows its result, marked pending/failed.
             for p in pending.iter().filter(|p| p.message_id == m.message_id) {
                 let state = p
@@ -856,6 +918,7 @@ impl Engine {
                 server_sequence: 0,
                 pending_nonce: p.nonce.clone(),
                 attachment: p.attachment.clone(),
+                service: None,
             });
         }
         Ok(out)

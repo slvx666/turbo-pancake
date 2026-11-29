@@ -538,6 +538,7 @@ async fn handle_frame(bytes: &[u8], s: &mut Session, state: &AppState) -> Flow {
         }
         let id = hub.new_peer_id();
         let mut user = None;
+        let mut signed = None;
         if hello.auth_token.is_empty() {
             if !cfg.anonymous_calls {
                 s.reply_error(rid, ErrorCode::Unauthenticated, "sign in first");
@@ -571,19 +572,8 @@ async fn handle_frame(bytes: &[u8], s: &mut Session, state: &AppState) -> Flow {
                 return Flow::Close;
             };
             s.display_name = row.display_name.clone();
-            let (conn_id, first) =
-                state
-                    .registry
-                    .register(auth.user_id, auth.session_id, s.handle());
-            s.user = Some(SignedIn {
-                user_id: auth.user_id,
-                session_id: auth.session_id,
-                conn_id,
-            });
-            if first {
-                crate::events::announce_presence(pool, state.registry.clone(), auth.user_id);
-            }
             user = Some(row.to_proto(true));
+            signed = Some((auth, pool));
         }
         s.peer_id = Some(id.clone());
         tracing::debug!(peer = %id, client = %hello.client_version, signed_in = user.is_some(), "hello");
@@ -597,6 +587,22 @@ async fn handle_frame(bytes: &[u8], s: &mut Session, state: &AppState) -> Flow {
                 user,
             }),
         );
+        // Only after Welcome is queued: events (presence of others, messages) may go to
+        // this connection from now on, so Welcome stays the first frame it receives.
+        if let Some((auth, pool)) = signed {
+            let (conn_id, first) =
+                state
+                    .registry
+                    .register(auth.user_id, auth.session_id, s.handle());
+            s.user = Some(SignedIn {
+                user_id: auth.user_id,
+                session_id: auth.session_id,
+                conn_id,
+            });
+            if first {
+                crate::events::announce_presence(pool, state.registry.clone(), auth.user_id);
+            }
+        }
         return Flow::Continue;
     };
 
