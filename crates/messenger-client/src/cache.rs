@@ -156,6 +156,8 @@ CREATE TABLE drafts (
     // again so lines written before this version do not stay plain text.
     "ALTER TABLE messages ADD COLUMN service TEXT NOT NULL DEFAULT '';
      ALTER TABLE conversations ADD COLUMN cleared_sequence INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE messages ADD COLUMN sticker TEXT NOT NULL DEFAULT '';
+     ALTER TABLE pending ADD COLUMN sticker TEXT NOT NULL DEFAULT '';
      UPDATE conversations SET applied_change_seq = 0;",
 ];
 
@@ -204,6 +206,8 @@ pub struct PendingOp {
     pub attachment: Option<v1::Attachment>,
     /// Local source of a file not yet confirmed by the server; never sent as a path.
     pub attachment_path: String,
+    /// A sticker id instead of text (sends only).
+    pub sticker: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -534,12 +538,13 @@ impl Cache {
         let changed = self.conn.execute(
             "INSERT INTO messages (id, conversation_id, server_sequence, change_seq, author_id,
                                    body, reply_to_id, created_at, edited_at, deleted, author_display_name, attachment,
-                                   service)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                   service, sticker)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT (id) DO UPDATE SET change_seq = excluded.change_seq,
                  body = excluded.body, edited_at = excluded.edited_at,
                  deleted = excluded.deleted, author_display_name = excluded.author_display_name,
-                 attachment = excluded.attachment, service = excluded.service
+                 attachment = excluded.attachment, service = excluded.service,
+                 sticker = excluded.sticker
              WHERE excluded.change_seq > messages.change_seq OR
                  (excluded.change_seq = messages.change_seq AND messages.author_display_name = '' AND excluded.author_display_name <> '')",
             params![
@@ -555,7 +560,8 @@ impl Cache {
                 m.deleted,
                 m.author_display_name,
                 attachment_json(m.attachment.as_ref()),
-                service_json(m.service.as_ref())
+                service_json(m.service.as_ref()),
+                if m.deleted { "" } else { m.sticker.as_str() }
             ],
         )? > 0;
         if changed {
@@ -578,7 +584,8 @@ impl Cache {
     ) -> Result<Vec<v1::ChatMessage>> {
         let mut st = self.conn.prepare(
             "SELECT id, conversation_id, server_sequence, change_seq, author_id, body,
-                    reply_to_id, created_at, edited_at, deleted, author_display_name, attachment, service
+                    reply_to_id, created_at, edited_at, deleted, author_display_name, attachment, service,
+                    sticker
                FROM messages WHERE conversation_id = ?1 AND server_sequence < ?2
               ORDER BY server_sequence DESC LIMIT ?3",
         )?;
@@ -597,7 +604,7 @@ impl Cache {
             .query_row(
                 "SELECT id, conversation_id, server_sequence, change_seq, author_id, body,
                         reply_to_id, created_at, edited_at, deleted, author_display_name, attachment,
-                        service
+                        service, sticker
                    FROM messages WHERE id = ?1",
                 [id],
                 Self::msg_row,
@@ -638,6 +645,7 @@ impl Cache {
             deleted: r.get(9)?,
             attachment: read_attachment(&r.get::<_, String>(11)?),
             service: read_service(&r.get::<_, String>(12)?),
+            sticker: r.get(13)?,
         })
     }
 
@@ -646,8 +654,8 @@ impl Cache {
     pub fn add_pending(&self, p: &PendingOp) -> Result<()> {
         self.conn.execute(
             "INSERT INTO pending (nonce, conversation_id, op, message_id, body, reply_to_id,
-                                  created_at, failed, attachment, attachment_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                  created_at, failed, attachment, attachment_path, sticker)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 p.nonce,
                 p.conversation_id,
@@ -658,7 +666,8 @@ impl Cache {
                 p.created_at_ms,
                 p.failed,
                 attachment_json(p.attachment.as_ref()),
-                p.attachment_path
+                p.attachment_path,
+                p.sticker
             ],
         )?;
         Ok(())
@@ -668,7 +677,7 @@ impl Cache {
     pub fn pending(&self) -> Result<Vec<PendingOp>> {
         let mut st = self.conn.prepare(
             "SELECT nonce, conversation_id, op, message_id, body, reply_to_id, created_at, failed,
-                    attachment, attachment_path
+                    attachment, attachment_path, sticker
                FROM pending ORDER BY rowid",
         )?;
         let rows = st.query_map([], |r| {
@@ -683,6 +692,7 @@ impl Cache {
                 failed: r.get(7)?,
                 attachment: read_attachment(&r.get::<_, String>(8)?),
                 attachment_path: r.get(9)?,
+                sticker: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -866,6 +876,7 @@ mod tests {
             c.add_pending(&PendingOp {
                 attachment: None,
                 attachment_path: String::new(),
+                sticker: String::new(),
                 nonce: n.into(),
                 conversation_id: "c".into(),
                 op: Op::Send,

@@ -142,6 +142,8 @@ pub struct MessageView {
     /// A line written by the server (group event, call); `body` is then its readable
     /// text for this user, built by [`crate::lines::service_text`].
     pub service: Option<v1::ServiceEvent>,
+    /// A sticker id from the app's pack ("" = none).
+    pub sticker: String,
 }
 
 /// Feed page size used for catching up.
@@ -421,6 +423,32 @@ impl Engine {
             failed: None,
             attachment: None,
             attachment_path: String::new(),
+            sticker: String::new(),
+        })?;
+        Ok(nonce)
+    }
+
+    /// Queues a sticker from the app's pack (sent by id).
+    pub fn queue_sticker(&mut self, conv: &str, sticker: &str, reply_to: &str) -> Result<String> {
+        if !proto::valid_sticker(sticker) {
+            return Err(Error::Invalid("unknown sticker".into()));
+        }
+        if self.cache.conversation(conv)?.is_none() {
+            return Err(Error::Invalid("unknown conversation".into()));
+        }
+        let nonce = uuid::Uuid::new_v4().to_string();
+        self.cache.add_pending(&PendingOp {
+            nonce: nonce.clone(),
+            conversation_id: conv.into(),
+            op: Op::Send,
+            message_id: String::new(),
+            body: String::new(),
+            reply_to_id: reply_to.into(),
+            created_at_ms: now_ms(),
+            failed: None,
+            attachment: None,
+            attachment_path: String::new(),
+            sticker: sticker.into(),
         })?;
         Ok(nonce)
     }
@@ -488,6 +516,7 @@ impl Engine {
             failed: None,
             attachment: Some(attachment),
             attachment_path: path.to_string_lossy().into_owned(),
+            sticker: String::new(),
         })?;
         self.cache.set_draft(conv, "", "")?;
         self.upload_cancel
@@ -549,6 +578,7 @@ impl Engine {
                                     body: p.body.clone(),
                                     reply_to_id: p.reply_to_id.clone(),
                                     attachment_id,
+                                    sticker: p.sticker.clone(),
                                 },
                             )
                             .await?
@@ -747,6 +777,8 @@ impl Engine {
                                     direct,
                                 },
                             )
+                        } else if !m.sticker.is_empty() {
+                            "Стикер".into()
                         } else if m.body.is_empty() && !m.deleted {
                             m.attachment.as_ref().map_or(String::new(), |a| {
                                 if a.image {
@@ -862,6 +894,7 @@ impl Engine {
                 pending_nonce: String::new(),
                 attachment: m.attachment.clone(),
                 service: m.service.clone(),
+                sticker: m.sticker.clone(),
             };
             if let Some(e) = &v.service {
                 v.body = crate::lines::service_text(
@@ -919,6 +952,7 @@ impl Engine {
                 pending_nonce: p.nonce.clone(),
                 attachment: p.attachment.clone(),
                 service: None,
+                sticker: p.sticker.clone(),
             });
         }
         Ok(out)

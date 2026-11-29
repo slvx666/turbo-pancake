@@ -18,7 +18,10 @@ use turbo_pancake_messenger_client::{
 };
 use turbo_pancake_protocol::v1;
 
-use crate::{BlockedRow, ConversationRow, GroupMemberRow, MainWindow, MessageRow, SessionRow};
+use crate::{
+    BlockedRow, ConversationRow, GroupMemberRow, MainWindow, MessageRow, SessionRow, StickerItem,
+};
+use turbo_pancake_desktop::stickers;
 
 /// Scripted use for trials without input (`--login`, `--chat-with`, `--send`).
 #[derive(Clone, Debug, Default)]
@@ -82,6 +85,49 @@ struct UiState {
 
 thread_local! {
     static STATE: RefCell<UiState> = RefCell::new(UiState::default());
+    /// Decoded sticker pictures for the feed (bounded: a few dozen at 160 px).
+    static STICKER_IMAGES: RefCell<StickerCache> = RefCell::new(StickerCache::default());
+}
+
+/// (sticker id, size) → picture, with the insertion order for eviction.
+type StickerCache = (
+    HashMap<(String, u32), slint::Image>,
+    VecDeque<(String, u32)>,
+);
+
+/// A sticker picture scaled to `max` px, decoded once and kept in a small cache.
+fn sticker_image(id: &str, max: u32) -> Option<slint::Image> {
+    let key = (id.to_owned(), max);
+    if let Some(img) = STICKER_IMAGES.with_borrow(|c| c.0.get(&key).cloned()) {
+        return Some(img);
+    }
+    let (w, h, px) = stickers::decode(stickers::find(id)?, max)?;
+    let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&px, w, h);
+    let img = slint::Image::from_rgba8(buffer);
+    STICKER_IMAGES.with_borrow_mut(|(map, order)| {
+        map.insert(key.clone(), img.clone());
+        order.push_back(key);
+        while order.len() > 48 {
+            if let Some(old) = order.pop_front() {
+                map.remove(&old);
+            }
+        }
+    });
+    Some(img)
+}
+
+/// The sticker panel's model for `query` (thumbnails decoded only while it is open).
+fn sticker_items(query: &str) -> ModelRc<StickerItem> {
+    let items: Vec<StickerItem> = stickers::offered(query)
+        .into_iter()
+        .filter_map(|s| {
+            Some(StickerItem {
+                id: s.id.into(),
+                image: sticker_image(s.id, 72)?,
+            })
+        })
+        .collect();
+    ModelRc::new(VecModel::from(items))
 }
 
 pub struct Messenger {
@@ -309,6 +355,44 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
         }
     });
     window.on_open_link(|link| open_link(&link));
+    let weak = window.as_weak();
+    window.on_open_stickers(move || {
+        if let Some(w) = weak.upgrade() {
+            w.set_stickers(sticker_items(""));
+        }
+    });
+    let weak = window.as_weak();
+    window.on_close_stickers(move || {
+        if let Some(w) = weak.upgrade() {
+            w.set_stickers(ModelRc::default());
+        }
+    });
+    let weak = window.as_weak();
+    window.on_sticker_search(move |q| {
+        if let Some(w) = weak.upgrade() {
+            w.set_stickers(sticker_items(&q));
+        }
+    });
+    let s = service.clone();
+    let weak = window.as_weak();
+    window.on_send_sticker(move |id| {
+        let (Some(w), Some(conversation_id)) = (weak.upgrade(), current()) else {
+            return;
+        };
+        let reply_to_id = STATE.with_borrow(|st| st.compose.reply_to().to_owned());
+        if matches!(
+            STATE.with_borrow(|st| st.compose.clone()),
+            Compose::Reply { .. }
+        ) {
+            set_compose(&w, Compose::New);
+        }
+        w.set_stickers(ModelRc::default());
+        s.send(Command::SendSticker {
+            conversation_id,
+            sticker: id.to_string(),
+            reply_to_id,
+        });
+    });
     let s = service.clone();
     let weak = window.as_weak();
     window.on_load_account(move || {
@@ -894,6 +978,13 @@ fn to_row(r: chat::MessageRowData) -> MessageRow {
         new_divider: r.new_divider,
         emoji_only: r.emoji_only,
         link: r.link.into(),
+        has_sticker: !r.sticker.is_empty(),
+        sticker_missing: !r.sticker.is_empty() && stickers::find(&r.sticker).is_none(),
+        sticker_image: if r.sticker.is_empty() {
+            slint::Image::default()
+        } else {
+            sticker_image(&r.sticker, 160).unwrap_or_default()
+        },
     }
 }
 
@@ -1634,6 +1725,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             w.set_server_can_leave(info.has("leave_group"));
             w.set_server_can_clear(info.has("clear_history"));
             w.set_server_members_manage(info.has("member_manage"));
+            w.set_stickers_available(info.has("stickers") && !stickers::STICKERS.is_empty());
             if log {
                 println!(
                     "TURBO_PANCAKE_CHAT server={} features={}",

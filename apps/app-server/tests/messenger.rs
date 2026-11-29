@@ -201,6 +201,7 @@ impl Api {
                 body: body.into(),
                 reply_to_id: String::new(),
                 attachment_id: String::new(),
+                sticker: String::new(),
             }),
         )
         .await
@@ -1605,6 +1606,7 @@ async fn direct_messages_receipts_edit_delete() {
                     body: "привет 👋".into(),
                     reply_to_id: String::new(),
                     attachment_id: String::new(),
+                    sticker: String::new(),
                 }
                 .encode_to_vec(),
             ),
@@ -1634,6 +1636,7 @@ async fn direct_messages_receipts_edit_delete() {
                 body: "hi!".into(),
                 reply_to_id: m1.message_id.clone(),
                 attachment_id: String::new(),
+                sticker: String::new(),
             }),
         )
         .await
@@ -2425,6 +2428,7 @@ async fn phase1_group_lines_leave_clear_and_call_history() {
         "service_messages",
         "call_history",
         "member_manage",
+        "stickers",
     ] {
         assert!(
             version["features"]
@@ -2711,5 +2715,78 @@ async fn phase1_group_lines_leave_clear_and_call_history() {
     let duration = ended.service.unwrap().duration_ms;
     assert!((1000..10_000).contains(&duration), "{duration}");
     assert!(ended.body.starts_with("📞 Звонок · 0:0"), "{}", ended.body);
+    srv.stop().await;
+}
+
+// Stickers travel as an id from the clients' embedded pack; the server only checks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stickers_are_ids_with_a_text_fallback_and_cannot_be_edited() {
+    let db = database().expect("stickers require PostgreSQL");
+    let srv = Server::start(&db, |_| {}).await;
+    let api = srv.api();
+    let (alice, bob) = (api.register("alice").await, api.register("bob").await);
+    let conv = api
+        .direct(&alice.token, &bob.user.as_ref().unwrap().user_id)
+        .await
+        .conversation_id;
+    let send = |sticker: &str, body: &str, nonce: &str| {
+        let api = api.clone();
+        let (token, conv) = (alice.token.clone(), conv.clone());
+        let req = v1::SendMessageRequest {
+            client_nonce: nonce.into(),
+            body: body.into(),
+            sticker: sticker.into(),
+            ..Default::default()
+        };
+        async move {
+            api.call::<v1::ChatMessage>(
+                Method::POST,
+                &format!("/v1/conversations/{conv}/messages"),
+                Some(&token),
+                Some(&req),
+            )
+            .await
+        }
+    };
+    let m = send("sad_smile", "", "s-1").await.unwrap();
+    assert_eq!(m.sticker, "sad_smile");
+    assert_eq!(m.body, "[стикер]");
+    let seen = api.changes(&bob.token, &conv, 0).await;
+    assert_eq!(seen.messages[0].sticker, "sad_smile");
+    for (sticker, body) in [
+        ("Bad-Id", ""),
+        ("ok", "with text"),
+        (&"a".repeat(33)[..], ""),
+    ] {
+        assert_eq!(
+            send(sticker, body, &format!("bad-{sticker}-{body}"))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        api.call::<v1::ChatMessage>(
+            Method::PATCH,
+            &format!("/v1/conversations/{conv}/messages/{}", m.message_id),
+            Some(&alice.token),
+            Some(&v1::EditMessageRequest { body: "x".into() })
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let gone: v1::ChatMessage = api
+        .call(
+            Method::DELETE,
+            &format!("/v1/conversations/{conv}/messages/{}", m.message_id),
+            Some(&alice.token),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(gone.deleted && gone.sticker.is_empty());
     srv.stop().await;
 }

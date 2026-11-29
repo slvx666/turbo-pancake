@@ -600,6 +600,7 @@ fn chat_message_field_numbers_are_pinned() {
         deleted: true,
         attachment: None,
         service: None,
+        sticker: String::new(),
     };
     assert_eq!(
         m.encode_to_vec(),
@@ -613,6 +614,7 @@ fn chat_message_field_numbers_are_pinned() {
         body: "b".into(),
         reply_to_id: "r".into(),
         attachment_id: String::new(),
+        sticker: String::new(),
     };
     assert_eq!(
         send.encode_to_vec(),
@@ -846,6 +848,19 @@ fn phase1_service_lines_and_clear_are_additive_and_pinned() {
         v1::ClearHistoryRequest { hide: true }.encode_to_vec(),
         vec![0x08, 1]
     );
+    // Stickers: ChatMessage.sticker = 15, SendMessageRequest.sticker = 5.
+    let m = v1::ChatMessage {
+        sticker: "aga".into(),
+        ..Default::default()
+    };
+    assert_eq!(m.encode_to_vec(), vec![0x7A, 3, b'a', b'g', b'a']);
+    let send = v1::SendMessageRequest {
+        sticker: "aga".into(),
+        ..Default::default()
+    };
+    assert_eq!(send.encode_to_vec(), vec![0x2A, 3, b'a', b'g', b'a']);
+    assert!(turbo_pancake_protocol::valid_sticker("sad_smile"));
+    assert!(!turbo_pancake_protocol::valid_sticker("Sad"));
     // An old message without the field still decodes (and the other way round).
     let old = v1::ChatMessage::decode(&[0x3A, 1, b'b'][..]).unwrap();
     assert!(old.service.is_none());

@@ -4,7 +4,7 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, Pill, SectionHeader, Avatar, Field, Card } from "theme.slint";
-import { MemberRow, ShareRow, MessageRow } from "models.slint";
+import { MemberRow, ShareRow, MessageRow, StickerItem } from "models.slint";
 import { MessageBubble } from "feed.slint";
 import { CallStrip } from "call_strip.slint";
 
@@ -1269,6 +1269,13 @@ export component ChatPanel inherits Rectangle {
     in property <bool> members-manage;
     callback copy-text(string);
     callback open-link(string);
+    // Stickers (embedded pack, sent by id): the panel is filled only while open.
+    in property <bool> stickers-available;
+    in property <[StickerItem]> stickers;
+    callback open-stickers();
+    callback close-stickers();
+    callback sticker-search(string);
+    callback send-sticker(string);
     callback leave-group();
     // true: also remove the chat from the list ("Удалить чат").
     callback clear-history(bool);
@@ -1333,6 +1340,67 @@ export component ChatPanel inherits Rectangle {
     // Scrolled away from the newest messages (shows the "jump" button).
     property <bool> away: list.content-y > list.visible-height - list.content-height + 120px;
     background: Theme.bg-content;
+    sticker-panel := PopupWindow {
+        x: root.width - 380px;
+        y: root.height - 470px;
+        width: 360px;
+        height: 380px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            border-radius: 12px;
+            background: Theme.bg-elevated;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                Field {
+                    field-height: 32px;
+                    icon: Icons.search;
+                    placeholder: "Найти стикер";
+                    edited(t) => { root.sticker-search(t); }
+                }
+                Flickable {
+                    vertical-stretch: 1;
+                    content-height: grid.preferred-height;
+                    grid := VerticalLayout {
+                        // Rows of four, laid out from the flat list.
+                        for row[r] in ceil(root.stickers.length / 4): HorizontalLayout {
+                            spacing: 6px;
+                            padding-bottom: 6px;
+                            for c in 4: Rectangle {
+                                property <int> i: r * 4 + c;
+                                width: 78px;
+                                height: 78px;
+                                border-radius: 8px;
+                                background: cell.has-hover && self.i < root.stickers.length ? Theme.hover : transparent;
+                                if self.i < root.stickers.length: Image {
+                                    width: 70px;
+                                    height: 70px;
+                                    source: root.stickers[parent.i].image;
+                                    image-fit: contain;
+                                }
+                                cell := TouchArea {
+                                    mouse-cursor: parent.i < root.stickers.length ? pointer : default;
+                                    clicked => {
+                                        if parent.i < root.stickers.length {
+                                            root.send-sticker(root.stickers[parent.i].id);
+                                            sticker-panel.close();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.stickers.length == 0: Text {
+                    text: "Ничего не найдено";
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
     chat-menu := PopupWindow {
         x: root.width - 250px;
         y: 50px;
@@ -1731,6 +1799,18 @@ export component ChatPanel inherits Rectangle {
                                         } else if 12px + p.y + 22px + flick.content-y > flick.height {
                                             flick.content-y = max(flick.height - flick.content-height, flick.height - p.y - 46px);
                                         }
+                                    }
+                                }
+                            }
+                            if root.stickers-available: VerticalLayout {
+                                alignment: end;
+                                padding-bottom: 7px;
+                                IconButton {
+                                    icon: Icons.smile;
+                                    tooltip: "Стикеры";
+                                    clicked => {
+                                        root.open-stickers();
+                                        sticker-panel.show();
                                     }
                                 }
                             }

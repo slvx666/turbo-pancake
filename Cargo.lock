@@ -6904,6 +6904,7 @@ dependencies = [
  "prost",
  "reqwest",
  "rfd",
+ "serde_json",
  "slint",
  "slint-build",
  "time",

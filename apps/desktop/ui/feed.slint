@@ -109,7 +109,7 @@ export component MessageBubble inherits Rectangle {
     // A call line was clicked: call this conversation back.
     callback call-back;
     property <bool> busy: root.msg.ticks == 1;
-    property <bool> quick-reply: !root.msg.emoji-only && !root.msg.deleted && !root.msg.failed && !root.busy && root.can-write;
+    property <bool> quick-reply: !root.msg.has-sticker && !root.msg.emoji-only && !root.msg.deleted && !root.msg.failed && !root.busy && root.can-write;
     property <bool> others-avatar: root.group && !root.msg.mine;
     property <length> max-bubble: min(480px, max(220px, root.feed-width * 0.65));
     property <color> meta-tint: root.msg.mine ? Theme.bubble-meta-mine : Theme.text-faint;
@@ -231,6 +231,46 @@ export component MessageBubble inherits Rectangle {
                 shown: hover.has-hover && root.quick-reply;
                 clicked => { root.reply(); }
             }
+            // A sticker: the picture without a bubble (or a placeholder in a build
+            // without the pack).
+            if root.msg.has-sticker: Rectangle {
+                ContextMenuArea {
+                    Menu {
+                        MenuItem { title: "Ответить"; enabled: root.can-write; activated => { root.reply(); } }
+                        if root.msg.mine: MenuItem { title: "Удалить у всех"; activated => { root.delete(); } }
+                    }
+                    TouchArea {
+                        double-clicked => { if root.can-write { root.reply(); } }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    if !root.msg.sticker-missing: Image {
+                        source: root.msg.sticker-image;
+                        width: min(160px, self.source.width * 1px);
+                        height: min(160px, self.source.height * 1px);
+                        image-fit: contain;
+                        accessible-role: image;
+                        accessible-label: "Стикер";
+                    }
+                    if root.msg.sticker-missing: Rectangle {
+                        width: 120px;
+                        height: 60px;
+                        border-radius: 12px;
+                        background: Theme.service-pill;
+                        Text {
+                            text: "Стикер";
+                            color: Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Meta {
+                        msg: root.msg;
+                        tint: Theme.text-faint;
+                    }
+                }
+            }
             // One to three emoji: large, without a bubble.
             if root.msg.emoji-only: Rectangle {
                 ContextMenuArea {
@@ -257,7 +297,7 @@ export component MessageBubble inherits Rectangle {
                     }
                 }
             }
-            if !root.msg.emoji-only: bubble := Rectangle {
+            if !root.msg.emoji-only && !root.msg.has-sticker: bubble := Rectangle {
                 max-width: root.max-bubble;
                 border-radius: 12px;
                 // The tail: the corner at the author's side is sharp on the last bubble.

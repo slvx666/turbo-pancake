@@ -256,6 +256,7 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
             body: "before call".into(),
             reply_to_id: String::new(),
             attachment_id: String::new(),
+            sticker: String::new(),
         },
     ))
     .unwrap();
@@ -371,6 +372,7 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
             body: "after call".into(),
             reply_to_id: String::new(),
             attachment_id: String::new(),
+            sticker: String::new(),
         },
     ))
     .unwrap();

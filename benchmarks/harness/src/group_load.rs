@@ -501,6 +501,7 @@ async fn run(
                     body: format!("storm {g}-{k}"),
                     reply_to_id: String::new(),
                     attachment_id: String::new(),
+                    sticker: String::new(),
                 };
                 let (http, token, path) = (
                     &http,
@@ -581,6 +582,7 @@ async fn run(
             body: format!("after storm {g}"),
             reply_to_id: String::new(),
             attachment_id: String::new(),
+            sticker: String::new(),
         };
         let t0 = Instant::now();
         let msg: v1::ChatMessage = http
@@ -823,6 +825,7 @@ async fn sender(
             body: format!("load {g}-{s}-{k}"),
             reply_to_id: String::new(),
             attachment_id: String::new(),
+            sticker: String::new(),
         };
         let body = req.encode_to_vec();
         let started = Instant::now();
@@ -912,6 +915,7 @@ async fn churn(
                 body: "must be refused".into(),
                 reply_to_id: String::new(),
                 attachment_id: String::new(),
+                sticker: String::new(),
             };
             let (st, _) = http
                 .raw(

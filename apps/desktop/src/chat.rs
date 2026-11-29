@@ -174,6 +174,8 @@ pub struct MessageRowData {
     pub emoji_only: bool,
     /// The first http(s) link in the text ("" when none), opened on click.
     pub link: String,
+    /// A sticker id from the app's pack ("" = none): drawn as a picture, no bubble.
+    pub sticker: String,
 }
 
 /// Messages from one author within this window are shown without a new header.
@@ -306,8 +308,17 @@ pub fn message_rows_since(
             series_last,
             ticks,
             new_divider,
-            emoji_only: !service && !m.deleted && m.attachment.is_none() && emoji_only(&m.body),
-            link: if service || m.deleted {
+            emoji_only: !service
+                && !m.deleted
+                && m.sticker.is_empty()
+                && m.attachment.is_none()
+                && emoji_only(&m.body),
+            sticker: if m.deleted {
+                String::new()
+            } else {
+                m.sticker.clone()
+            },
+            link: if service || m.deleted || !m.sticker.is_empty() {
                 String::new()
             } else {
                 first_link(&m.body)
@@ -672,6 +683,7 @@ mod tests {
             pending_nonce: String::new(),
             attachment: None,
             service: None,
+            sticker: String::new(),
         }
     }
 

@@ -704,6 +704,7 @@ async fn group_offline_removal_purges_pending_and_stale_events_cannot_restore_ac
                 body: "existing history".into(),
                 reply_to_id: String::new(),
                 attachment_id: String::new(),
+                sticker: String::new(),
             },
         )
         .await
@@ -819,6 +820,7 @@ async fn group_offline_removal_purges_pending_and_stale_events_cannot_restore_ac
                 body: "former member message".into(),
                 reply_to_id: String::new(),
                 attachment_id: String::new(),
+                sticker: String::new(),
             },
         )
         .await

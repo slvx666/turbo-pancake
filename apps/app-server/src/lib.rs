@@ -492,6 +492,7 @@ pub fn features(state: &AppState) -> Vec<&'static str> {
             "service_messages",
             "call_history",
             "member_manage",
+            "stickers",
         ]);
         if state.attachments.is_some() {
             f.push("attachments");

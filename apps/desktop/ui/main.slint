@@ -5,8 +5,8 @@
 import { AboutSlint, ComboBox, Slider, Palette, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, RoundButton, RoundKind, CallControl, Toggle, ToggleRow, Pill, SectionHeader, Avatar, Field, Card, Tip, TooltipLayer } from "theme.slint";
 import { ConversationRow, GroupMemberRow, Sidebar, AuthPanel, ChatPanel } from "chat.slint";
-import { MemberRow, ShareRow, MessageRow, SessionRow, BlockedRow } from "models.slint";
-export { Theme, ConversationRow, MessageRow, GroupMemberRow, MemberRow, ShareRow, SessionRow, BlockedRow }
+import { MemberRow, ShareRow, MessageRow, SessionRow, BlockedRow, StickerItem } from "models.slint";
+export { Theme, ConversationRow, MessageRow, GroupMemberRow, MemberRow, ShareRow, SessionRow, BlockedRow, StickerItem }
 
 // A labelled form row (label over the control).
 component FormLabel inherits Text {
@@ -1696,6 +1696,12 @@ export component MainWindow inherits Window {
     callback copy-text(string);
     callback open-link(string);
     callback search-changed(string);
+    in property <bool> stickers-available;
+    in property <[StickerItem]> stickers;
+    callback open-stickers();
+    callback close-stickers();
+    callback sticker-search(string);
+    callback send-sticker(string);
     callback leave-group();
     callback clear-history(bool);
 
@@ -2045,6 +2051,12 @@ export component MainWindow inherits Window {
             open-link(l) => { root.open-link(l); }
             leave-group => { root.leave-group(); }
             clear-history(hide) => { root.clear-history(hide); }
+            stickers-available: root.stickers-available;
+            stickers: root.stickers;
+            open-stickers => { root.open-stickers(); }
+            close-stickers => { root.close-stickers(); }
+            sticker-search(t) => { root.sticker-search(t); }
+            send-sticker(id) => { root.send-sticker(id); }
         }
         if root.voice-selected: CallView {
             width: parent.width;

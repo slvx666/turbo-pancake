@@ -122,6 +122,7 @@ fn message(
         pending_nonce: String::new(),
         attachment: None,
         service: None,
+        sticker: String::new(),
     }
 }
 
@@ -241,6 +242,9 @@ fn direct_messages() -> Vec<MessageView> {
         deleted: false,
     });
     list[9].server_sequence = 0;
+    let mut sticker = message("st", bob, t + MIN, "", MessageState::Received);
+    sticker.sticker = "sad_smile".into();
+    list.insert(6, sticker);
     list.insert(
         5,
         service_line(
@@ -398,6 +402,16 @@ fn rows(list: &[MessageView]) -> ModelRc<MessageRow> {
             new_divider: r.new_divider,
             emoji_only: r.emoji_only,
             link: r.link.into(),
+            has_sticker: !r.sticker.is_empty(),
+            sticker_image: turbo_pancake_desktop::stickers::find(&r.sticker)
+                .and_then(|s| turbo_pancake_desktop::stickers::decode(s, 160))
+                .map(|(w, h, px)| {
+                    Image::from_rgba8(
+                        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&px, w, h),
+                    )
+                })
+                .unwrap_or_default(),
+            sticker_missing: turbo_pancake_desktop::stickers::find(&r.sticker).is_none(),
         })
         .collect();
     ModelRc::new(VecModel::from(rows))

@@ -111,6 +111,7 @@ async fn send(api: &Api, conv: &str, token: &str, nonce: &str, body: &str) -> v1
             body: body.into(),
             reply_to_id: String::new(),
             attachment_id: String::new(),
+            sticker: String::new(),
         },
     )
     .await
@@ -200,6 +201,7 @@ async fn backup_retention_restore_and_check() {
             body: "a reply ✓".into(),
             reply_to_id: first.message_id.clone(),
             attachment_id: String::new(),
+            sticker: String::new(),
         },
     )
     .await;

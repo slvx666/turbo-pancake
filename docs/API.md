@@ -205,6 +205,12 @@ caller's devices to drop their cached copies. `hide: true` ("delete chat") also 
 the conversation out of the caller's list until a newer message arrives or the caller
 opens it again with `POST /v1/conversations/direct`. Nobody else is affected.
 
+**Stickers** (feature `stickers`): the pictures are embedded in the clients; a message
+carries only the id (`SendMessageRequest.sticker` = 5, `ChatMessage.sticker` = 15,
+`[a-z0-9_]{1,32}`, the body must be empty). The server stores the id, writes `[стикер]`
+as the body for older clients and refuses to edit a sticker (403); deleting clears it.
+A client without that sticker in its pack shows a placeholder.
+
 ### Rooms and relay
 
 Account calls (S6, ADR 0015): `GET /v1/calls -> CallList`,

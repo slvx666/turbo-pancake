@@ -11,6 +11,7 @@ pub mod opaque;
 pub mod screen;
 pub mod session;
 pub mod sounds;
+pub mod stickers;
 pub mod taskbar;
 pub mod tray;
 pub mod ui_scale;

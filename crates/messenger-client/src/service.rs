@@ -112,6 +112,12 @@ pub enum Command {
         body: String,
         reply_to_id: String,
     },
+    /// A sticker from the app's pack, by id.
+    SendSticker {
+        conversation_id: String,
+        sticker: String,
+        reply_to_id: String,
+    },
     SendFile {
         conversation_id: String,
         path: PathBuf,
@@ -825,6 +831,17 @@ impl Worker {
                     ch.merge(engine.flush_pending().await?);
                 }
             }
+            Command::SendSticker {
+                conversation_id,
+                sticker,
+                reply_to_id,
+            } => {
+                engine.queue_sticker(&conversation_id, &sticker, &reply_to_id)?;
+                ch.merge(conv_changed(&conversation_id));
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
+            }
             Command::SendFile {
                 conversation_id,
                 path,
@@ -1152,6 +1169,8 @@ fn incoming(engine: &Engine, body: &S) -> Option<IncomingMessage> {
         author_name: m.author_display_name.clone(),
         body: if m.service.is_some() {
             "Пропущенный звонок".into()
+        } else if !m.sticker.is_empty() {
+            "Стикер".into()
         } else if m.body.is_empty() {
             m.attachment.as_ref().map_or("Файл".into(), |a| {
                 if a.image {

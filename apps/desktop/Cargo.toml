@@ -76,6 +76,7 @@ png = "0.18"
 [build-dependencies]
 turbo-pancake-win-icon.workspace = true
 slint-build = "1.18"
+serde_json.workspace = true
 
 [lints]
 workspace = true

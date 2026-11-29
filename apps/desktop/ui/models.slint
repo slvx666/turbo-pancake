@@ -56,6 +56,17 @@ export struct MessageRow {
     new-divider: bool,
     emoji-only: bool,
     link: string,
+    // A sticker: its picture (decoded from the embedded pack) or, when this build does
+    // not have it, a "Стикер" placeholder.
+    has-sticker: bool,
+    sticker-image: image,
+    sticker-missing: bool,
+}
+
+// The sticker panel.
+export struct StickerItem {
+    id: string,
+    image: image,
 }
 
 // Settings → Devices (FEATURES_PLAN 1.5).

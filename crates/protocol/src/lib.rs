@@ -197,6 +197,15 @@ pub fn validate_group_title(title: &str) -> Result<(), ValidationError> {
     }
 }
 
+/// A sticker id: `[a-z0-9_]{1,32}` (stickers are embedded in the clients).
+pub fn valid_sticker(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 pub fn validate_nonce(nonce: &str) -> Result<(), ValidationError> {
     let ok = !nonce.is_empty()
         && nonce.len() <= MAX_NONCE_LEN

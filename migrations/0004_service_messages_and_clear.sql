@@ -11,6 +11,10 @@ ALTER TABLE messages
     ADD COLUMN service_text text NOT NULL DEFAULT '',
     ADD COLUMN service_value bigint NOT NULL DEFAULT 0;
 
+-- A sticker from the clients' embedded pack, by id (the picture never leaves the app).
+ALTER TABLE messages
+    ADD COLUMN sticker text NOT NULL DEFAULT '' CHECK (sticker ~ '^[a-z0-9_]{0,32}$');
+
 -- Messages up to `cleared_sequence` are no longer served to this member. `hidden` leaves
 -- the conversation out of the member's list while it has nothing newer.
 ALTER TABLE conversation_members

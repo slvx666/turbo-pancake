@@ -250,6 +250,9 @@ message ChatMessage {
   // `author_id` is the member who caused it; `body` is a readable fallback for clients
   // that do not know the event. Service messages cannot be edited or deleted.
   ServiceEvent service = 14;
+  // A sticker from the app's embedded pack, by id `[a-z0-9_]{1,32}` (feature
+  // "stickers"); `body` is then a readable fallback. Sticker messages cannot be edited.
+  string sticker = 15;
 }
 
 enum ServiceCode {
@@ -289,6 +292,8 @@ message SendMessageRequest {
   string reply_to_id = 3;
   // Previously uploaded by this member in this conversation, or empty for text-only.
   string attachment_id = 4;
+  // A sticker id instead of text (feature "stickers"); `body` must then be empty.
+  string sticker = 5;
 }
 
 // PATCH /v1/conversations/{id}/messages/{message_id} -> ChatMessage (author only).

@@ -563,6 +563,7 @@ pub(crate) struct MsgRow {
     service_user_name: Option<String>,
     service_text: String,
     service_value: i64,
+    sticker: String,
 }
 
 impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for MsgRow {
@@ -592,6 +593,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for MsgRow {
             service_user_name: row.try_get("service_user_name")?,
             service_text: row.try_get("service_text")?,
             service_value: row.try_get("service_value")?,
+            sticker: row.try_get("sticker")?,
         })
     }
 }
@@ -607,7 +609,7 @@ const MSG_COLS: &str = "messages.id, messages.conversation_id, messages.server_s
                         (SELECT a.image FROM attachments a WHERE a.id = messages.attachment_id) AS attachment_image, \
                         messages.service_code, messages.service_user, \
                         (SELECT u.display_name FROM users u WHERE u.id = messages.service_user) AS service_user_name, \
-                        messages.service_text, messages.service_value";
+                        messages.service_text, messages.service_value, messages.sticker";
 
 impl MsgRow {
     /// The nonce is the author's own idempotency key: others do not get it.
@@ -648,6 +650,11 @@ impl MsgRow {
                 text: self.service_text.clone(),
                 duration_ms: self.service_value,
             }),
+            sticker: if self.deleted_at.is_some() {
+                String::new()
+            } else {
+                self.sticker.clone()
+            },
         }
     }
 }
@@ -959,7 +966,13 @@ pub async fn send_message(
 ) -> ApiResult<(StatusCode, Proto<v1::ChatMessage>)> {
     let conv = parse_id(&conv)?;
     proto::validate_nonce(&req.client_nonce)?;
-    if req.body.is_empty() && req.attachment_id.is_empty() {
+    let sticker = !req.sticker.is_empty();
+    if sticker && (!proto::valid_sticker(&req.sticker) || !req.body.is_empty()) {
+        return Err(ApiError::bad_request(
+            "sticker must be [a-z0-9_]{1,32} without text",
+        ));
+    }
+    if req.body.is_empty() && req.attachment_id.is_empty() && !sticker {
         return Err(ApiError::bad_request(
             "a message must contain text or one attachment",
         ));
@@ -967,6 +980,12 @@ pub async fn send_message(
     if !req.body.is_empty() {
         proto::validate_message_body(&req.body)?;
     }
+    // Older clients show the text of a sticker message.
+    let body = if sticker {
+        "[стикер]".to_owned()
+    } else {
+        req.body.clone()
+    };
     let attachment_id = if req.attachment_id.is_empty() {
         None
     } else {
@@ -1033,8 +1052,8 @@ pub async fn send_message(
     }
     let row: MsgRow = sqlx::query_as(&format!(
         "INSERT INTO messages (id, conversation_id, server_sequence, change_seq, author_id,
-                               client_nonce, body, reply_to_id, attachment_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING {MSG_COLS}"
+                               client_nonce, body, reply_to_id, attachment_id, sticker)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING {MSG_COLS}"
     ))
     .bind(Uuid::new_v4())
     .bind(conv)
@@ -1042,9 +1061,10 @@ pub async fn send_message(
     .bind(change)
     .bind(me.user_id)
     .bind(&req.client_nonce)
-    .bind(&req.body)
+    .bind(&body)
     .bind(reply_to)
     .bind(attachment_id)
+    .bind(&req.sticker)
     .fetch_one(&mut *tx)
     .await?;
     if let Some(id) = attachment_id {
@@ -1117,6 +1137,9 @@ pub async fn edit_message(
     let row = own_message(&mut tx, conv, msg, me.user_id).await?;
     if row.deleted_at.is_some() {
         return Err(ApiError::not_found());
+    }
+    if !row.sticker.is_empty() {
+        return Err(ApiError::forbidden("a sticker cannot be edited"));
     }
     let row: MsgRow = sqlx::query_as(&format!(
         "UPDATE messages SET body = $2, edited_at = now(), change_seq = $3
