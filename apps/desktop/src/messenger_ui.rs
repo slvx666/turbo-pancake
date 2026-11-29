@@ -1756,6 +1756,15 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             STATE.with_borrow_mut(|s| s.server = Some(info));
         }
         Update::Incoming(m) => alert_message(w, m),
+        // 2.x answers without a screen yet (the full interface comes next).
+        Update::Pins { .. }
+        | Update::SearchResults { .. }
+        | Update::Media { .. }
+        | Update::LinkPreview { .. }
+        | Update::ThumbnailReady { .. }
+        | Update::AvatarReady { .. }
+        | Update::Friends(_)
+        | Update::Privacy { .. } => {}
         Update::Error(e) => {
             let text: SharedString = chat::error_text(&e).into();
             if STATE.with_borrow(|s| s.signed_in) && w.get_app_settings_open() {

@@ -71,6 +71,15 @@ pub fn service_text(e: &v1::ServiceEvent, cx: &LineContext<'_>) -> String {
         },
         C::CallDeclined if me => "Звонок отклонён".into(),
         C::CallDeclined => "Вы отклонили звонок".into(),
+        // 2.x: `text` = start of the pinned message / hash of the new avatar.
+        C::MessagePinned if me && e.text.is_empty() => "Вы закрепили сообщение".into(),
+        C::MessagePinned if me => format!("Вы закрепили «{}»", e.text),
+        C::MessagePinned if e.text.is_empty() => format!("{a} закрепил(а) сообщение"),
+        C::MessagePinned => format!("{a} закрепил(а) «{}»", e.text),
+        C::GroupAvatar if me && e.text.is_empty() => "Вы удалили фото группы".into(),
+        C::GroupAvatar if me => "Вы изменили фото группы".into(),
+        C::GroupAvatar if e.text.is_empty() => format!("{a} удалил(а) фото группы"),
+        C::GroupAvatar => format!("{a} изменил(а) фото группы"),
         C::Unspecified => String::new(),
     }
 }
@@ -86,6 +95,7 @@ mod tests {
             target_display_name: "Глеб".into(),
             text: "Друзья".into(),
             duration_ms: 4_360_000,
+            message_id: String::new(),
         }
     }
 
@@ -131,5 +141,17 @@ mod tests {
         assert!(is_missed_call(&event(C::CallMissed), false));
         assert!(!is_missed_call(&event(C::CallMissed), true));
         assert_eq!(call_duration(42_400), "0:42");
+        assert_eq!(
+            text(C::MessagePinned, false, false),
+            "Вера закрепил(а) «Друзья»"
+        );
+        assert_eq!(text(C::MessagePinned, true, true), "Вы закрепили «Друзья»");
+        assert_eq!(
+            text(C::GroupAvatar, false, false),
+            "Вера изменил(а) фото группы"
+        );
+        let mut e = event(C::GroupAvatar);
+        e.text.clear();
+        assert_eq!(service_text(&e, &cx), "Вера удалил(а) фото группы");
     }
 }

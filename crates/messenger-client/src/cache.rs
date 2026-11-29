@@ -8,9 +8,14 @@
 //!   freed pages so the text does not linger in the file.
 //! * A file that fails to open, check or migrate is moved aside (`*.corrupt-<n>`) and a
 //!   new cache is built from the server.
+//! * 2.x (schema 6): the newer message fields (album, reactions, pin, forward, mentions)
+//!   are kept as an encoded `ChatMessage` in `messages.extra`; messages "deleted for me"
+//!   stay as hidden tombstones (so an older copy cannot come back); an FTS5 index over
+//!   the members' own text serves offline search.
 
 use std::path::{Path, PathBuf};
 
+use prost::Message as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use turbo_pancake_protocol::v1;
@@ -50,6 +55,7 @@ fn read_attachment(text: &str) -> Option<v1::Attachment> {
             size_bytes: a.size_bytes,
             sha256: a.sha256,
             image: a.image,
+            ..Default::default()
         })
 }
 
@@ -60,6 +66,8 @@ struct ServiceJson {
     target_display_name: String,
     text: String,
     duration_ms: i64,
+    #[serde(default)]
+    message_id: String,
 }
 
 fn service_json(s: Option<&v1::ServiceEvent>) -> String {
@@ -70,6 +78,7 @@ fn service_json(s: Option<&v1::ServiceEvent>) -> String {
             target_display_name: s.target_display_name.clone(),
             text: s.text.clone(),
             duration_ms: s.duration_ms,
+            message_id: s.message_id.clone(),
         })
         .ok()
     })
@@ -85,8 +94,76 @@ fn read_service(text: &str) -> Option<v1::ServiceEvent> {
             target_display_name: s.target_display_name,
             text: s.text,
             duration_ms: s.duration_ms,
+            message_id: s.message_id,
         })
 }
+
+/// The 2.x fields of a message, encoded for `messages.extra` (empty = none).
+fn extra_of(m: &v1::ChatMessage) -> Option<Vec<u8>> {
+    let e = v1::ChatMessage {
+        attachment: m.attachment.clone(),
+        attachments: m.attachments.clone(),
+        forwarded_from: m.forwarded_from.clone(),
+        reactions: m.reactions.clone(),
+        pinned_at_ms: m.pinned_at_ms,
+        pinned_by: m.pinned_by.clone(),
+        mentions: m.mentions.clone(),
+        mention_all: m.mention_all,
+        ..Default::default()
+    };
+    (e != v1::ChatMessage::default()).then(|| e.encode_to_vec())
+}
+
+/// Puts the fields of `messages.extra` back into a message read from its columns.
+fn merge_extra(m: &mut v1::ChatMessage, extra: Option<Vec<u8>>) {
+    let Some(e) = extra.and_then(|b| v1::ChatMessage::decode(b.as_slice()).ok()) else {
+        return;
+    };
+    if e.attachment.is_some() {
+        m.attachment = e.attachment;
+    }
+    m.attachments = e.attachments;
+    m.forwarded_from = e.forwarded_from;
+    m.reactions = e.reactions;
+    m.pinned_at_ms = e.pinned_at_ms;
+    m.pinned_by = e.pinned_by;
+    m.mentions = e.mentions;
+    m.mention_all = e.mention_all;
+}
+
+/// Attachments of a pending album, encoded (as `ChatMessage.attachments`).
+fn attachments_blob(list: &[v1::Attachment]) -> Option<Vec<u8>> {
+    (!list.is_empty()).then(|| {
+        v1::ChatMessage {
+            attachments: list.to_vec(),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    })
+}
+
+fn read_attachments_blob(blob: Option<Vec<u8>>) -> Vec<v1::Attachment> {
+    blob.and_then(|b| v1::ChatMessage::decode(b.as_slice()).ok())
+        .map(|m| m.attachments)
+        .unwrap_or_default()
+}
+
+/// FTS5 query of the words of `text` as prefixes (`"word"*`), so nothing typed can reach
+/// the FTS5 syntax. Empty when there are no words.
+pub fn fts_query(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(8)
+        .map(|w| format!("\"{}\"*", w.to_lowercase()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Message columns in the order of [`Cache::msg_row`].
+const MSG_COLS: &str = "messages.id, messages.conversation_id, messages.server_sequence, \
+     messages.change_seq, messages.author_id, messages.body, messages.reply_to_id, \
+     messages.created_at, messages.edited_at, messages.deleted, messages.author_display_name, \
+     messages.attachment, messages.service, messages.sticker, messages.extra, messages.hidden";
 
 /// Ordered migrations; index + 1 is the schema version they produce.
 const MIGRATIONS: &[&str] = &[
@@ -159,6 +236,31 @@ CREATE TABLE drafts (
      ALTER TABLE messages ADD COLUMN sticker TEXT NOT NULL DEFAULT '';
      ALTER TABLE pending ADD COLUMN sticker TEXT NOT NULL DEFAULT '';
      UPDATE conversations SET applied_change_seq = 0;",
+    // 2.x phases 2, 4, 5: message extras, "delete for me", chat settings, statuses,
+    // friends, offline search. Feeds are fetched again for reactions and pins.
+    "ALTER TABLE messages ADD COLUMN extra BLOB;
+     ALTER TABLE messages ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE conversations ADD COLUMN unread_mentions INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE conversations ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE conversations ADD COLUMN pinned_at INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE conversations ADD COLUMN saved INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE conversations ADD COLUMN avatar TEXT NOT NULL DEFAULT '';
+     ALTER TABLE members ADD COLUMN avatar TEXT NOT NULL DEFAULT '';
+     ALTER TABLE members ADD COLUMN presence INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE members ADD COLUMN status_text TEXT NOT NULL DEFAULT '';
+     ALTER TABLE members ADD COLUMN status_expires INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE members ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE pending ADD COLUMN extra BLOB;
+     ALTER TABLE pending ADD COLUMN paths TEXT NOT NULL DEFAULT '';
+     ALTER TABLE pending ADD COLUMN forward_from_id TEXT NOT NULL DEFAULT '';
+     CREATE TABLE friends (user_id TEXT PRIMARY KEY, position INTEGER NOT NULL, user BLOB NOT NULL);
+     CREATE VIRTUAL TABLE messages_fts USING fts5(body, tokenize = 'unicode61 remove_diacritics 2',
+                                                   prefix = '2 3');
+     INSERT INTO messages_fts (messages_fts, rank) VALUES ('secure-delete', 1);
+     INSERT INTO messages_fts (rowid, body)
+          SELECT rowid, body FROM messages
+           WHERE deleted = 0 AND service = '' AND sticker = '' AND body <> '';
+     UPDATE conversations SET applied_change_seq = 0;",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -174,8 +276,9 @@ pub enum CacheError {
 pub type Result<T> = std::result::Result<T, CacheError>;
 
 /// Kind of a pending operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Op {
+    #[default]
     Send = 1,
     Edit = 2,
     Delete = 3,
@@ -191,7 +294,7 @@ impl Op {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PendingOp {
     pub nonce: String,
     pub conversation_id: String,
@@ -208,6 +311,12 @@ pub struct PendingOp {
     pub attachment_path: String,
     /// A sticker id instead of text (sends only).
     pub sticker: String,
+    /// 2.x album: every file in order (the first is also `attachment`); their local
+    /// sources, emptied once uploaded.
+    pub attachments: Vec<v1::Attachment>,
+    pub attachment_paths: Vec<String>,
+    /// A forward of this message instead of new content.
+    pub forward_from_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -223,6 +332,13 @@ pub struct StoredConversation {
     pub can_send: bool,
     /// Messages up to this server_sequence were cleared by this user (not shown).
     pub cleared_sequence: i64,
+    /// 2.x: the server's count of unread mentions, the caller's mute (-1 = for ever)
+    /// and pin, "Saved messages", group avatar hash.
+    pub unread_mentions: i64,
+    pub muted_until_ms: i64,
+    pub pinned_at_ms: i64,
+    pub saved: bool,
+    pub avatar: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -235,6 +351,12 @@ pub struct StoredMember {
     pub delivered_sequence: i64,
     pub read_sequence: i64,
     pub membership_revision: i64,
+    /// 2.x phase 5: avatar hash, presence (`UserPresence`), status line and "last seen".
+    pub avatar: String,
+    pub presence: i32,
+    pub status_text: String,
+    pub status_expires_at_ms: i64,
+    pub last_seen_at_ms: i64,
 }
 
 pub struct Cache {
@@ -345,13 +467,17 @@ impl Cache {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO conversations (id, kind, title, last_sequence, server_change_seq,
-                                        created_at, blocked_by_me, can_send, cleared_sequence)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                                        created_at, blocked_by_me, can_send, cleared_sequence,
+                                        unread_mentions, muted_until, pinned_at, saved, avatar)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, title = excluded.title,
                  last_sequence = MAX(last_sequence, excluded.last_sequence),
                  server_change_seq = MAX(server_change_seq, excluded.server_change_seq),
                  blocked_by_me = excluded.blocked_by_me, can_send = excluded.can_send,
-                 cleared_sequence = MAX(cleared_sequence, excluded.cleared_sequence)",
+                 cleared_sequence = MAX(cleared_sequence, excluded.cleared_sequence),
+                 unread_mentions = excluded.unread_mentions,
+                 muted_until = excluded.muted_until, pinned_at = excluded.pinned_at,
+                 saved = excluded.saved, avatar = excluded.avatar",
             params![
                 c.conversation_id,
                 c.kind,
@@ -361,10 +487,20 @@ impl Cache {
                 c.created_at_ms,
                 c.blocked_by_me,
                 c.can_send,
-                c.cleared_sequence
+                c.cleared_sequence,
+                c.unread_mentions,
+                c.muted_until_ms,
+                c.pinned_at_ms,
+                c.saved,
+                c.avatar
             ],
         )?;
         // Cleared on this or another device: the copies go too (secure_delete zeroes them).
+        tx.execute(
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages
+                 WHERE conversation_id = ?1 AND server_sequence <= ?2)",
+            params![c.conversation_id, c.cleared_sequence],
+        )?;
         tx.execute(
             "DELETE FROM messages WHERE conversation_id = ?1 AND server_sequence <= ?2",
             params![c.conversation_id, c.cleared_sequence],
@@ -377,8 +513,9 @@ impl Cache {
             let u = m.user.clone().unwrap_or_default();
             tx.execute(
                 "INSERT INTO members (conversation_id, user_id, username, display_name, online,
-                                      role, delivered_sequence, read_sequence, membership_revision)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                      role, delivered_sequence, read_sequence, membership_revision,
+                                      avatar, presence, status_text, status_expires, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     c.conversation_id,
                     u.user_id,
@@ -388,7 +525,12 @@ impl Cache {
                     m.role,
                     m.delivered_sequence,
                     m.read_sequence,
-                    m.membership_revision
+                    m.membership_revision,
+                    u.avatar,
+                    u.presence,
+                    u.status_text,
+                    u.status_expires_at_ms,
+                    u.last_seen_at_ms
                 ],
             )?;
         }
@@ -406,6 +548,11 @@ impl Cache {
             // a later re-add must not silently send text queued before removal.
             tx.execute("DELETE FROM pending WHERE conversation_id = ?1", [id])?;
             tx.execute("DELETE FROM drafts WHERE conversation_id = ?1", [id])?;
+            tx.execute(
+                "DELETE FROM messages_fts WHERE rowid IN
+                     (SELECT rowid FROM messages WHERE conversation_id = ?1)",
+                [id],
+            )?;
             n += tx.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
         }
         tx.commit()?;
@@ -423,6 +570,11 @@ impl Cache {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM pending WHERE conversation_id = ?1", [id])?;
         tx.execute("DELETE FROM drafts WHERE conversation_id = ?1", [id])?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE rowid IN
+                 (SELECT rowid FROM messages WHERE conversation_id = ?1)",
+            [id],
+        )?;
         tx.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
         tx.commit()?;
         Ok(())
@@ -433,7 +585,8 @@ impl Cache {
             .conn
             .query_row(
                 "SELECT id, kind, title, last_sequence, server_change_seq, applied_change_seq,
-                        created_at, blocked_by_me, can_send, cleared_sequence
+                        created_at, blocked_by_me, can_send, cleared_sequence, unread_mentions,
+                        muted_until, pinned_at, saved, avatar
                    FROM conversations WHERE id = ?1",
                 [id],
                 Self::conv_row,
@@ -444,7 +597,8 @@ impl Cache {
     pub fn conversations(&self) -> Result<Vec<StoredConversation>> {
         let mut st = self.conn.prepare(
             "SELECT id, kind, title, last_sequence, server_change_seq, applied_change_seq,
-                    created_at, blocked_by_me, can_send, cleared_sequence
+                    created_at, blocked_by_me, can_send, cleared_sequence, unread_mentions,
+                    muted_until, pinned_at, saved, avatar
                FROM conversations ORDER BY created_at, id",
         )?;
         let rows = st.query_map([], Self::conv_row)?;
@@ -463,13 +617,19 @@ impl Cache {
             blocked_by_me: r.get(7)?,
             can_send: r.get(8)?,
             cleared_sequence: r.get(9)?,
+            unread_mentions: r.get(10)?,
+            muted_until_ms: r.get(11)?,
+            pinned_at_ms: r.get(12)?,
+            saved: r.get(13)?,
+            avatar: r.get(14)?,
         })
     }
 
     pub fn members(&self, conv: &str) -> Result<Vec<StoredMember>> {
         let mut st = self.conn.prepare(
             "SELECT user_id, username, display_name, online, role, delivered_sequence,
-                    read_sequence, membership_revision
+                    read_sequence, membership_revision, avatar, presence, status_text,
+                    status_expires, last_seen
                FROM members WHERE conversation_id = ?1 ORDER BY user_id",
         )?;
         let rows = st.query_map([conv], |r| {
@@ -482,6 +642,11 @@ impl Cache {
                 delivered_sequence: r.get(5)?,
                 read_sequence: r.get(6)?,
                 membership_revision: r.get(7)?,
+                avatar: r.get(8)?,
+                presence: r.get(9)?,
+                status_text: r.get(10)?,
+                status_expires_at_ms: r.get(11)?,
+                last_seen_at_ms: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -524,6 +689,104 @@ impl Cache {
         )? > 0)
     }
 
+    /// A presence event with its 2.x fields (older servers send them empty).
+    pub fn apply_presence(&self, p: &v1::PresenceChanged) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE members SET online = ?2, presence = ?3, status_text = ?4,
+                    status_expires = ?5, last_seen = ?6
+              WHERE user_id = ?1 AND (online <> ?2 OR presence <> ?3 OR status_text <> ?4
+                    OR status_expires <> ?5 OR last_seen <> ?6)",
+            params![
+                p.user_id,
+                p.online,
+                p.presence,
+                p.status_text,
+                p.status_expires_at_ms,
+                p.last_seen_at_ms
+            ],
+        )?;
+        let mut changed = n > 0;
+        // Friends are a separate list with the same people.
+        let stored: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT user FROM friends WHERE user_id = ?1",
+                [&p.user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(mut u) = stored.and_then(|b| v1::User::decode(b.as_slice()).ok()) {
+            let before = u.clone();
+            u.online = p.online;
+            u.presence = p.presence;
+            u.status_text = p.status_text.clone();
+            u.status_expires_at_ms = p.status_expires_at_ms;
+            u.last_seen_at_ms = p.last_seen_at_ms;
+            if u != before {
+                self.conn.execute(
+                    "UPDATE friends SET user = ?2 WHERE user_id = ?1",
+                    params![p.user_id, u.encode_to_vec()],
+                )?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    // ---- Friends (2.x phase 5) ----
+
+    /// Replaces the friend list (server order).
+    pub fn set_friends(&mut self, users: &[v1::User]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM friends", [])?;
+        for (i, u) in users.iter().enumerate() {
+            tx.execute(
+                "INSERT OR REPLACE INTO friends (user_id, position, user) VALUES (?1, ?2, ?3)",
+                params![u.user_id, i as i64, u.encode_to_vec()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn friends(&self) -> Result<Vec<v1::User>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT user FROM friends ORDER BY position")?;
+        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for b in rows {
+            if let Ok(u) = v1::User::decode(b?.as_slice()) {
+                out.push(u);
+            }
+        }
+        Ok(out)
+    }
+
+    // ---- Offline search (2.x phase 4) ----
+
+    /// Messages whose text has every word of `text` as a word prefix, newest first;
+    /// only in `conv` when given.
+    pub fn search(
+        &self,
+        text: &str,
+        conv: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<v1::ChatMessage>> {
+        let q = fts_query(text);
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {MSG_COLS} FROM messages_fts JOIN messages ON messages.rowid = messages_fts.rowid
+              WHERE messages_fts MATCH ?1 AND messages.hidden = 0 AND messages.deleted = 0
+                AND (?2 IS NULL OR messages.conversation_id = ?2)
+              ORDER BY messages.created_at DESC, messages.id DESC LIMIT ?3"
+        ))?;
+        let rows = st.query_map(params![q, conv, limit], Self::msg_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     // ---- Messages ----
 
     /// Stores a message unless the cache already has the same or a newer version.
@@ -535,16 +798,18 @@ impl Cache {
         if m.server_sequence <= conv.cleared_sequence {
             return Ok(false);
         }
+        // "Deleted for me": kept as an empty hidden tombstone.
+        let gone = m.deleted || m.hidden;
         let changed = self.conn.execute(
             "INSERT INTO messages (id, conversation_id, server_sequence, change_seq, author_id,
                                    body, reply_to_id, created_at, edited_at, deleted, author_display_name, attachment,
-                                   service, sticker)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                                   service, sticker, extra, hidden)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT (id) DO UPDATE SET change_seq = excluded.change_seq,
                  body = excluded.body, edited_at = excluded.edited_at,
                  deleted = excluded.deleted, author_display_name = excluded.author_display_name,
                  attachment = excluded.attachment, service = excluded.service,
-                 sticker = excluded.sticker
+                 sticker = excluded.sticker, extra = excluded.extra, hidden = excluded.hidden
              WHERE excluded.change_seq > messages.change_seq OR
                  (excluded.change_seq = messages.change_seq AND messages.author_display_name = '' AND excluded.author_display_name <> '')",
             params![
@@ -553,18 +818,34 @@ impl Cache {
                 m.server_sequence,
                 m.change_seq,
                 m.author_id,
-                if m.deleted { "" } else { m.body.as_str() },
+                if gone { "" } else { m.body.as_str() },
                 m.reply_to_id,
                 m.created_at_ms,
                 m.edited_at_ms,
                 m.deleted,
                 m.author_display_name,
-                attachment_json(m.attachment.as_ref()),
+                if gone { String::new() } else { attachment_json(m.attachment.as_ref()) },
                 service_json(m.service.as_ref()),
-                if m.deleted { "" } else { m.sticker.as_str() }
+                if gone { "" } else { m.sticker.as_str() },
+                if gone { None } else { extra_of(m) },
+                m.hidden
             ],
         )? > 0;
         if changed {
+            // The search index follows the stored text.
+            let rowid: i64 = self.conn.query_row(
+                "SELECT rowid FROM messages WHERE id = ?1",
+                [&m.message_id],
+                |r| r.get(0),
+            )?;
+            self.conn
+                .execute("DELETE FROM messages_fts WHERE rowid = ?1", [rowid])?;
+            if !gone && m.service.is_none() && m.sticker.is_empty() && !m.body.is_empty() {
+                self.conn.execute(
+                    "INSERT INTO messages_fts (rowid, body) VALUES (?1, ?2)",
+                    params![rowid, m.body],
+                )?;
+            }
             self.conn.execute(
                 "UPDATE conversations SET last_sequence = MAX(last_sequence, ?2),
                         server_change_seq = MAX(server_change_seq, ?3)
@@ -582,13 +863,11 @@ impl Cache {
         before: Option<i64>,
         limit: u32,
     ) -> Result<Vec<v1::ChatMessage>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, conversation_id, server_sequence, change_seq, author_id, body,
-                    reply_to_id, created_at, edited_at, deleted, author_display_name, attachment, service,
-                    sticker
-               FROM messages WHERE conversation_id = ?1 AND server_sequence < ?2
-              ORDER BY server_sequence DESC LIMIT ?3",
-        )?;
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {MSG_COLS} FROM messages
+                  WHERE conversation_id = ?1 AND server_sequence < ?2 AND hidden = 0
+                  ORDER BY server_sequence DESC LIMIT ?3"
+        ))?;
         let rows = st.query_map(
             params![conv, before.unwrap_or(i64::MAX), limit],
             Self::msg_row,
@@ -602,10 +881,7 @@ impl Cache {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, conversation_id, server_sequence, change_seq, author_id, body,
-                        reply_to_id, created_at, edited_at, deleted, author_display_name, attachment,
-                        service, sticker
-                   FROM messages WHERE id = ?1",
+                &format!("SELECT {MSG_COLS} FROM messages WHERE id = ?1"),
                 [id],
                 Self::msg_row,
             )
@@ -630,7 +906,8 @@ impl Cache {
     }
 
     fn msg_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<v1::ChatMessage> {
-        Ok(v1::ChatMessage {
+        let hidden: bool = r.get(15)?;
+        let mut m = v1::ChatMessage {
             message_id: r.get(0)?,
             conversation_id: r.get(1)?,
             server_sequence: r.get(2)?,
@@ -646,7 +923,13 @@ impl Cache {
             attachment: read_attachment(&r.get::<_, String>(11)?),
             service: read_service(&r.get::<_, String>(12)?),
             sticker: r.get(13)?,
-        })
+            // A hidden tombstone reads as deleted (replies to it say so).
+            hidden,
+            ..Default::default()
+        };
+        m.deleted |= hidden;
+        merge_extra(&mut m, r.get(14)?);
+        Ok(m)
     }
 
     // ---- Pending operations ----
@@ -654,8 +937,9 @@ impl Cache {
     pub fn add_pending(&self, p: &PendingOp) -> Result<()> {
         self.conn.execute(
             "INSERT INTO pending (nonce, conversation_id, op, message_id, body, reply_to_id,
-                                  created_at, failed, attachment, attachment_path, sticker)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                  created_at, failed, attachment, attachment_path, sticker,
+                                  extra, paths, forward_from_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 p.nonce,
                 p.conversation_id,
@@ -667,7 +951,10 @@ impl Cache {
                 p.failed,
                 attachment_json(p.attachment.as_ref()),
                 p.attachment_path,
-                p.sticker
+                p.sticker,
+                attachments_blob(&p.attachments),
+                serde_json::to_string(&p.attachment_paths).unwrap_or_default(),
+                p.forward_from_id
             ],
         )?;
         Ok(())
@@ -677,7 +964,7 @@ impl Cache {
     pub fn pending(&self) -> Result<Vec<PendingOp>> {
         let mut st = self.conn.prepare(
             "SELECT nonce, conversation_id, op, message_id, body, reply_to_id, created_at, failed,
-                    attachment, attachment_path, sticker
+                    attachment, attachment_path, sticker, extra, paths, forward_from_id
                FROM pending ORDER BY rowid",
         )?;
         let rows = st.query_map([], |r| {
@@ -693,6 +980,10 @@ impl Cache {
                 attachment: read_attachment(&r.get::<_, String>(8)?),
                 attachment_path: r.get(9)?,
                 sticker: r.get(10)?,
+                attachments: read_attachments_blob(r.get(11)?),
+                attachment_paths: serde_json::from_str(&r.get::<_, String>(12)?)
+                    .unwrap_or_default(),
+                forward_from_id: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -702,6 +993,25 @@ impl Cache {
         self.conn.execute(
             "UPDATE pending SET attachment = ?2 WHERE nonce = ?1",
             params![nonce, attachment_json(Some(attachment))],
+        )?;
+        Ok(())
+    }
+
+    /// An album's files after some were uploaded (uploaded ones have an empty path).
+    pub fn set_pending_attachments(
+        &self,
+        nonce: &str,
+        attachments: &[v1::Attachment],
+        paths: &[String],
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pending SET extra = ?2, paths = ?3, attachment = ?4 WHERE nonce = ?1",
+            params![
+                nonce,
+                attachments_blob(attachments),
+                serde_json::to_string(paths).unwrap_or_default(),
+                attachment_json(attachments.first())
+            ],
         )?;
         Ok(())
     }
@@ -772,6 +1082,7 @@ mod tests {
                     username: "bob".into(),
                     display_name: "Bob".into(),
                     online: true,
+                    ..Default::default()
                 }),
                 role: 2,
                 delivered_sequence: 0,
@@ -821,6 +1132,141 @@ mod tests {
         assert_eq!(cache.draft("c").unwrap().0, "draft");
         cache.prepare().unwrap();
         assert_eq!(cache.pending().unwrap().len(), 1, "reopening is idempotent");
+    }
+
+    #[test]
+    fn schema_6_keeps_extras_hides_tombstones_and_searches_offline() {
+        // Old history migrates into the search index.
+        let conn = Connection::open_in_memory().unwrap();
+        for (i, m) in MIGRATIONS[..5].iter().enumerate() {
+            conn.execute_batch(m).unwrap();
+            conn.pragma_update(None, "user_version", i as i64 + 1)
+                .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO conversations (id, kind, title, last_sequence, server_change_seq,
+                                        created_at, blocked_by_me, can_send)
+                 VALUES ('c', 1, '', 1, 1, 1, 0, 1);
+             INSERT INTO messages (id, conversation_id, server_sequence, change_seq, author_id,
+                                   body, reply_to_id, created_at, edited_at, deleted)
+                 VALUES ('old', 'c', 1, 1, 'u1', 'Старые Ботинки', '', 1, 0, 0);",
+        )
+        .unwrap();
+        let mut c = Cache { conn, path: None };
+        c.prepare().unwrap();
+        assert_eq!(c.search("ботин", None, 10).unwrap()[0].message_id, "old");
+
+        c.upsert_conversation(&conv("c")).unwrap();
+        let mut m = msg("m1", 2, 2, "Привет, мир");
+        m.reactions = vec![v1::Reaction {
+            emoji: "👍".into(),
+            user_ids: vec!["u1".into()],
+        }];
+        m.pinned_at_ms = 5;
+        m.mentions = vec!["me".into()];
+        m.attachments = vec![v1::Attachment {
+            attachment_id: "a".into(),
+            voice: true,
+            waveform: vec![1, 2],
+            ..Default::default()
+        }];
+        m.forwarded_from = Some(v1::ForwardInfo {
+            user_id: "u2".into(),
+            display_name: "Вера".into(),
+        });
+        assert!(c.apply_message(&m).unwrap());
+        let back = c.message("m1").unwrap().unwrap();
+        assert_eq!(back.reactions, m.reactions);
+        assert_eq!(
+            (back.pinned_at_ms, back.mentions.clone()),
+            (5, m.mentions.clone())
+        );
+        assert_eq!(back.attachments[0].waveform, vec![1, 2]);
+        assert_eq!(back.forwarded_from, m.forwarded_from);
+        // Case-insensitive Cyrillic prefixes, only whole-word prefixes, no syntax.
+        assert_eq!(c.search("ПРИВ", Some("c"), 10).unwrap().len(), 1);
+        assert!(c.search("ривет", None, 10).unwrap().is_empty());
+        assert!(c.search("\" OR *", None, 10).unwrap().is_empty());
+        assert!(c.search("прив", Some("other"), 10).unwrap().is_empty());
+        assert_eq!(fts_query("a\"b* c"), "\"a\"* \"b\"* \"c\"*");
+
+        // An edit re-indexes; "delete for me" leaves a hidden tombstone out of the feed
+        // and the index, and an older copy cannot bring it back.
+        let mut edited = msg("m1", 2, 3, "Пока");
+        edited.edited_at_ms = 9;
+        c.apply_message(&edited).unwrap();
+        assert!(c.search("прив", None, 10).unwrap().is_empty());
+        assert_eq!(c.search("пока", None, 10).unwrap().len(), 1);
+        let mut hidden = msg("m1", 2, 4, "");
+        hidden.hidden = true;
+        hidden.deleted = true;
+        c.apply_message(&hidden).unwrap();
+        assert!(
+            c.messages("c", None, 10)
+                .unwrap()
+                .iter()
+                .all(|m| m.message_id != "m1")
+        );
+        assert!(c.search("пока", None, 10).unwrap().is_empty());
+        assert!(!c.apply_message(&edited).unwrap(), "older copy ignored");
+        assert!(
+            c.message("m1").unwrap().unwrap().deleted,
+            "replies see it as deleted"
+        );
+
+        // Presence with status reaches members and friends.
+        c.set_friends(&[v1::User {
+            user_id: "u1".into(),
+            username: "bob".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+        let p = v1::PresenceChanged {
+            user_id: "u1".into(),
+            online: false,
+            presence: 2,
+            status_text: "занят".into(),
+            status_expires_at_ms: 0,
+            last_seen_at_ms: 77,
+        };
+        assert!(c.apply_presence(&p).unwrap());
+        assert!(!c.apply_presence(&p).unwrap(), "no change the second time");
+        let member = &c.members("c").unwrap()[0];
+        assert_eq!(
+            (
+                member.presence,
+                member.status_text.as_str(),
+                member.last_seen_at_ms
+            ),
+            (2, "занят", 77)
+        );
+        assert_eq!(c.friends().unwrap()[0].status_text, "занят");
+
+        // Pending albums keep every file and their upload progress.
+        let files = vec![
+            v1::Attachment {
+                attachment_id: "f1".into(),
+                ..Default::default()
+            },
+            v1::Attachment {
+                attachment_id: "f2".into(),
+                ..Default::default()
+            },
+        ];
+        c.add_pending(&PendingOp {
+            nonce: "n".into(),
+            conversation_id: "c".into(),
+            attachments: files.clone(),
+            attachment_paths: vec!["a.png".into(), "b.png".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        c.set_pending_attachments("n", &files, &[String::new(), "b.png".into()])
+            .unwrap();
+        let p = &c.pending().unwrap()[0];
+        assert_eq!(p.attachments, files);
+        assert_eq!(p.attachment_paths, ["", "b.png"]);
+        assert_eq!(p.attachment.as_ref().unwrap().attachment_id, "f1");
     }
 
     #[test]
@@ -885,6 +1331,7 @@ mod tests {
                 reply_to_id: String::new(),
                 created_at_ms: 0,
                 failed: None,
+                ..Default::default()
             })
             .unwrap();
         }

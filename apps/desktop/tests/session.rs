@@ -257,6 +257,7 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
             reply_to_id: String::new(),
             attachment_id: String::new(),
             sticker: String::new(),
+            ..Default::default()
         },
     ))
     .unwrap();
@@ -373,6 +374,7 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
             reply_to_id: String::new(),
             attachment_id: String::new(),
             sticker: String::new(),
+            ..Default::default()
         },
     ))
     .unwrap();

@@ -138,6 +138,7 @@ fn message(
         attachment: None,
         service: None,
         sticker: String::new(),
+        ..Default::default()
     }
 }
 
@@ -155,6 +156,7 @@ fn service_line(
         target_display_name: "Глеб".into(),
         text: "Команда проекта".into(),
         duration_ms: 4_360_000,
+        ..Default::default()
     };
     let body = turbo_pancake_messenger_client::lines::service_text(
         &event,
@@ -287,6 +289,7 @@ fn direct_messages() -> Vec<MessageView> {
         size_bytes: 2_400_000,
         sha256: String::new(),
         image: false,
+        ..Default::default()
     });
     list
 }
@@ -355,6 +358,7 @@ fn group_messages() -> Vec<MessageView> {
         size_bytes: 1_200_000,
         sha256: String::new(),
         image: true,
+        ..Default::default()
     });
     list.insert(
         0,

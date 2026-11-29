@@ -813,6 +813,7 @@ mod tests {
             attachment: None,
             service: None,
             sticker: String::new(),
+            ..Default::default()
         }
     }
 

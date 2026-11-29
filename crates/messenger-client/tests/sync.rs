@@ -11,8 +11,8 @@ use tokio::sync::mpsc;
 use turbo_pancake_app_server::Config;
 use turbo_pancake_app_server::ratelimit::Limits;
 use turbo_pancake_messenger_client::{
-    Command, ConversationView, IncomingMessage, MessageState, MessageView, ServerInfo, Service,
-    ServiceConfig, Status, Update,
+    Command, ConversationView, IncomingMessage, MessageState, MessageView, PinView, SearchHit,
+    SearchQuery, ServerInfo, Service, ServiceConfig, Status, Update,
 };
 use turbo_pancake_protocol::v1;
 
@@ -98,6 +98,16 @@ struct Client {
     files: HashMap<String, PathBuf>,
     history: HashMap<String, bool>,
     server: Option<ServerInfo>,
+    // 2.x answers.
+    pins: HashMap<String, Vec<PinView>>,
+    search: Option<(Vec<SearchHit>, bool)>,
+    media: HashMap<String, Vec<v1::ChatMessage>>,
+    previews: HashMap<String, Option<v1::LinkPreview>>,
+    thumbnails: HashMap<String, PathBuf>,
+    avatars: HashMap<String, PathBuf>,
+    friends: Option<Vec<v1::User>>,
+    privacy: Option<bool>,
+    saved_notices: Vec<String>,
 }
 
 fn cache_dir(name: &str) -> PathBuf {
@@ -147,6 +157,15 @@ impl Client {
             files: HashMap::new(),
             history: HashMap::new(),
             server: None,
+            pins: HashMap::new(),
+            search: None,
+            media: HashMap::new(),
+            previews: HashMap::new(),
+            thumbnails: HashMap::new(),
+            avatars: HashMap::new(),
+            friends: None,
+            privacy: None,
+            saved_notices: Vec::new(),
         }
     }
 
@@ -193,7 +212,29 @@ impl Client {
                 self.files.insert(id, path);
             }
             Update::Server(info) => self.server = Some(info),
-            Update::Account { .. } | Update::Saved(_) => {}
+            Update::Account { .. } => {}
+            Update::Saved(text) => self.saved_notices.push(text),
+            Update::Pins {
+                conversation_id,
+                pins,
+            } => {
+                self.pins.insert(conversation_id, pins);
+            }
+            Update::SearchResults { hits, offline, .. } => self.search = Some((hits, offline)),
+            Update::Media { kind, messages, .. } => {
+                self.media.insert(kind, messages);
+            }
+            Update::LinkPreview { url, preview } => {
+                self.previews.insert(url, preview);
+            }
+            Update::ThumbnailReady { id, path } => {
+                self.thumbnails.insert(id, path);
+            }
+            Update::AvatarReady { hash, size, path } => {
+                self.avatars.insert(format!("{hash}-{size}"), path);
+            }
+            Update::Friends(list) => self.friends = Some(list),
+            Update::Privacy { last_seen_hidden } => self.privacy = Some(last_seen_hidden),
         }
     }
 
@@ -705,6 +746,7 @@ async fn group_offline_removal_purges_pending_and_stale_events_cannot_restore_ac
                 reply_to_id: String::new(),
                 attachment_id: String::new(),
                 sticker: String::new(),
+                ..Default::default()
             },
         )
         .await
@@ -821,6 +863,7 @@ async fn group_offline_removal_purges_pending_and_stale_events_cannot_restore_ac
                 reply_to_id: String::new(),
                 attachment_id: String::new(),
                 sticker: String::new(),
+                ..Default::default()
             },
         )
         .await
@@ -1368,5 +1411,479 @@ async fn phase1_server_features_clear_leave_and_missed_call() {
     assert!(bob.errors.is_empty(), "{:?}", bob.errors);
     alice.stop().await;
     bob.stop().await;
+    srv.stop().await;
+}
+
+fn me_id(c: &Client) -> String {
+    c.user.as_ref().unwrap().user_id.clone()
+}
+
+fn ms_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+// 2.x phase 2 through the real service: mentions, reactions, pins, typing, chat
+// settings, who read, delete for me, saved messages, forwarding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase2_messaging_through_the_service() {
+    let db = database().expect("2.x requires PostgreSQL");
+    let (addr, srv) = serve(&db, None).await;
+    let (mut alice, mut bob, conv) = pair(addr, "phase2").await;
+    for c in [&mut alice, &mut bob] {
+        c.until("server abilities", |c| c.server.is_some()).await;
+        assert!(c.server.as_ref().unwrap().has("reactions"));
+    }
+    // A mention counts for bob until he reads.
+    alice.cmd(Command::Send {
+        conversation_id: conv.clone(),
+        body: "@bob глянь сюда".into(),
+        reply_to_id: String::new(),
+    });
+    bob.until("unread mention", |c| {
+        c.conv(&conv).is_some_and(|v| v.unread_mentions == 1)
+    })
+    .await;
+    bob.cmd(Command::Open {
+        conversation_id: Some(conv.clone()),
+    });
+    bob.until("mention shown and read", |c| {
+        c.texts(&conv).first().is_some_and(|m| m.mentions_me)
+            && c.conv(&conv).is_some_and(|v| v.unread_mentions == 0)
+    })
+    .await;
+    let msg = bob.texts(&conv)[0].message_id.clone();
+    // Who read: alice sees bob.
+    alice
+        .until("read by bob", |c| {
+            c.texts(&conv).first().is_some_and(|m| m.read_by == ["BOB"])
+        })
+        .await;
+
+    // Reaction from bob reaches alice.
+    bob.cmd(Command::React {
+        conversation_id: conv.clone(),
+        message_id: msg.clone(),
+        emoji: "👍".into(),
+        remove: false,
+    });
+    alice
+        .until("reaction chip", |c| {
+            c.texts(&conv).first().is_some_and(|m| {
+                m.reactions.len() == 1
+                    && m.reactions[0].emoji == "👍"
+                    && m.reactions[0].count == 1
+                    && !m.reactions[0].mine
+                    && m.reactions[0].names == ["BOB"]
+            })
+        })
+        .await;
+    alice.cmd(Command::React {
+        conversation_id: conv.clone(),
+        message_id: msg.clone(),
+        emoji: "👍".into(),
+        remove: false,
+    });
+    bob.until("two on the chip", |c| {
+        c.texts(&conv)
+            .first()
+            .is_some_and(|m| m.reactions.first().is_some_and(|r| r.count == 2 && r.mine))
+    })
+    .await;
+
+    // Pin by bob: flag, service line, list.
+    bob.cmd(Command::Pin {
+        conversation_id: conv.clone(),
+        message_id: msg.clone(),
+        pinned: true,
+    });
+    alice
+        .until("pinned with a line", |c| {
+            c.texts(&conv).first().is_some_and(|m| m.pinned)
+                && c.lines(&conv) == ["BOB закрепил(а) «@bob глянь сюда»"]
+        })
+        .await;
+    alice.cmd(Command::LoadPins {
+        conversation_id: conv.clone(),
+    });
+    alice
+        .until("pins list", |c| {
+            c.pins.get(&conv).is_some_and(|p| {
+                p.len() == 1 && p[0].message_id == msg && p[0].author_name == "ALICE"
+            })
+        })
+        .await;
+
+    // Typing shows in alice's list and goes away by itself.
+    bob.cmd(Command::Typing {
+        conversation_id: conv.clone(),
+    });
+    alice
+        .until("typing shown", |c| {
+            c.conv(&conv).is_some_and(|v| v.typing == ["BOB"])
+        })
+        .await;
+    alice
+        .until("typing gone after 6 s", |c| {
+            c.conv(&conv).is_some_and(|v| v.typing.is_empty())
+        })
+        .await;
+
+    // Mute and pin of the chat, for alice only.
+    alice.cmd(Command::ChatSettings {
+        conversation_id: conv.clone(),
+        muted_until_ms: Some(-1),
+        pinned: Some(true),
+    });
+    alice
+        .until("muted and pinned", |c| {
+            c.conv(&conv)
+                .is_some_and(|v| v.muted && v.muted_until_ms == -1 && v.pinned_at_ms > 0)
+        })
+        .await;
+    assert!(
+        bob.conv(&conv)
+            .is_some_and(|v| !v.muted && v.pinned_at_ms == 0)
+    );
+
+    // Delete for me: gone for bob, kept for alice.
+    let second = {
+        alice.cmd(Command::Send {
+            conversation_id: conv.clone(),
+            body: "второе".into(),
+            reply_to_id: String::new(),
+        });
+        bob.until("second arrived", |c| c.texts(&conv).len() == 2)
+            .await;
+        bob.texts(&conv)[1].message_id.clone()
+    };
+    bob.cmd(Command::Hide {
+        conversation_id: conv.clone(),
+        message_ids: vec![second.clone()],
+    });
+    bob.until("hidden for bob", |c| {
+        c.texts(&conv).len() == 1 && c.texts(&conv).iter().all(|m| m.message_id != second)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok(u) = alice.rx.try_recv() {
+        alice.apply(u);
+    }
+    assert_eq!(alice.texts(&conv).len(), 2, "alice keeps it");
+
+    // Saved messages and a forward into it.
+    alice.cmd(Command::OpenSaved);
+    alice
+        .until("saved opened", |c| {
+            c.opened
+                .as_ref()
+                .is_some_and(|id| *id != conv && c.conv(id).is_some_and(|v| v.saved))
+        })
+        .await;
+    let saved = alice.opened.clone().unwrap();
+    alice.cmd(Command::Forward {
+        message_id: msg.clone(),
+        conversation_ids: vec![saved.clone()],
+    });
+    alice
+        .until("forwarded copy", |c| {
+            c.texts(&saved).iter().any(|m| {
+                m.body == "@bob глянь сюда"
+                    && m.forwarded_from
+                        .as_ref()
+                        .is_some_and(|f| f.display_name == "ALICE")
+                    && !m.message_id.is_empty()
+            })
+        })
+        .await;
+    assert!(alice.errors.is_empty(), "{:?}", alice.errors);
+    assert!(bob.errors.is_empty(), "{:?}", bob.errors);
+    alice.stop().await;
+    bob.stop().await;
+    srv.stop().await;
+}
+
+// 2.x phase 4 through the real service: albums with thumbnails, voice messages, media
+// lists, link previews refused for private addresses, search online and offline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase4_search_media_albums_and_voice_through_the_service() {
+    let db = database().expect("2.x requires PostgreSQL");
+    let files = cache_dir("phase4-files-store");
+    let (addr, srv) = serve_config(&db, None, Some(files.clone())).await;
+    let (mut alice, mut bob, conv) = pair(addr, "phase4").await;
+    alice
+        .until("server abilities", |c| c.server.is_some())
+        .await;
+    assert!(alice.server.as_ref().unwrap().has("albums"));
+    let dir = cache_dir("phase4-sources");
+    std::fs::create_dir_all(&dir).unwrap();
+    let icon = include_bytes!("../../../assets/icon/turbo-pancake.png").to_vec();
+    let (a, b) = (dir.join("one.png"), dir.join("two.png"));
+    std::fs::write(&a, &icon).unwrap();
+    std::fs::write(
+        &b,
+        include_bytes!("../../../assets/icon/turbo-pancake-64.png"),
+    )
+    .unwrap();
+    alice.cmd(Command::SendFiles {
+        conversation_id: conv.clone(),
+        paths: vec![a, b],
+        body: "альбом".into(),
+        reply_to_id: String::new(),
+    });
+    bob.cmd(Command::Open {
+        conversation_id: Some(conv.clone()),
+    });
+    bob.until("album of two", |c| {
+        c.texts(&conv)
+            .iter()
+            .any(|m| m.attachments.len() == 2 && m.body == "альбом")
+    })
+    .await;
+    let album = bob
+        .texts(&conv)
+        .into_iter()
+        .find(|m| m.attachments.len() == 2)
+        .unwrap()
+        .clone();
+    let first = album.attachments[0].clone();
+    assert!(first.image && first.thumbnail && first.width > 0 && !first.preview.is_empty());
+    bob.cmd(Command::FetchThumbnail {
+        attachment_id: first.attachment_id.clone(),
+    });
+    bob.until("thumbnail", |c| {
+        c.thumbnails.contains_key(&first.attachment_id)
+    })
+    .await;
+    let jpg = std::fs::read(&bob.thumbnails[&first.attachment_id]).unwrap();
+    assert_eq!(&jpg[..2], &[0xFF, 0xD8], "a JPEG");
+
+    // A voice message with its waveform.
+    let ogg = dir.join("voice.ogg");
+    let mut bytes = b"OggS".to_vec();
+    bytes.extend([0u8; 300]);
+    std::fs::write(&ogg, bytes).unwrap();
+    alice.cmd(Command::SendVoice {
+        conversation_id: conv.clone(),
+        path: ogg,
+        duration_ms: 3_500,
+        waveform: vec![10, 200, 90],
+    });
+    bob.until("voice message", |c| {
+        c.texts(&conv).iter().any(|m| {
+            m.attachments
+                .first()
+                .is_some_and(|f| f.voice && f.duration_ms == 3_500 && f.waveform == [10, 200, 90])
+        })
+    })
+    .await;
+    assert_eq!(
+        bob.conv(&conv).unwrap().last_text,
+        "Голосовое сообщение",
+        "list preview"
+    );
+
+    // Texts to find, a link.
+    for text in [
+        "Купил новые ботинки",
+        "Привет, как дела?",
+        "вот https://example.com/x",
+    ] {
+        alice.cmd(Command::Send {
+            conversation_id: conv.clone(),
+            body: text.into(),
+            reply_to_id: String::new(),
+        });
+    }
+    bob.until("texts arrived", |c| c.texts(&conv).len() == 5)
+        .await;
+
+    // Lists per kind.
+    for kind in ["media", "voice", "link"] {
+        bob.cmd(Command::LoadMedia {
+            conversation_id: conv.clone(),
+            kind: kind.into(),
+            before: 0,
+        });
+    }
+    bob.until("media lists", |c| {
+        c.media.get("media").is_some_and(|m| m.len() == 1)
+            && c.media.get("voice").is_some_and(|m| m.len() == 1)
+            && c.media.get("link").is_some_and(|m| m.len() == 1)
+    })
+    .await;
+
+    // The server never previews private addresses.
+    let local = format!("http://{addr}/v1/version");
+    bob.cmd(Command::LinkPreview { url: local.clone() });
+    bob.until("no preview", |c| c.previews.get(&local) == Some(&None))
+        .await;
+
+    // Search on the server (Russian forms) …
+    bob.cmd(Command::Search {
+        query: SearchQuery {
+            text: "новый".into(),
+            ..Default::default()
+        },
+    });
+    bob.until("online hit", |c| {
+        c.search.as_ref().is_some_and(|(h, offline)| {
+            !offline && h.len() == 1 && h[0].text == "Купил новые ботинки"
+        })
+    })
+    .await;
+    // … and in the cache when the server is gone (word prefixes).
+    srv.stop().await;
+    bob.until("offline", |c| c.status != Status::Online).await;
+    bob.search = None;
+    bob.cmd(Command::Search {
+        query: SearchQuery {
+            text: "ботин".into(),
+            conversation_id: conv.clone(),
+            ..Default::default()
+        },
+    });
+    bob.until("offline hit", |c| {
+        c.search
+            .as_ref()
+            .is_some_and(|(h, offline)| *offline && h.len() == 1 && h[0].author_name == "ALICE")
+    })
+    .await;
+    bob.search = None;
+    bob.cmd(Command::Search {
+        query: SearchQuery {
+            text: "ПРИВ".into(),
+            ..Default::default()
+        },
+    });
+    bob.until("offline, case-insensitive Cyrillic", |c| {
+        c.search
+            .as_ref()
+            .is_some_and(|(h, offline)| *offline && h.len() == 1)
+    })
+    .await;
+    alice.stop().await;
+    bob.stop().await;
+}
+
+// 2.x phase 5 through the real service: avatar with the cache by hash, status, last
+// seen and its privacy, friends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase5_profile_and_friends_through_the_service() {
+    let db = database().expect("2.x requires PostgreSQL");
+    let (addr, srv) = serve(&db, None).await;
+    let (mut alice, mut bob, conv) = pair(addr, "phase5").await;
+    alice
+        .until("server abilities", |c| c.server.is_some())
+        .await;
+    alice
+        .until("privacy known", |c| c.privacy == Some(false))
+        .await;
+    let dir = cache_dir("phase5-sources");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pic = dir.join("me.png");
+    std::fs::write(
+        &pic,
+        include_bytes!("../../../assets/icon/turbo-pancake.png"),
+    )
+    .unwrap();
+    alice.cmd(Command::SetAvatar { path: Some(pic) });
+    alice
+        .until("own avatar", |c| {
+            c.user.as_ref().is_some_and(|u| u.avatar.len() == 64)
+        })
+        .await;
+    let hash = alice.user.as_ref().unwrap().avatar.clone();
+    bob.until("peer avatar in the list", |c| {
+        c.conv(&conv).is_some_and(|v| v.avatar == hash)
+    })
+    .await;
+    bob.cmd(Command::FetchAvatar {
+        hash: hash.clone(),
+        size: 64,
+    });
+    bob.until("avatar file", |c| {
+        c.avatars.contains_key(&format!("{hash}-64"))
+    })
+    .await;
+    let path = bob.avatars[&format!("{hash}-64")].clone();
+    assert!(path.is_file());
+    // Served from the disk cache the second time (same file, no new download).
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    bob.avatars.clear();
+    bob.cmd(Command::FetchAvatar {
+        hash: hash.clone(),
+        size: 64,
+    });
+    bob.until("cached avatar", |c| {
+        c.avatars.contains_key(&format!("{hash}-64"))
+    })
+    .await;
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        modified
+    );
+
+    // Status with a text and an expiry.
+    alice.cmd(Command::SetStatus {
+        presence: v1::UserPresence::Dnd,
+        text: "в отпуске".into(),
+        expires_at_ms: ms_now() + 3_600_000,
+    });
+    bob.until("peer status", |c| {
+        c.conv(&conv).is_some_and(|v| {
+            v.peer_presence == v1::UserPresence::Dnd as i32 && v.peer_status_text == "в отпуске"
+        })
+    })
+    .await;
+    alice.cmd(Command::SetAbout {
+        about: "люблю игры".into(),
+    });
+    alice
+        .until("about saved", |c| {
+            c.user.as_ref().is_some_and(|u| u.about == "люблю игры")
+        })
+        .await;
+
+    // Friends: the direct-chat partner, removed, added back by username.
+    alice.cmd(Command::LoadFriends);
+    alice
+        .until("bob is a friend", |c| {
+            c.friends
+                .as_ref()
+                .is_some_and(|f| f.len() == 1 && f[0].username == "bob")
+        })
+        .await;
+    alice.cmd(Command::RemoveFriend {
+        user_id: me_id(&bob),
+    });
+    alice
+        .until("no friends", |c| {
+            c.friends.as_ref().is_some_and(Vec::is_empty)
+        })
+        .await;
+    alice.cmd(Command::AddFriend {
+        username: "@bob".into(),
+    });
+    alice
+        .until("bob back", |c| {
+            c.friends.as_ref().is_some_and(|f| f.len() == 1)
+        })
+        .await;
+
+    // Last seen of bob after he leaves; alice hides her own.
+    bob.stop().await;
+    alice
+        .until("bob last seen", |c| {
+            c.conv(&conv)
+                .is_some_and(|v| !v.online && v.peer_last_seen_ms > 0)
+        })
+        .await;
+    alice.cmd(Command::SetLastSeenHidden { hidden: true });
+    alice.until("hidden", |c| c.privacy == Some(true)).await;
+    assert!(alice.errors.is_empty(), "{:?}", alice.errors);
+    alice.stop().await;
     srv.stop().await;
 }

@@ -191,6 +191,7 @@ impl Api {
             "/v1/me",
             &v1::UpdateProfileRequest {
                 display_name: display_name.into(),
+                about: None,
             },
         )
         .await
@@ -381,6 +382,20 @@ impl Api {
         path: &std::path::Path,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> ApiResult<v1::Attachment> {
+        self.upload_attachment_with(conv, id, path, cancel, &[])
+            .await
+    }
+
+    /// [`Self::upload_attachment`] with extra query pairs (2.x voice messages:
+    /// `voice=1`, `duration_ms`, `waveform`).
+    pub async fn upload_attachment_with(
+        &self,
+        conv: &str,
+        id: &str,
+        path: &std::path::Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        extra: &[(&str, String)],
+    ) -> ApiResult<v1::Attachment> {
         use std::sync::atomic::Ordering;
         turbo_pancake_protocol::validate_id(id).map_err(|e| ApiError::Invalid(e.to_string()))?;
         let meta = tokio::fs::metadata(path)
@@ -405,6 +420,9 @@ impl Api {
         url.query_pairs_mut()
             .append_pair("id", id)
             .append_pair("name", name);
+        for (k, v) in extra {
+            url.query_pairs_mut().append_pair(k, v);
+        }
         let file = tokio::fs::File::open(path)
             .await
             .map_err(|e| ApiError::Invalid(format!("cannot open the file: {e}")))?;
@@ -601,6 +619,369 @@ impl Api {
         )
         .await
     }
+}
+
+/// `GET /v1/search` parameters (feature "search"). Empty fields are not sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchQuery {
+    pub text: String,
+    pub conversation_id: String,
+    pub from_user_id: String,
+    /// "" | text | media | file | voice | link.
+    pub kind: String,
+    pub after_ms: i64,
+    pub before_ms: i64,
+    pub cursor: String,
+    pub limit: u32,
+}
+
+/// Decodes an error answer of the server.
+fn server_error(status: StatusCode, bytes: &[u8]) -> ApiError {
+    let e = v1::ApiError::decode(bytes).unwrap_or_default();
+    ApiError::Server {
+        status: status.as_u16(),
+        code: v1::ApiErrorCode::try_from(e.code).unwrap_or(v1::ApiErrorCode::Unspecified),
+        message: if e.message.is_empty() {
+            format!("server error {status}")
+        } else {
+            e.message
+        },
+    }
+}
+
+/// 2.x phases 2, 4 and 5 (docs/FEATURES_PLAN.md).
+impl Api {
+    // ---- Phase 2: messaging ----
+
+    pub async fn react(
+        &self,
+        conv: &str,
+        msg: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> ApiResult<v1::ChatMessage> {
+        self.send(
+            Method::POST,
+            &format!("/v1/conversations/{conv}/messages/{msg}/reactions"),
+            &v1::ReactRequest {
+                emoji: emoji.into(),
+                remove,
+            },
+        )
+        .await
+    }
+
+    pub async fn pin(&self, conv: &str, msg: &str, pinned: bool) -> ApiResult<v1::ChatMessage> {
+        self.send(
+            Method::POST,
+            &format!("/v1/conversations/{conv}/messages/{msg}/pin"),
+            &v1::PinRequest { pinned },
+        )
+        .await
+    }
+
+    pub async fn pins(&self, conv: &str) -> ApiResult<v1::MessagePage> {
+        self.get(&format!("/v1/conversations/{conv}/pins")).await
+    }
+
+    pub async fn hide(&self, conv: &str, ids: &[String]) -> ApiResult<v1::Empty> {
+        self.send(
+            Method::POST,
+            &format!("/v1/conversations/{conv}/hide"),
+            &v1::HideMessagesRequest {
+                message_ids: ids.to_vec(),
+            },
+        )
+        .await
+    }
+
+    pub async fn typing(&self, conv: &str) -> ApiResult<v1::Empty> {
+        self.bare(Method::POST, &format!("/v1/conversations/{conv}/typing"))
+            .await
+    }
+
+    pub async fn conversation_settings(
+        &self,
+        conv: &str,
+        muted_until_ms: Option<i64>,
+        pinned: Option<bool>,
+    ) -> ApiResult<v1::Conversation> {
+        self.send(
+            Method::PUT,
+            &format!("/v1/conversations/{conv}/settings"),
+            &v1::ConversationSettings {
+                muted_until_ms,
+                pinned,
+            },
+        )
+        .await
+    }
+
+    pub async fn saved(&self) -> ApiResult<v1::Conversation> {
+        self.bare(Method::POST, "/v1/conversations/saved").await
+    }
+
+    // ---- Phase 4: search and media ----
+
+    pub async fn search(&self, q: &SearchQuery) -> ApiResult<v1::SearchResult> {
+        let mut url = reqwest::Url::parse(&format!("{}/v1/search", self.base))
+            .map_err(|_| ApiError::Invalid("invalid server address".into()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in [
+                ("q", q.text.as_str()),
+                ("conversation", q.conversation_id.as_str()),
+                ("from", q.from_user_id.as_str()),
+                ("kind", q.kind.as_str()),
+                ("cursor", q.cursor.as_str()),
+            ] {
+                if !v.is_empty() {
+                    pairs.append_pair(k, v);
+                }
+            }
+            for (k, v) in [("after_ms", q.after_ms), ("before_ms", q.before_ms)] {
+                if v > 0 {
+                    pairs.append_pair(k, &v.to_string());
+                }
+            }
+            if q.limit > 0 {
+                pairs.append_pair("limit", &q.limit.to_string());
+            }
+        }
+        let path = format!("/v1/search?{}", url.query().unwrap_or(""));
+        self.get(&path).await
+    }
+
+    /// `kind`: media | file | voice | link; `before` = server_sequence (0 = newest).
+    pub async fn media(
+        &self,
+        conv: &str,
+        kind: &str,
+        before: i64,
+        limit: u32,
+    ) -> ApiResult<v1::MessagePage> {
+        if !matches!(kind, "media" | "file" | "voice" | "link") {
+            return Err(ApiError::Invalid("unknown media kind".into()));
+        }
+        self.get(&format!(
+            "/v1/conversations/{conv}/media?kind={kind}&before={before}&limit={limit}"
+        ))
+        .await
+    }
+
+    pub async fn link_preview(&self, link: &str) -> ApiResult<v1::LinkPreview> {
+        let mut url = reqwest::Url::parse(&format!("{}/v1/link-preview", self.base))
+            .map_err(|_| ApiError::Invalid("invalid server address".into()))?;
+        url.query_pairs_mut().append_pair("url", link);
+        self.get(&format!("/v1/link-preview?{}", url.query().unwrap_or("")))
+            .await
+    }
+
+    /// A small authenticated download (thumbnail, avatar) of at most `max` bytes, saved
+    /// atomically to `destination`.
+    async fn download_small(
+        &self,
+        path: &str,
+        destination: &std::path::Path,
+        max: usize,
+    ) -> ApiResult<std::path::PathBuf> {
+        let mut request = self.http.get(format!("{}{path}", self.base));
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(without_url(e)))?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| ApiError::Network(without_url(e)))?;
+        if !status.is_success() {
+            return Err(server_error(status, &bytes));
+        }
+        if bytes.len() > max {
+            return Err(ApiError::Network("download exceeds its limit".into()));
+        }
+        if let Some(parent) = destination.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                ApiError::Invalid(format!("cannot create the download directory: {e}"))
+            })?;
+        }
+        let temporary = destination.with_extension(format!("part-{}", uuid::Uuid::new_v4()));
+        tokio::fs::write(&temporary, &bytes)
+            .await
+            .map_err(|e| ApiError::Invalid(format!("cannot write the downloaded file: {e}")))?;
+        if let Err(e) = tokio::fs::rename(&temporary, destination).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            // Another download of the same immutable file won the race.
+            if !destination.is_file() {
+                return Err(ApiError::Invalid(format!("cannot save the file: {e}")));
+            }
+        }
+        Ok(destination.to_path_buf())
+    }
+
+    /// `GET /v1/attachments/{id}/thumbnail` (feature "thumbnails").
+    pub async fn download_thumbnail(
+        &self,
+        attachment_id: &str,
+        destination: &std::path::Path,
+    ) -> ApiResult<std::path::PathBuf> {
+        turbo_pancake_protocol::validate_id(attachment_id)
+            .map_err(|e| ApiError::Invalid(e.to_string()))?;
+        self.download_small(
+            &format!("/v1/attachments/{attachment_id}/thumbnail"),
+            destination,
+            2 * 1024 * 1024,
+        )
+        .await
+    }
+
+    // ---- Phase 5: profile and friends ----
+
+    /// `GET /v1/avatars/{hash}?size=` (feature "avatars"); `size` is 64 or 256.
+    pub async fn download_avatar(
+        &self,
+        hash: &str,
+        size: u32,
+        destination: &std::path::Path,
+    ) -> ApiResult<std::path::PathBuf> {
+        if !valid_hash(hash) {
+            return Err(ApiError::Invalid("malformed avatar hash".into()));
+        }
+        self.download_small(
+            &format!("/v1/avatars/{hash}?size={size}"),
+            destination,
+            1024 * 1024,
+        )
+        .await
+    }
+
+    /// PUTs a picture file as the body of `path` (avatars).
+    async fn put_picture<R: Message + Default>(
+        &self,
+        path: &str,
+        file: &std::path::Path,
+    ) -> ApiResult<R> {
+        let bytes = tokio::fs::read(file)
+            .await
+            .map_err(|e| ApiError::Invalid(format!("cannot read the file: {e}")))?;
+        if bytes.len() > turbo_pancake_protocol::MAX_AVATAR_BYTES {
+            return Err(ApiError::Invalid("picture exceeds 10 MiB".into()));
+        }
+        let mut req = self
+            .http
+            .put(format!("{}{path}", self.base))
+            .header("content-type", "application/octet-stream")
+            .timeout(Duration::from_secs(60))
+            .body(bytes);
+        if let Some(token) = &self.token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(without_url(e)))?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| ApiError::Network(without_url(e)))?;
+        if !status.is_success() {
+            return Err(server_error(status, &bytes));
+        }
+        R::decode(bytes).map_err(|_| ApiError::Network("malformed server answer".into()))
+    }
+
+    pub async fn set_avatar(&self, file: &std::path::Path) -> ApiResult<v1::User> {
+        self.put_picture("/v1/me/avatar", file).await
+    }
+
+    pub async fn remove_avatar(&self) -> ApiResult<v1::User> {
+        self.bare(Method::DELETE, "/v1/me/avatar").await
+    }
+
+    pub async fn set_group_avatar(
+        &self,
+        conv: &str,
+        file: &std::path::Path,
+    ) -> ApiResult<v1::Conversation> {
+        self.put_picture(&format!("/v1/conversations/{conv}/avatar"), file)
+            .await
+    }
+
+    pub async fn remove_group_avatar(&self, conv: &str) -> ApiResult<v1::Conversation> {
+        self.bare(Method::DELETE, &format!("/v1/conversations/{conv}/avatar"))
+            .await
+    }
+
+    pub async fn set_status(
+        &self,
+        presence: v1::UserPresence,
+        text: &str,
+        expires_at_ms: i64,
+    ) -> ApiResult<v1::User> {
+        self.send(
+            Method::PUT,
+            "/v1/me/status",
+            &v1::SetStatusRequest {
+                presence: presence as i32,
+                text: text.into(),
+                expires_at_ms,
+            },
+        )
+        .await
+    }
+
+    pub async fn set_about(&self, about: &str) -> ApiResult<v1::User> {
+        self.send(
+            Method::PATCH,
+            "/v1/me",
+            &v1::UpdateProfileRequest {
+                display_name: String::new(),
+                about: Some(about.into()),
+            },
+        )
+        .await
+    }
+
+    pub async fn privacy(&self) -> ApiResult<v1::PrivacySettings> {
+        self.get("/v1/me/privacy").await
+    }
+
+    pub async fn set_privacy(&self, last_seen_hidden: bool) -> ApiResult<v1::PrivacySettings> {
+        self.send(
+            Method::PUT,
+            "/v1/me/privacy",
+            &v1::PrivacySettings { last_seen_hidden },
+        )
+        .await
+    }
+
+    pub async fn friends(&self) -> ApiResult<v1::UserList> {
+        self.get("/v1/friends").await
+    }
+
+    pub async fn add_friend(&self, user_id: &str) -> ApiResult<v1::Empty> {
+        self.bare(Method::PUT, &format!("/v1/friends/{user_id}"))
+            .await
+    }
+
+    pub async fn remove_friend(&self, user_id: &str) -> ApiResult<v1::Empty> {
+        self.bare(Method::DELETE, &format!("/v1/friends/{user_id}"))
+            .await
+    }
+}
+
+/// Lowercase hex SHA-256 (avatar addresses).
+pub fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Shown when the server's certificate is not trusted (wrong or missing `--server-ca`,
