@@ -1600,6 +1600,8 @@ export component MainWindow inherits Window {
     in property <bool> chat-can-manage;
     in property <[GroupMemberRow]> group-members;
     in property <string> chat-call-label: "Позвонить";
+    // Our call belongs to the open chat (its strip is above the feed).
+    in property <bool> call-here;
     in property <string> active-call-title;
     in property <string> incoming-title;
     in property <bool> has-participation;
@@ -1848,6 +1850,7 @@ export component MainWindow inherits Window {
             conversations: root.conversations;
             current: root.current-conversation;
             voice-selected: root.voice-selected;
+            call-here: root.signed-in && root.call-here;
             find-error: root.find-error;
             update-available: root.update-available;
             in-call: root.signed-in ? root.active-call-title != "" : root.in-room;
