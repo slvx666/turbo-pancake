@@ -34,7 +34,13 @@ Last session: 2026-11-29 (final verification of 1.0.0: regression 13/13 PASS, pr
 * Release 1.0.0 built locally from 8844b58 for the owner's existing server (address and private
   CA baked in, not committed): installer 15.2 MiB, 10 checksums match. The deployed server still
   reports 0.1.4; updating it to 1.0.0 (attachments migration) is the server owner's step with
-  `docs/SERVER_FRIEND_GUIDE.md`. No GitHub release published yet; PR #1 not merged.
+  `docs/SERVER_FRIEND_GUIDE.md`.
+* Owner approved: PR #1 merged into `main` (50ed402, CI 46201212636 on b3acdde: Windows + audit
+  green). GitHub release **v1.0.0** published from `main`: generic installer (no default server,
+  no private CA, checked), `turbo-pancake-server-1.0.0.tar.gz` (install-server.sh + src.tar.gz of
+  b3acdde, same tree as the merge) and `SHA256SUMS`. Not signed (Authenticode, update key: owner).
+* Next: fix the `s6-trial.ps1 -CallCycles` end-of-trial expectation for receivers that stay in a
+  group call and record the resource soak; server owner updates the deployed server to 1.0.0.
 
 ## Session log 2026-11-28 — dependency security and release verification (owner request)
 
