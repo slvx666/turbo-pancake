@@ -18,6 +18,16 @@ export struct ShareRow {
     preview-ssrc: int,
 }
 
+// One emoji's reactions under a bubble (2.x phase 2).
+export struct ReactionChip {
+    emoji: string,
+    count: int,
+    // This user is among them (a click takes it back).
+    mine: bool,
+    // "Борис, Вера" (who reacted).
+    names: string,
+}
+
 export struct MessageRow {
     key: string,
     author: string,
@@ -69,6 +79,14 @@ export struct MessageRow {
     // Emoji-only messages: a colour picture of the emoji where the system draws one.
     emoji-image: image,
     has-emoji-image: bool,
+    // 2.x phases 2 and 4: reactions, "Переслано от …", pinned, a mention of this user,
+    // "Прочитали: …" (own messages), several files (album, the first is shown).
+    reactions: [ReactionChip],
+    forwarded: string,
+    pinned: bool,
+    mention: bool,
+    read-by: string,
+    more-files: int,
 }
 
 // The sticker panel.

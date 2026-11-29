@@ -77,6 +77,11 @@ pub struct ConversationRowData {
     pub draft: String,
     /// Unanswered calls to this user since the last read.
     pub missed: i32,
+    /// 2.x: "печатает…" ("" = nobody), muted, unread mentions, pinned by this user.
+    pub typing: String,
+    pub muted: bool,
+    pub mentions: i32,
+    pub pinned: bool,
 }
 
 /// Does the conversation match the sidebar search ("" matches everything)? Case- and
@@ -128,9 +133,77 @@ pub fn conversation_rows(
                     .take(80)
                     .collect(),
                 missed: c.missed_calls.min(i64::from(i32::MAX)) as i32,
+                typing: typing_text(&c.typing, group),
+                muted: c.muted,
+                mentions: c.unread_mentions.min(i64::from(i32::MAX)) as i32,
+                pinned: c.pinned_at_ms > 0,
             }
         })
         .collect()
+}
+
+/// "печатает…" in a direct chat; in a group "Вера печатает…", "Вера и Борис печатают…",
+/// "3 человека печатают…". "" when nobody types.
+pub fn typing_text(names: &[String], group: bool) -> String {
+    match names {
+        [] => String::new(),
+        [_] if !group => "печатает…".into(),
+        [a] => format!("{a} печатает…"),
+        [a, b] => format!("{a} и {b} печатают…"),
+        more => format!("{} человека печатают…", more.len()),
+    }
+}
+
+/// "был(а) в сети только что / 5 мин назад / сегодня в 14:05 / вчера в 21:30 /
+/// 12 ноября 2026 в 09:00" (the gender is unknown, like the service lines).
+pub fn last_seen_text(ms: i64, utc_offset_s: i32, now_ms: i64) -> String {
+    let ago = now_ms - ms;
+    if ago < 60_000 {
+        return "был(а) в сети только что".into();
+    }
+    if ago < 3_600_000 {
+        return format!("был(а) в сети {} мин назад", ago / 60_000);
+    }
+    format!(
+        "был(а) в сети {} в {}",
+        day_label(ms, utc_offset_s, now_ms).to_lowercase(),
+        clock(ms, utc_offset_s)
+    )
+}
+
+/// The header line under the name of a direct chat (2.x): "@bob · в сети · в отпуске" /
+/// "@bob · не беспокоить" / "@bob · был(а) в сети …". "" keeps the default line (group
+/// member count). Typing is shown in the list and above the composer, as in the mockup.
+pub fn status_line(c: &ConversationView, online: bool, utc_offset_s: i32, now_ms: i64) -> String {
+    let group = c.kind == turbo_pancake_protocol::v1::ConversationKind::Group;
+    if group || c.peer_username.is_empty() {
+        return String::new();
+    }
+    let presence = if online {
+        if c.peer_presence == turbo_pancake_protocol::v1::UserPresence::Dnd as i32 {
+            "не беспокоить".to_owned()
+        } else {
+            "в сети".to_owned()
+        }
+    } else if c.peer_last_seen_ms > 0 {
+        last_seen_text(c.peer_last_seen_ms, utc_offset_s, now_ms)
+    } else {
+        "не в сети".to_owned()
+    };
+    let mut line = format!("@{} · {presence}", c.peer_username);
+    if !c.peer_status_text.is_empty() {
+        line.push_str(" · ");
+        line.push_str(&c.peer_status_text);
+    }
+    line
+}
+
+/// "Борис печатает…" above the composer ("" when nobody types).
+pub fn typing_line(c: &ConversationView) -> String {
+    match c.typing.as_slice() {
+        [] => String::new(),
+        names => typing_text(names, true),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,6 +251,18 @@ pub struct MessageRowData {
     pub link: String,
     /// A sticker id from the app's pack ("" = none): drawn as a picture, no bubble.
     pub sticker: String,
+    // ---- 2.x ----
+    /// (emoji, count, mine, "Борис, Вера").
+    pub reactions: Vec<(String, i32, bool, String)>,
+    /// "Переслано от Веры" ("" = not a forward).
+    pub forwarded: String,
+    pub pinned: bool,
+    /// Mentions this user (accent edge on the bubble).
+    pub mention: bool,
+    /// Own messages: "Прочитали: Борис, Вера" ("" = nobody yet or not own).
+    pub read_by: String,
+    /// Further files of an album (the first is shown).
+    pub more_files: i32,
 }
 
 /// Messages from one author within this window are shown without a new header.
@@ -330,6 +415,31 @@ pub fn message_rows_since(
             } else {
                 first_link(&m.body)
             },
+            reactions: m
+                .reactions
+                .iter()
+                .map(|r| {
+                    (
+                        r.emoji.clone(),
+                        r.count.min(i32::MAX as usize) as i32,
+                        r.mine,
+                        r.names.join(", "),
+                    )
+                })
+                .collect(),
+            forwarded: m
+                .forwarded_from
+                .as_ref()
+                .map(|f| format!("Переслано от: {}", f.display_name))
+                .unwrap_or_default(),
+            pinned: m.pinned,
+            mention: m.mentions_me,
+            read_by: if m.read_by.is_empty() {
+                String::new()
+            } else {
+                format!("Прочитали: {}", m.read_by.join(", "))
+            },
+            more_files: m.attachments.len().saturating_sub(1).min(9) as i32,
         });
     }
     out
@@ -607,6 +717,21 @@ pub fn features_text(features: &[String]) -> String {
     if has("clear_history") {
         can.push("очистка истории");
     }
+    if has("reactions") {
+        can.push("реакции и закрепы");
+    }
+    if has("search") {
+        can.push("поиск");
+    }
+    if has("albums") {
+        can.push("альбомы и голосовые");
+    }
+    if has("avatars") {
+        can.push("аватарки и статусы");
+    }
+    if has("friends") {
+        can.push("друзья");
+    }
     if can.is_empty() {
         "Старый сервер: новые возможности появятся после его обновления.".to_owned()
     } else {
@@ -849,6 +974,85 @@ mod tests {
         assert_eq!(rows[5].ticks, 0);
         assert!(!rows[5].grouped, "service lines stand alone");
         assert!(message_rows(&list, 0, 0).iter().all(|r| !r.new_divider));
+    }
+
+    #[test]
+    fn typing_status_and_extras_of_2x() {
+        let names = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(typing_text(&[], false), "");
+        assert_eq!(typing_text(&names(&["Вера"]), false), "печатает…");
+        assert_eq!(typing_text(&names(&["Вера"]), true), "Вера печатает…");
+        assert_eq!(
+            typing_text(&names(&["Вера", "Борис"]), true),
+            "Вера и Борис печатают…"
+        );
+        assert_eq!(
+            typing_text(&names(&["a", "b", "c"]), true),
+            "3 человека печатают…"
+        );
+        let now = 86_400_000 * 20_000 + 12 * 3_600_000;
+        assert_eq!(
+            last_seen_text(now - 30_000, 0, now),
+            "был(а) в сети только что"
+        );
+        assert_eq!(
+            last_seen_text(now - 5 * 60_000, 0, now),
+            "был(а) в сети 5 мин назад"
+        );
+        assert_eq!(
+            last_seen_text(now - 2 * 3_600_000, 0, now),
+            "был(а) в сети сегодня в 10:00"
+        );
+        assert_eq!(
+            last_seen_text(now - 24 * 3_600_000, 0, now),
+            "был(а) в сети вчера в 12:00"
+        );
+        let mut c = ConversationView {
+            peer_username: "bob".into(),
+            ..Default::default()
+        };
+        assert_eq!(status_line(&c, true, 0, now), "@bob · в сети");
+        c.peer_presence = turbo_pancake_protocol::v1::UserPresence::Dnd as i32;
+        c.peer_status_text = "в отпуске".into();
+        assert_eq!(
+            status_line(&c, true, 0, now),
+            "@bob · не беспокоить · в отпуске"
+        );
+        c.peer_last_seen_ms = now - 120_000;
+        assert_eq!(
+            status_line(&c, false, 0, now),
+            "@bob · был(а) в сети 2 мин назад · в отпуске"
+        );
+        c.typing = names(&["Борис"]);
+        assert!(
+            status_line(&c, true, 0, now).starts_with("@bob"),
+            "typing is not in the header"
+        );
+        assert_eq!(typing_line(&c), "Борис печатает…");
+
+        let mut m = msg("a", "me", 0, MessageState::Read);
+        m.reactions = vec![turbo_pancake_messenger_client::ReactionView {
+            emoji: "👍".into(),
+            count: 2,
+            mine: true,
+            names: names(&["Я", "Борис"]),
+        }];
+        m.forwarded_from = Some(turbo_pancake_protocol::v1::ForwardInfo {
+            user_id: "v".into(),
+            display_name: "Вера".into(),
+        });
+        m.pinned = true;
+        m.read_by = names(&["Борис", "Вера"]);
+        m.attachments = vec![Default::default(), Default::default(), Default::default()];
+        let row = &message_rows(&[m], 0, 0)[0];
+        assert_eq!(
+            row.reactions,
+            vec![("👍".into(), 2, true, "Я, Борис".into())]
+        );
+        assert_eq!(row.forwarded, "Переслано от: Вера");
+        assert!(row.pinned);
+        assert_eq!(row.read_by, "Прочитали: Борис, Вера");
+        assert_eq!(row.more_files, 2);
     }
 
     #[test]

@@ -502,6 +502,7 @@ async fn run(
                     reply_to_id: String::new(),
                     attachment_id: String::new(),
                     sticker: String::new(),
+                    ..Default::default()
                 };
                 let (http, token, path) = (
                     &http,
@@ -583,6 +584,7 @@ async fn run(
             reply_to_id: String::new(),
             attachment_id: String::new(),
             sticker: String::new(),
+            ..Default::default()
         };
         let t0 = Instant::now();
         let msg: v1::ChatMessage = http
@@ -833,6 +835,7 @@ async fn sender(
             reply_to_id: String::new(),
             attachment_id: String::new(),
             sticker: String::new(),
+            ..Default::default()
         };
         let body = req.encode_to_vec();
         let started = Instant::now();
@@ -923,6 +926,7 @@ async fn churn(
                 reply_to_id: String::new(),
                 attachment_id: String::new(),
                 sticker: String::new(),
+                ..Default::default()
             };
             let (st, _) = http
                 .raw(

@@ -195,6 +195,10 @@ export component RightPanel inherits Rectangle {
     in property <bool> members-manage;
     in property <bool> can-leave;
     in property <bool> blocked-by-me;
+    // 2.x: this chat is muted (the server has "chat_settings").
+    in property <bool> muted;
+    in property <bool> mute-available;
+    callback toggle-mute;
     in property <[MediaItem]> media;
     in property <[MediaItem]> files;
     in property <[MediaItem]> links;
@@ -408,6 +412,11 @@ export component RightPanel inherits Rectangle {
             padding-right: 16px;
             spacing: 4px;
             Rectangle { height: 1px; background: Theme.separator; }
+            if root.mute-available: PanelAction {
+                text: root.muted ? "Включить звук" : "Без звука";
+                icon: root.muted ? Icons.bell : Icons.bell-off;
+                clicked => { root.toggle-mute(); }
+            }
             PanelAction {
                 text: root.blocked-by-me ? "Разблокировать" : "Заблокировать";
                 icon: Icons.ban;

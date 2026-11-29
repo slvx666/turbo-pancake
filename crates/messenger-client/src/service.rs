@@ -211,6 +211,10 @@ pub enum Command {
         message_id: String,
         conversation_ids: Vec<String>,
     },
+    /// Forwards one message to "Saved messages" (created on first use).
+    ForwardToSaved {
+        message_id: String,
+    },
     // ---- 2.x phase 4: search and media ----
     /// Up to 10 files as one message (album).
     SendFiles {
@@ -1119,6 +1123,15 @@ impl Worker {
                     engine.queue_forward(conv, &message_id)?;
                     ch.merge(conv_changed(conv));
                 }
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
+            }
+            Command::ForwardToSaved { message_id } => {
+                let (saved, c) = engine.open_saved().await?;
+                ch.merge(c);
+                engine.queue_forward(&saved, &message_id)?;
+                ch.merge(conv_changed(&saved));
                 if flush {
                     ch.merge(engine.flush_pending().await?);
                 }

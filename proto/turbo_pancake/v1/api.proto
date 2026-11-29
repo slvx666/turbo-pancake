@@ -394,7 +394,8 @@ enum ServiceCode {
   SERVICE_CODE_CALL_DECLINED = 8;
   // The author pinned `message_id`; `text` = the start of its text (feature "pins").
   SERVICE_CODE_MESSAGE_PINNED = 9;
-  // The author changed (or removed, `text` = "") the group avatar (feature "avatars").
+  // The author changed or removed the group avatar (feature "avatars"): `text` is the
+  // hash of the new avatar (`GET /v1/avatars/{hash}`), "" when it was removed.
   SERVICE_CODE_GROUP_AVATAR = 10;
 }
 

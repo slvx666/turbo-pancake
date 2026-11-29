@@ -1209,7 +1209,7 @@ impl Engine {
             };
             let unread = unread_msgs().count() as i64;
             let unread_mentions = unread_msgs()
-                .filter(|m| m.mention_all || m.mentions.iter().any(|u| *u == self.me.user_id))
+                .filter(|m| m.mention_all || m.mentions.contains(&self.me.user_id))
                 .count() as i64;
             let now = now_ms();
             let typing: Vec<String> = members
@@ -1362,7 +1362,7 @@ impl Engine {
                 .map(|r| ReactionView {
                     emoji: r.emoji.clone(),
                     count: r.user_ids.len(),
-                    mine: r.user_ids.iter().any(|u| *u == self.me.user_id),
+                    mine: r.user_ids.contains(&self.me.user_id),
                     names: r.user_ids.iter().map(|u| name(u)).collect(),
                 })
                 .collect()
@@ -1418,8 +1418,7 @@ impl Engine {
                 forwarded_from: m.forwarded_from.clone(),
                 reactions: reactions(&m),
                 pinned: m.pinned_at_ms > 0,
-                mentions_me: !mine
-                    && (m.mention_all || m.mentions.iter().any(|u| *u == self.me.user_id)),
+                mentions_me: !mine && (m.mention_all || m.mentions.contains(&self.me.user_id)),
                 read_by,
             };
             if let Some(e) = &v.service {

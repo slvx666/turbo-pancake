@@ -19,7 +19,7 @@ Status legend: **implemented** (code + tests exist), **planned** (stage in brack
 | POST | `/v1/auth/login` | implemented (S5) | `LoginRequest` → `AuthResponse`; `401` for unknown user *and* wrong password (same body, same cost) |
 | POST | `/v1/auth/refresh` | implemented (S5) | → `AuthResponse` with a new token; the old token stops working |
 | POST | `/v1/auth/logout` | implemented (S5) | → `Empty`; revokes this session, its WebSocket gets `SessionRevoked` and closes |
-| GET / PATCH | `/v1/me` | implemented (S5) | → `User`; PATCH `UpdateProfileRequest{display_name}` |
+| GET / PATCH | `/v1/me` | implemented (S5) | → `User`; PATCH `UpdateProfileRequest{display_name, about?}` (an empty name keeps the old one; `about` since 2.x) |
 | POST | `/v1/me/password` | implemented (S5) | `ChangePasswordRequest` → `AuthResponse` (this session, new token); every other session revoked; `403` wrong current password |
 | GET | `/v1/sessions` | implemented (S5) | → `SessionList` (active sessions, `current` marks the caller) |
 | DELETE | `/v1/sessions/{id}` | implemented (S5) | → `Empty`; `404` not the caller's |
@@ -38,6 +38,24 @@ Status legend: **implemented** (code + tests exist), **planned** (stage in brack
 | POST | `/v1/conversations/{id}/members` | implemented (S6) | groups (see "Group conversations") |
 | POST | `/v1/conversations/{id}/leave` | implemented (2.x) | `Empty` → `Empty`; groups only, the caller leaves |
 | POST | `/v1/conversations/{id}/clear` | implemented (2.x) | `ClearHistoryRequest{hide}` → `Empty`; history boundary for the caller only |
+| POST | `/v1/conversations/{id}/messages/{message_id}/reactions` | implemented (2.x) | `ReactRequest{emoji, remove}` → `ChatMessage` (feature `reactions`) |
+| POST | `/v1/conversations/{id}/messages/{message_id}/pin` | implemented (2.x) | `PinRequest{pinned}` → `ChatMessage`; any member (feature `pins`) |
+| GET | `/v1/conversations/{id}/pins` | implemented (2.x) | → `MessagePage`, newest pin first (≤ 100) |
+| POST | `/v1/conversations/{id}/hide` | implemented (2.x) | `HideMessagesRequest{message_ids}` (1..=100) → `Empty`: "delete for me" (feature `hide_messages`) |
+| POST | `/v1/conversations/{id}/typing` | implemented (2.x) | `Empty` → `Empty`; event only, ≤ 1 per 4 s and member (feature `typing`) |
+| PUT | `/v1/conversations/{id}/settings` | implemented (2.x) | `ConversationSettings{muted_until_ms?, pinned?}` → `Conversation` (feature `chat_settings`) |
+| POST | `/v1/conversations/saved` | implemented (2.x) | `Empty` → `Conversation`: the caller's "Saved messages", created once (feature `saved_messages`) |
+| GET | `/v1/conversations/{id}/media?kind=&before=&limit=` | implemented (2.x) | → `MessagePage`, kind `media` / `file` / `voice` / `link`, newest first (feature `media_lists`) |
+| GET | `/v1/search?q=&conversation=&from=&kind=&after_ms=&before_ms=&cursor=&limit=` | implemented (2.x) | → `SearchResult{messages, next_cursor}`, newest first (≤ 50; feature `search`) |
+| GET | `/v1/attachments/{id}/thumbnail` | implemented (2.x) | JPEG ≤ 320 px for pictures with `Attachment.thumbnail` (feature `thumbnails`) |
+| GET | `/v1/link-preview?url=` | implemented (2.x) | → `LinkPreview`; `404` none / not fetchable, `503` switched off (feature `link_previews`) |
+| PUT / DELETE | `/v1/me/avatar` | implemented (2.x) | raw picture (PNG/JPEG/GIF/WebP ≤ 10 MiB) → `User`; DELETE → `User` (feature `avatars`) |
+| PUT / DELETE | `/v1/conversations/{id}/avatar` | implemented (2.x) | the same for a group, any member → `Conversation`; writes a `GROUP_AVATAR` line |
+| GET | `/v1/avatars/{hash}?size=64\|256` | implemented (2.x) | JPEG, signed-in users, immutable (cache by hash) |
+| PUT | `/v1/me/status` | implemented (2.x) | `SetStatusRequest{presence, text, expires_at_ms}` → `User` (feature `statuses`) |
+| GET / PUT | `/v1/me/privacy` | implemented (2.x) | `PrivacySettings{last_seen_hidden}` (feature `last_seen`) |
+| GET | `/v1/friends` | implemented (2.x) | → `UserList` (feature `friends`) |
+| PUT / DELETE | `/v1/friends/{user_id}` | implemented (2.x) | → `Empty`, idempotent |
 | POST | `/v1/calls`, `/v1/calls/{id}/join`, `/v1/calls/{id}/leave` | planned (S1/S2/S6) | |
 | GET | `/v1/update/manifest` | implemented (S7) | signed envelope `{"key_id","manifest":base64,"signature":base64}` (JSON, ≤ 64 KiB, `no-cache`); `404` none published; no authentication (ADR 0016) |
 | GET | `/v1/update/files/{version}/{*path}` | implemented (S7) | release file, `application/octet-stream` with `Content-Length`; `404` for paths outside the rules (`x.y.z`, `[A-Za-z0-9._-]` segments); `503` + `Retry-After` above 8 concurrent downloads |
@@ -210,6 +228,75 @@ carries only the id (`SendMessageRequest.sticker` = 5, `ChatMessage.sticker` = 1
 `[a-z0-9_]{1,32}`, the body must be empty). The server stores the id, writes `[стикер]`
 as the body for older clients and refuses to edit a sticker (403); deleting clears it.
 A client without that sticker in its pack shows a placeholder.
+
+### Messaging, search, media and profile (2.x, FEATURES_PLAN phases 2, 4, 5)
+
+One PostgreSQL migration (`0005`) adds all three phases; every field and endpoint is an
+addition, field numbers are pinned by `crates/protocol/tests/contract.rs`, and a client
+uses a function only when `/v1/version` lists its feature: `reactions`, `typing`,
+`mentions`, `pins`, `forward`, `chat_settings`, `hide_messages`, `saved_messages`,
+`search`, `media_lists`, `avatars`, `statuses`, `last_seen`, `about`, `friends`; with
+file storage also `albums`, `thumbnails`, `voice_messages`; `link_previews` unless the
+administrator switched previews off (`--no-link-previews`).
+
+**Changes of a message** (reaction, pin, "delete for me") move its `change_seq` under the
+conversation lock, like an edit: devices get `message_edited` live and the change feed
+serves the newest state, so offline catch-up needs nothing new. `ChatMessage` fields
+16–23: `attachments` (album, the first is also field 13), `forwarded_from`
+(`ForwardInfo{user_id, display_name}`), `reactions` (`Reaction{emoji, user_ids}` in order
+of first use; ≤ 3 emoji per member, ≤ 20 per message), `pinned_at_ms` / `pinned_by`,
+`mentions` / `mention_all`, `hidden`.
+
+* **Mentions**: the server finds `@username` of current members and `@все` / `@всем` /
+  `@all` / `@everyone` in the text (`turbo_pancake_protocol::mentions`, shared with the
+  clients; e-mail addresses do not count) and counts unread ones per member
+  (`Conversation.unread_mentions`, field 11).
+* **Pins**: any member; pinning writes a `MESSAGE_PINNED` line (`text` = the start of the
+  message, `message_id` = the message).
+* **Forward**: `SendMessageRequest.forward_from_id` (field 7) with nothing else but the
+  nonce; the copy carries the original author (a forward of a forward keeps it) and links
+  the same files: nothing is uploaded again, a member of the target conversation may
+  download them. The source must be readable by the caller.
+* **Delete for me**: the message stays for the others; the caller's devices get it as a
+  tombstone (`deleted` and `hidden`, no content) and drop it; history, search and pins
+  leave it out for the caller. Only the caller's devices get the event.
+* **Typing**: `TypingChanged` (server envelope field 36) to the other members, nothing is
+  stored; at most one per 4 s and member; clients show it for 6 s or until the member's
+  next message.
+* **Chat settings**: `muted_until_ms` (-1 = for ever, 0 = not muted) and `pinned_at_ms`
+  (Conversation fields 12, 13) are the caller's own and reach all their devices through
+  `ConversationUpdated`.
+* **Saved messages**: a conversation of one member (`Conversation.saved`, field 14);
+  older clients see a one-member group.
+
+**Search**: the generated `messages.search` column (Russian stemming + exact words, GIN)
+over `messages.search_text`, the body lower-cased by the server (Unicode rules of the
+server, so a database created with the C locale still finds Cyrillic). A query matches
+as Russian words or as word prefixes ("прив" finds "привет"); only messages the caller
+may read are searched (membership, history boundary, not deleted, not hidden). Paging
+by `next_cursor`. Clients search their SQLite cache (FTS5, word prefixes) when the
+server cannot be asked.
+
+**Files**: up to 10 uploads per message (`SendMessageRequest.attachment_ids`, field 6).
+Pictures get their size, a JPEG thumbnail (≤ 320 px) and a tiny blurred preview
+(`Attachment` fields 7–10) at upload. Voice messages: upload with `voice=1`,
+`duration_ms` and `waveform` (hex, ≤ 100 bars 0..=255); the body must be Ogg.
+
+**Link previews**: fetched by the server only for `http`/`https` without user names,
+only to public addresses (checked for every address the name resolves to and for every
+redirect, ≤ 3), ≤ 1 MiB, 3 s in total; the answer (also a failure) is cached; the
+administrator can switch previews off.
+
+**Profile**: avatars are cropped to the centre square and stored as 64 and 256 px JPEG,
+addressed by the SHA-256 of the large one (`User.avatar`, field 5; group:
+`Conversation.avatar`, field 15); clients cache them by hash. A changed group avatar
+writes a `GROUP_AVATAR` line whose `text` is the new hash ("" = removed). Presence:
+`User` fields 6–9 and `PresenceChanged` fields 3–6 — DND is shown to others, INVISIBLE
+only to the user (others see offline); the status text expires at
+`status_expires_at_ms`; `last_seen_at_ms` unless the user hid it
+(`PrivacySettings.last_seen_hidden`). "About me" (≤ 190 characters, `User.about`) via
+`PATCH /v1/me`. Friends = direct-chat partners plus people added by id, minus removed
+ones and blocks either way; presence only between people who see each other.
 
 ### Rooms and relay
 

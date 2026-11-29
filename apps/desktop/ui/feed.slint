@@ -27,6 +27,14 @@ component Meta inherits HorizontalLayout {
     in property <color> tint;
     spacing: 3px;
     alignment: end;
+    if root.msg.pinned: Icon {
+        y: (parent.height - self.height) / 2;
+        icon: Icons.pin;
+        size: 12px;
+        tint: root.tint;
+        accessible-role: text;
+        accessible-label: "закреплено";
+    }
     if root.msg.edited && !root.msg.deleted: Text {
         text: "изменено";
         color: root.tint;
@@ -110,6 +118,13 @@ export component MessageBubble inherits Rectangle {
     callback call-back;
     // The quoted message inside the bubble was clicked.
     callback jump-to-reply;
+    // 2.x: put / take back a reaction (emoji, take back), pin, delete for me, forward
+    // to "Saved messages".
+    callback react(string, bool);
+    callback pin(bool);
+    callback hide;
+    callback forward-saved;
+    in property <bool> extras;
     // Briefly marked after a jump to it.
     in property <bool> highlighted;
     // Animated stickers play only while this is set (window shown).
@@ -333,8 +348,8 @@ export component MessageBubble inherits Rectangle {
                 background: root.msg.failed ? Theme.danger-soft
                     : root.msg.mine ? (touch.has-hover ? Theme.bubble-mine-hover : Theme.bubble-mine)
                     : (touch.has-hover ? Theme.bubble-other-hover : Theme.bubble-other);
-                border-width: root.msg.mine || Theme.dark ? 0px : 1px;
-                border-color: Theme.border;
+                border-width: root.msg.mention ? 1px : root.msg.mine || Theme.dark ? 0px : 1px;
+                border-color: root.msg.mention ? Theme.accent : Theme.border;
                 animate background { duration: 80ms; }
                 ContextMenuArea {
                     touch := TouchArea {
@@ -370,6 +385,26 @@ export component MessageBubble inherits Rectangle {
                             title: "Убрать";
                             activated => { root.discard(); }
                         }
+                        if root.extras && root.msg.read-by != "": MenuItem {
+                            title: root.msg.read-by;
+                            enabled: false;
+                        }
+                        if root.extras && !root.msg.deleted && !root.msg.failed && !root.busy: MenuItem {
+                            title: "Реакция 👍";
+                            activated => { root.react("👍", false); }
+                        }
+                        if root.extras && !root.msg.deleted && !root.msg.failed && !root.busy: MenuItem {
+                            title: root.msg.pinned ? "Открепить" : "Закрепить";
+                            activated => { root.pin(!root.msg.pinned); }
+                        }
+                        if root.extras && !root.msg.deleted && !root.msg.failed && !root.busy: MenuItem {
+                            title: "Переслать в «Избранное»";
+                            activated => { root.forward-saved(); }
+                        }
+                        if root.extras && !root.msg.failed && !root.busy: MenuItem {
+                            title: "Удалить у меня";
+                            activated => { root.hide(); }
+                        }
                         if root.msg.mine && !root.msg.deleted && !root.msg.failed && !root.busy: MenuItem {
                             title: "Удалить у всех";
                             activated => { root.delete(); }
@@ -388,6 +423,13 @@ export component MessageBubble inherits Rectangle {
                         color: Theme.name-color(root.msg.avatar);
                         font-size: 13px;
                         font-weight: 700;
+                        overflow: elide;
+                    }
+                    if root.msg.forwarded != "" && !root.msg.deleted: Text {
+                        text: root.msg.forwarded;
+                        color: Theme.accent-text;
+                        font-size: 12px;
+                        font-italic: true;
                         overflow: elide;
                     }
                     // The reply inside the bubble: a coloured bar, the name and the text.
@@ -494,6 +536,11 @@ export component MessageBubble inherits Rectangle {
                             }
                         }
                     }
+                    if root.msg.more-files > 0 && !root.msg.deleted: Text {
+                        text: "и ещё файлов: " + root.msg.more-files;
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                    }
                     if !root.msg.deleted && root.msg.body != "": Text {
                         text: root.msg.body;
                         wrap: word-wrap;
@@ -542,6 +589,36 @@ export component MessageBubble inherits Rectangle {
             if !root.msg.mine: ReplySlot {
                 shown: hover.has-hover && root.quick-reply;
                 clicked => { root.reply(); }
+            }
+        }
+        // Reactions: "👍 2" chips under the bubble, a click puts or takes back one.
+        if !root.msg.service && root.msg.reactions.length > 0: HorizontalLayout {
+            alignment: root.msg.mine ? end : start;
+            padding-top: 2px;
+            padding-left: root.others-avatar ? 52px : 12px;
+            padding-right: root.msg.mine ? 52px : 16px;
+            spacing: 4px;
+            for r in root.msg.reactions: Rectangle {
+                height: 22px;
+                width: chip-text.preferred-width + 16px;
+                border-radius: 11px;
+                background: r.mine ? Theme.accent.with-alpha(0.18) : Theme.service-pill;
+                border-width: 1px;
+                border-color: r.mine ? Theme.accent : transparent;
+                accessible-role: button;
+                accessible-label: r.emoji + " " + r.count + ": " + r.names;
+                accessible-action-default => { root.react(r.emoji, r.mine); }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.react(r.emoji, r.mine); }
+                }
+                chip-text := Text {
+                    text: r.emoji + " " + r.count;
+                    color: Theme.text-strong;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
             }
         }
     }

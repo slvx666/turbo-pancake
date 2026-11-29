@@ -151,7 +151,7 @@ pub fn validate_reaction(emoji: &str) -> Result<(), ValidationError> {
             .chars()
             .all(|c| !c.is_ascii() || c == '#' || c == '*' || c.is_ascii_digit())
         && !emoji.chars().any(|c| c.is_control() || c.is_whitespace())
-        && emoji.chars().any(|c| !c.is_ascii());
+        && !emoji.is_ascii();
     if ok {
         Ok(())
     } else {
@@ -210,10 +210,8 @@ pub fn mentions(body: &str) -> Mentions {
         let word: String = chars[i + 1..j].iter().collect::<String>().to_lowercase();
         match word.as_str() {
             "все" | "всем" | "all" | "everyone" => out.all = true,
-            w if validate_username(w).is_ok() || RESERVED_USERNAMES.contains(&w) => {
-                if validate_username(w).is_ok() && !out.usernames.iter().any(|u| u == w) {
-                    out.usernames.push(w.to_owned());
-                }
+            w if validate_username(w).is_ok() && !out.usernames.iter().any(|u| u == w) => {
+                out.usernames.push(w.to_owned());
             }
             _ => {}
         }
@@ -596,7 +594,7 @@ mod tests {
         let m = mentions("@Bob, глянь; @все сюда. mail@host.ru @vera_s @bob");
         assert_eq!(m.usernames, vec!["bob", "vera_s"]);
         assert!(m.all);
-        assert_eq!(mentions("@ALL").all, true);
+        assert!(mentions("@ALL").all);
         assert_eq!(mentions("@allan").usernames, vec!["allan"]);
         assert!(!mentions("@allan").all);
         assert!(mentions("x@bob").usernames.is_empty());

@@ -84,6 +84,8 @@ enum Scene {
     Attachment,
     NewGroup,
     Narrow,
+    // 2.x phases 2, 4, 5: the minimal interface of the new functions.
+    Messaging2x,
 }
 
 impl Scene {
@@ -110,6 +112,7 @@ impl Scene {
             Scene::Attachment => "attachment-preview",
             Scene::NewGroup => "new-group",
             Scene::Narrow => "narrow-column",
+            Scene::Messaging2x => "messaging-2x",
         }
     }
 }
@@ -449,6 +452,22 @@ fn rows(list: &[MessageView]) -> ModelRc<MessageRow> {
                 reply_key: r.reply_key.into(),
                 has_emoji_image: false,
                 emoji_image: Image::default(),
+                reactions: ModelRc::new(VecModel::from(
+                    r.reactions
+                        .into_iter()
+                        .map(|(emoji, count, mine, names)| ReactionChip {
+                            emoji: emoji.into(),
+                            count,
+                            mine,
+                            names: names.into(),
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+                forwarded: r.forwarded.into(),
+                pinned: r.pinned,
+                mention: r.mention,
+                read_by: r.read_by.into(),
+                more_files: r.more_files,
             };
             if let Some(img) = emoji {
                 row.has_emoji_image = true;
@@ -493,6 +512,7 @@ fn conversation(
         draft: "".into(),
         voice_count: 0,
         missed: 0,
+        ..Default::default()
     }
 }
 
@@ -772,6 +792,80 @@ fn fill(ui: &MainWindow, scene: Scene) {
                     })
                     .collect::<Vec<_>>(),
             )));
+        }
+        Scene::Messaging2x => {
+            ui.set_current_conversation("c-bob".into());
+            ui.set_chat_title("Борис".into());
+            ui.set_chat_username("bob".into());
+            ui.set_chat_initials("Б".into());
+            ui.set_chat_avatar(chat::avatar_index("u-bob"));
+            ui.set_chat_online(true);
+            ui.set_server_extras(true);
+            let mut list = direct_messages();
+            let reaction = |emoji: &str, names: &[&str], mine: bool| {
+                turbo_pancake_messenger_client::ReactionView {
+                    emoji: emoji.into(),
+                    count: names.len(),
+                    mine,
+                    names: names.iter().map(|n| (*n).to_owned()).collect(),
+                }
+            };
+            let mut by_key = |key: &str, f: &mut dyn FnMut(&mut MessageView)| {
+                if let Some(m) = list.iter_mut().find(|m| m.key == key) {
+                    f(m);
+                }
+            };
+            by_key("4", &mut |m| {
+                m.reactions = vec![
+                    reaction("👍", &["Алиса"], true),
+                    reaction("🔥", &["Вера", "Глеб"], false),
+                ]
+            });
+            by_key("5", &mut |m| {
+                m.reactions = vec![reaction("❤️", &["Борис"], false)]
+            });
+            by_key("6", &mut |m| {
+                m.pinned = true;
+                m.mentions_me = true;
+            });
+            by_key("7", &mut |m| {
+                m.forwarded_from = Some(turbo_pancake_protocol::v1::ForwardInfo {
+                    user_id: "u-vera".into(),
+                    display_name: "Вера Смирнова".into(),
+                })
+            });
+            by_key("9", &mut |m| m.read_by = vec!["Борис".into()]);
+            ui.set_messages(rows(&list));
+            let view = turbo_pancake_messenger_client::ConversationView {
+                peer_username: "bob".into(),
+                peer_presence: turbo_pancake_protocol::v1::UserPresence::Dnd as i32,
+                peer_status_text: "делаю звук".into(),
+                typing: vec!["Борис".into()],
+                ..Default::default()
+            };
+            ui.set_chat_status_line(chat::status_line(&view, true, 0, NOW_MS).into());
+            ui.set_chat_typing_line(chat::typing_line(&view).into());
+            ui.set_chat_muted(true);
+            ui.set_right_panel_open(true);
+            ui.set_chat_common_groups("Команда проекта".into());
+            // List: typing, muted with a mention, pinned.
+            let model = conversations();
+            let mut rows_list: Vec<ConversationRow> = (0..slint::Model::row_count(&model))
+                .filter_map(|i| slint::Model::row_data(&model, i))
+                .collect();
+            if let Some(r) = rows_list.iter_mut().find(|r| r.id == "c-bob") {
+                r.typing = "печатает…".into();
+                r.pinned = true;
+                r.muted = true;
+            }
+            if let Some(r) = rows_list.iter_mut().find(|r| r.id == "c-team") {
+                r.mentions = 1;
+                r.typing = "Вера печатает…".into();
+            }
+            if let Some(r) = rows_list.iter_mut().find(|r| r.id == "c-family") {
+                r.muted = true;
+            }
+            ui.set_conversations(ModelRc::new(VecModel::from(rows_list)));
         }
         Scene::Emoji | Scene::Attachment | Scene::NewGroup | Scene::Narrow => {
             ui.set_current_conversation("c-bob".into());
@@ -1187,6 +1281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Scene::Attachment, None),
         (Scene::NewGroup, None),
         (Scene::Narrow, None),
+        (Scene::Messaging2x, None),
     ];
     for (scene, pointer) in scenes {
         for dark in [true, false] {

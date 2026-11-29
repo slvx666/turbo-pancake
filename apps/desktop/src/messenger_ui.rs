@@ -20,7 +20,7 @@ use turbo_pancake_protocol::v1;
 
 use crate::{
     BlockedRow, ConversationRow, EmojiCell, EmojiSection, FriendPick, GroupMemberRow,
-    IncomingWindow, MainWindow, MediaItem, MessageRow, SessionRow, StickerItem,
+    IncomingWindow, MainWindow, MediaItem, MessageRow, ReactionChip, SessionRow, StickerItem,
 };
 use turbo_pancake_desktop::{emoji, emoji_render, float_window, stickers};
 
@@ -710,6 +710,81 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
             });
         }
     });
+    // 2.x (minimal interface): reactions, pins, delete for me, forward to saved, mute,
+    // typing.
+    let s = service.clone();
+    window.on_react(move |key, emoji, back| {
+        if let (Some(m), Some(conv)) = (find_message(key.as_str()), current())
+            && !m.message_id.is_empty()
+        {
+            s.send(Command::React {
+                conversation_id: conv,
+                message_id: m.message_id,
+                emoji: emoji.into(),
+                remove: back,
+            });
+        }
+    });
+    let s = service.clone();
+    window.on_pin_message(move |key, pinned| {
+        if let (Some(m), Some(conv)) = (find_message(key.as_str()), current())
+            && !m.message_id.is_empty()
+        {
+            s.send(Command::Pin {
+                conversation_id: conv,
+                message_id: m.message_id,
+                pinned,
+            });
+        }
+    });
+    let s = service.clone();
+    window.on_hide_message(move |key| {
+        if let (Some(m), Some(conv)) = (find_message(key.as_str()), current())
+            && !m.message_id.is_empty()
+        {
+            s.send(Command::Hide {
+                conversation_id: conv,
+                message_ids: vec![m.message_id],
+            });
+        }
+    });
+    let s = service.clone();
+    window.on_forward_saved(move |key| {
+        if let Some(m) = find_message(key.as_str())
+            && !m.message_id.is_empty()
+        {
+            s.send(Command::ForwardToSaved {
+                message_id: m.message_id,
+            });
+        }
+    });
+    let s = service.clone();
+    window.on_toggle_mute(move || {
+        let Some(conv) = current() else { return };
+        let muted = STATE.with_borrow(|st| {
+            st.conversations
+                .iter()
+                .find(|c| c.id == conv)
+                .is_some_and(|c| c.muted)
+        });
+        s.send(Command::ChatSettings {
+            conversation_id: conv,
+            muted_until_ms: Some(if muted {
+                0
+            } else {
+                turbo_pancake_protocol::MUTED_FOREVER
+            }),
+            pinned: None,
+        });
+    });
+    let s = service.clone();
+    window.on_typing(move || {
+        if let Some(conv) = current() {
+            s.send(Command::Typing {
+                conversation_id: conv,
+            });
+        }
+    });
     let s = service.clone();
     window.on_retry_message(move |key| {
         if let Some(m) = find_message(key.as_str())
@@ -905,6 +980,10 @@ fn show_conversations(w: &MainWindow) -> Vec<ConversationRow> {
                 draft: r.draft.into(),
                 voice_count: voice,
                 missed: r.missed,
+                typing: r.typing.into(),
+                muted: r.muted,
+                mentions: r.mentions,
+                pinned: r.pinned,
             };
             if visible {
                 shown.push(row.clone());
@@ -1007,6 +1086,22 @@ fn to_row(r: chat::MessageRowData) -> MessageRow {
         } else {
             sticker_image(&r.sticker, 160).unwrap_or_default()
         },
+        reactions: slint::ModelRc::new(slint::VecModel::from(
+            r.reactions
+                .into_iter()
+                .map(|(emoji, count, mine, names)| ReactionChip {
+                    emoji: emoji.into(),
+                    count,
+                    mine,
+                    names: names.into(),
+                })
+                .collect::<Vec<_>>(),
+        )),
+        forwarded: r.forwarded.into(),
+        pinned: r.pinned,
+        mention: r.mention,
+        read_by: r.read_by.into(),
+        more_files: r.more_files,
     }
 }
 
@@ -1250,6 +1345,10 @@ fn show_header(w: &MainWindow) {
         w.set_chat_online(c.online && STATE.with_borrow(|s| s.server_online));
         w.set_chat_can_send(c.can_send);
         w.set_chat_blocked_by_me(c.blocked_by_me);
+        let online = c.online && STATE.with_borrow(|s| s.server_online);
+        w.set_chat_status_line(chat::status_line(&c, online, local_offset_s(), now_ms()).into());
+        w.set_chat_typing_line(chat::typing_line(&c).into());
+        w.set_chat_muted(c.muted);
     }
     update_calls(w);
     show_panel(w);
@@ -1745,6 +1844,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             w.set_server_can_leave(info.has("leave_group"));
             w.set_server_can_clear(info.has("clear_history"));
             w.set_server_members_manage(info.has("member_manage"));
+            w.set_server_extras(info.has("reactions"));
             w.set_stickers_available(info.has("stickers") && !stickers::STICKERS.is_empty());
             if log {
                 println!(

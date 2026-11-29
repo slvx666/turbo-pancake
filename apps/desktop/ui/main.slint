@@ -1623,6 +1623,17 @@ export component MainWindow inherits Window {
     callback reply-to(string);
     callback edit-message(string);
     callback delete-message(string);
+    // 2.x (minimal; the full interface comes next).
+    in property <string> chat-status-line;
+    in property <string> chat-typing-line;
+    in property <bool> chat-muted;
+    in property <bool> server-extras;
+    callback toggle-mute();
+    callback typing();
+    callback react(string, string, bool);
+    callback pin-message(string, bool);
+    callback hide-message(string);
+    callback forward-saved(string);
     callback retry-message(string);
     callback discard-message(string);
     callback cancel-compose();
@@ -2040,6 +2051,16 @@ export component MainWindow inherits Window {
             reply-to(k) => { root.reply-to(k); }
             edit-message(k) => { root.edit-message(k); }
             delete-message(k) => { root.delete-message(k); }
+            status-line: root.chat-status-line;
+            typing-line: root.chat-typing-line;
+            chat-muted: root.chat-muted;
+            extras: root.server-extras;
+            toggle-mute => { root.toggle-mute(); }
+            typing => { root.typing(); }
+            react(k, e, back) => { root.react(k, e, back); }
+            pin-message(k, p) => { root.pin-message(k, p); }
+            hide-message(k) => { root.hide-message(k); }
+            forward-saved(k) => { root.forward-saved(k); }
             retry(k) => { root.retry-message(k); }
             discard(k) => { root.discard-message(k); }
             cancel-compose => { root.cancel-compose(); }
