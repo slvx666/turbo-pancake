@@ -21,7 +21,7 @@
 //!   One more message per group must then reach every member live.
 //! * **history**: the full history of each group is paged with `GET /messages`:
 //!   `server_sequence` is 1..=N without gaps or duplicates, N equals the number of
-//!   distinct accepted sends, every accepted send is at the sequence it was given and
+//!   distinct accepted sends plus the server's own service lines, every accepted send is at the sequence it was given and
 //!   every sender's sequences increase.
 //!
 //! The database pool of the server (`/v1/server-stats`) is sampled every 25 ms. Loopback
@@ -629,6 +629,9 @@ async fn run(
     for (g, members) in groups.iter().enumerate() {
         let token = &accounts[members[0]].token;
         let mut by_seq: HashMap<i64, String> = HashMap::new();
+        // Lines the server writes itself (group created, member added / removed, since
+        // migration 4) take sequence numbers too but are nobody's send.
+        let mut service = 0usize;
         let mut before = 0i64;
         loop {
             let page: v1::MessagePage = http
@@ -643,6 +646,9 @@ async fn run(
                 )
                 .await?;
             for msg in &page.messages {
+                if msg.service.is_some() {
+                    service += 1;
+                }
                 if by_seq
                     .insert(msg.server_sequence, msg.message_id.clone())
                     .is_some()
@@ -677,8 +683,9 @@ async fn run(
             }
         }
         accepted_total += accepted.len();
-        if accepted.len() != by_seq.len() {
-            history_mismatch += accepted.len().abs_diff(by_seq.len());
+        let sent_lines = by_seq.len().saturating_sub(service);
+        if accepted.len() != sent_lines {
+            history_mismatch += accepted.len().abs_diff(sent_lines);
         }
         for (seq, id) in accepted {
             match by_seq.get(&seq) {

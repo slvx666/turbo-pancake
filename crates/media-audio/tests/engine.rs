@@ -479,3 +479,49 @@ fn stereo_share_audio_plays_in_stereo_and_voice_stays_centred() {
     let (_, _, mono) = feed(false, true);
     assert!((0.1..0.2).contains(&mono), "mono downmix {mono}");
 }
+
+/// Microphone check (FEATURES_PLAN 1.5): without any peer the microphone is heard on
+/// the speaker only while the check runs, and the input gain scales what is sent.
+#[test]
+fn microphone_check_plays_the_microphone_back_and_input_gain_scales_it() {
+    let (io, state) = sim();
+    let config = EngineConfig {
+        dsp: DSP_OFF,
+        ..EngineConfig::default()
+    };
+    let (engine, _link) = AudioEngine::start(io, config).unwrap();
+    wait_for("mic level", &engine, |s| s.mic_peak > 0.25);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        state.recent_peak() < 0.01,
+        "no check: {}",
+        state.recent_peak()
+    );
+
+    engine.set_monitor(true).unwrap();
+    wait_for("monitoring", &engine, |s| s.monitoring);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.recent_peak() < 0.2 {
+        assert!(
+            Instant::now() < deadline,
+            "check peak {}",
+            state.recent_peak()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    engine.set_input_gain(0.5).unwrap();
+    wait_for("half gain", &engine, |s| {
+        s.mic_peak > 0.1 && s.mic_peak < 0.2
+    });
+
+    engine.set_monitor(false).unwrap();
+    wait_for("check off", &engine, |s| !s.monitoring);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        state.recent_peak() < 0.01,
+        "check off: {}",
+        state.recent_peak()
+    );
+    engine.stop();
+}

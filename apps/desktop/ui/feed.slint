@@ -108,6 +108,14 @@ export component MessageBubble inherits Rectangle {
     callback open-link(string);
     // A call line was clicked: call this conversation back.
     callback call-back;
+    // The quoted message inside the bubble was clicked.
+    callback jump-to-reply;
+    // Briefly marked after a jump to it.
+    in property <bool> highlighted;
+    // Animated stickers play only while this is set (window shown).
+    in property <bool> animate: true;
+    // The frame of an animated sticker for this tick (Rust keeps the clock and the frames).
+    pure callback sticker-frame(string, int) -> image;
     property <bool> busy: root.msg.ticks == 1;
     property <bool> quick-reply: !root.msg.has-sticker && !root.msg.emoji-only && !root.msg.deleted && !root.msg.failed && !root.busy && root.can-write;
     property <bool> others-avatar: root.group && !root.msg.mine;
@@ -118,6 +126,8 @@ export component MessageBubble inherits Rectangle {
             root.preview(root.msg.attachment-id);
         }
     }
+    background: root.highlighted ? Theme.accent-soft : transparent;
+    animate background { duration: 500ms; }
     hover := TouchArea {
     VerticalLayout {
         padding-top: root.msg.grouped ? 2px : 6px;
@@ -233,7 +243,14 @@ export component MessageBubble inherits Rectangle {
             }
             // A sticker: the picture without a bubble (or a placeholder in a build
             // without the pack).
-            if root.msg.has-sticker: Rectangle {
+            if root.msg.has-sticker: sticker-box := Rectangle {
+                property <int> frame-tick;
+                // 25 ticks a second only while an animated sticker is on screen.
+                Timer {
+                    interval: 40ms;
+                    running: root.msg.sticker-animated && root.animate;
+                    triggered => { sticker-box.frame-tick += 1; }
+                }
                 ContextMenuArea {
                     Menu {
                         MenuItem { title: "Ответить"; enabled: root.can-write; activated => { root.reply(); } }
@@ -246,7 +263,7 @@ export component MessageBubble inherits Rectangle {
                 VerticalLayout {
                     spacing: 2px;
                     if !root.msg.sticker-missing: Image {
-                        source: root.msg.sticker-image;
+                        source: root.msg.sticker-animated && root.animate ? root.sticker-frame(root.msg.sticker-id, sticker-box.frame-tick) : root.msg.sticker-image;
                         width: min(160px, self.source.width * 1px);
                         height: min(160px, self.source.height * 1px);
                         image-fit: contain;
@@ -286,10 +303,20 @@ export component MessageBubble inherits Rectangle {
                 }
                 VerticalLayout {
                     spacing: 0px;
-                    Text {
+                    if !root.msg.has-emoji-image: Text {
                         text: root.msg.body;
                         font-size: 40px;
                         horizontal-alignment: root.msg.mine ? right : left;
+                    }
+                    if root.msg.has-emoji-image: HorizontalLayout {
+                        alignment: root.msg.mine ? end : start;
+                        Image {
+                            source: root.msg.emoji-image;
+                            height: 48px;
+                            width: self.source.width * 48px / max(1, self.source.height);
+                            accessible-role: text;
+                            accessible-label: root.msg.body;
+                        }
                     }
                     Meta {
                         msg: root.msg;
@@ -368,6 +395,13 @@ export component MessageBubble inherits Rectangle {
                         border-radius: 6px;
                         background: root.msg.mine ? #00000014 : Theme.hover;
                         clip: true;
+                        accessible-role: button;
+                        accessible-label: "Перейти к сообщению: " + root.msg.reply-text;
+                        accessible-action-default => { root.jump-to-reply(); }
+                        TouchArea {
+                            mouse-cursor: root.msg.reply-key != "" ? pointer : default;
+                            clicked => { if root.msg.reply-key != "" { root.jump-to-reply(); } }
+                        }
                         HorizontalLayout {
                             Rectangle {
                                 width: 3px;

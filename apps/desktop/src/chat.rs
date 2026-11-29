@@ -142,6 +142,8 @@ pub struct MessageRowData {
     pub mine: bool,
     pub grouped: bool,
     pub has_reply: bool,
+    /// Id of the replied message (the jump target), "" when none.
+    pub reply_key: String,
     pub reply_author: String,
     pub reply_text: String,
     pub edited: bool,
@@ -276,6 +278,11 @@ pub fn message_rows_since(
         };
         out.push(MessageRowData {
             key: m.key.clone(),
+            reply_key: m
+                .reply
+                .as_ref()
+                .map(|r| r.message_id.clone())
+                .unwrap_or_default(),
             author: m.author_name.clone(),
             time: format_time(m.created_at_ms, utc_offset_s, now_ms),
             body: m.body.clone(),
@@ -329,6 +336,80 @@ pub fn message_rows_since(
 }
 
 /// One to three emoji and nothing else (whitespace allowed between them).
+/// A member of the right panel's list (FEATURES_PLAN 2.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelMember {
+    pub user_id: String,
+    pub name: String,
+    pub online: bool,
+    pub in_voice: bool,
+}
+
+/// The right panel's order: in voice, then online, then the rest, each by name; the
+/// first member of each block carries its title ("В ГОЛОСЕ — 2"), the others "".
+pub fn panel_members(mut list: Vec<PanelMember>) -> Vec<(PanelMember, String)> {
+    let rank = |m: &PanelMember| {
+        if m.in_voice {
+            0
+        } else if m.online {
+            1
+        } else {
+            2
+        }
+    };
+    list.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    let count = |r| list.iter().filter(|m| rank(m) == r).count();
+    let counts = [count(0), count(1), count(2)];
+    let mut last = None;
+    list.iter()
+        .map(|m| {
+            let r = rank(m);
+            let header = if last == Some(r) {
+                String::new()
+            } else {
+                let title = ["В ГОЛОСЕ", "В СЕТИ", "НЕ В СЕТИ"][r];
+                format!("{title} — {}", counts[r])
+            };
+            last = Some(r);
+            (m.clone(), header)
+        })
+        .collect()
+}
+
+/// The default name of a new group from its members' names, like Discord:
+/// "Борис, Вера, Глеб" (more than three: "Борис, Вера, Глеб и ещё 2").
+pub fn default_group_title(names: &[String]) -> String {
+    let names: Vec<&str> = names
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    match names.len() {
+        0 => "Новая группа".to_owned(),
+        1..=3 => names.join(", "),
+        n => format!("{} и ещё {}", names[..3].join(", "), n - 3),
+    }
+}
+
+/// The conversation `delta` steps away from `current` in a list of `len` (wraps around;
+/// none open: the first or the last one).
+pub fn step_index(len: usize, current: Option<usize>, delta: i32) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let len = len as i64;
+    let next = match current {
+        Some(i) => (i as i64 + i64::from(delta)).rem_euclid(len),
+        None if delta >= 0 => 0,
+        None => len - 1,
+    };
+    Some(next as usize)
+}
+
 pub fn emoji_only(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() {
@@ -585,6 +666,54 @@ pub fn error_text(e: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_panel_members_are_grouped_and_titled() {
+        let m = |name: &str, online, in_voice| PanelMember {
+            user_id: name.to_lowercase(),
+            name: name.into(),
+            online,
+            in_voice,
+        };
+        let rows = panel_members(vec![
+            m("Вера", true, false),
+            m("Глеб", false, false),
+            m("борис", true, true),
+            m("Алиса", true, true),
+            m("Дина", false, false),
+        ]);
+        let names: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(m, h)| (m.name.as_str(), h.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("Алиса", "В ГОЛОСЕ — 2"),
+                ("борис", ""),
+                ("Вера", "В СЕТИ — 1"),
+                ("Глеб", "НЕ В СЕТИ — 2"),
+                ("Дина", ""),
+            ]
+        );
+        assert!(panel_members(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn group_titles_and_conversation_steps() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(default_group_title(&n(&["Борис", "Вера"])), "Борис, Вера");
+        assert_eq!(
+            default_group_title(&n(&["Борис", "Вера", "Глеб", "Дина", "Ева"])),
+            "Борис, Вера, Глеб и ещё 2"
+        );
+        assert_eq!(default_group_title(&n(&[" "])), "Новая группа");
+        assert_eq!(step_index(3, Some(2), 1), Some(0));
+        assert_eq!(step_index(3, Some(0), -1), Some(2));
+        assert_eq!(step_index(3, None, 1), Some(0));
+        assert_eq!(step_index(3, None, -1), Some(2));
+        assert_eq!(step_index(0, None, 1), None);
+    }
     use turbo_pancake_messenger_client::ReplyView;
 
     #[test]

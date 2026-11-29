@@ -138,6 +138,9 @@ impl Core {
                     });
                 match pump {
                     Ok(pump) => {
+                        if self.input_gain != 1.0 {
+                            let _ = engine.set_input_gain(self.input_gain);
+                        }
                         self.audio = Some(Audio {
                             engine,
                             sink: link.incoming,

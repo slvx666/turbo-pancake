@@ -265,7 +265,34 @@ pub struct Alerts {
     sink: Box<dyn Sink>,
     window: AtomicIsize,
     state: Mutex<State>,
+    /// Cues the user switched off in the settings' sound list.
+    muted: Mutex<Vec<Sound>>,
 }
+
+/// The settings' list of interface sounds (FEATURES_PLAN 2.6): a title and the cues it
+/// switches together; the first cue is the one "Послушать" plays.
+pub const CUE_GROUPS: &[(&str, &[Sound])] = &[
+    ("Новое сообщение", &[Sound::Message]),
+    ("Входящий звонок", &[Sound::IncomingRing]),
+    ("Исходящий вызов", &[Sound::OutgoingRing]),
+    (
+        "Вход в звонок и выход",
+        &[Sound::CallJoin, Sound::CallLeave],
+    ),
+    (
+        "Участник вошёл или вышел",
+        &[Sound::PeerJoin, Sound::PeerLeave],
+    ),
+    ("Микрофон выключен / включён", &[Sound::Mute, Sound::Unmute]),
+    (
+        "Демонстрация экрана",
+        &[Sound::ShareStart, Sound::ShareStop],
+    ),
+    (
+        "Связь пропала / восстановлена",
+        &[Sound::Disconnected, Sound::Reconnected],
+    ),
+];
 
 impl Alerts {
     pub fn new(sink: Box<dyn Sink>, prefs: Prefs) -> Self {
@@ -287,6 +314,28 @@ impl Alerts {
                 next_tag: 1,
                 targets: VecDeque::new(),
             }),
+            muted: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Switches cues off (by [`Sound::name`]); the rest play as usual.
+    pub fn set_muted_cues(&self, names: &[String]) {
+        let list = Sound::ALL
+            .into_iter()
+            .filter(|s| names.iter().any(|n| n == s.name()))
+            .collect();
+        *self.muted.lock().unwrap_or_else(|e| e.into_inner()) = list;
+    }
+
+    /// "Послушать" in the settings: plays the cue once, even if it is switched off.
+    pub fn preview(&self, sound: Sound) {
+        if self.state().prefs.volume > 0 {
+            self.sink.perform(
+                "preview",
+                sound.name(),
+                vec![Action::Sound(sound)],
+                self.window(),
+            );
         }
     }
 
@@ -308,7 +357,16 @@ impl Alerts {
         self.window.load(Ordering::Relaxed)
     }
 
-    fn fire(&self, kind: &str, detail: &str, actions: Vec<Action>) {
+    fn fire(&self, kind: &str, detail: &str, mut actions: Vec<Action>) {
+        {
+            let muted = self.muted.lock().unwrap_or_else(|e| e.into_inner());
+            if !muted.is_empty() {
+                actions.retain(|a| match a {
+                    Action::Sound(s) | Action::Loop(Some(s)) => !muted.contains(s),
+                    _ => true,
+                });
+            }
+        }
         if !actions.is_empty() {
             self.sink.perform(kind, detail, actions, self.window());
         }
@@ -733,6 +791,31 @@ mod tests {
 
     fn names(actions: &[Action]) -> Vec<String> {
         actions.iter().map(Action::name).collect()
+    }
+
+    #[test]
+    fn switched_off_cues_stay_silent_and_preview_plays_them() {
+        let (a, rec) = alerts();
+        a.set_muted_cues(&["message".into(), "nonsense".into()]);
+        let t0 = Instant::now();
+        a.message_at(&msg("c1", "m1"), Some("c2"), false, t0);
+        let got = rec.take();
+        assert_eq!(names(&got[0].1), ["notify", "flash"], "no message sound");
+        a.preview(Sound::Message);
+        assert_eq!(names(&rec.take()[0].1), ["sound:message"]);
+        a.set_muted_cues(&[]);
+        a.message_at(
+            &msg("c1", "m2"),
+            Some("c2"),
+            false,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(names(&rec.take()[0].1)[0], "sound:message");
+        let all: Vec<Sound> = CUE_GROUPS
+            .iter()
+            .flat_map(|(_, s)| s.iter().copied())
+            .collect();
+        assert_eq!(all.len(), Sound::ALL.len(), "every cue is in the list once");
     }
 
     #[test]

@@ -13,7 +13,7 @@ pub struct Sticker {
     pub height: u32,
     /// Shown when received, not offered in the panel.
     pub hidden: bool,
-    /// WebP (still or animated; animated ones show their first frame).
+    /// WebP (still or animated; animated ones play only while on screen).
     pub bytes: &'static [u8],
 }
 
@@ -55,6 +55,70 @@ pub fn decode(sticker: &Sticker, max: u32) -> Option<(u32, u32, Vec<u8>)> {
     Some((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
+/// One frame of an animated sticker: how long it shows and its RGBA8 pixels.
+pub struct Frame {
+    pub delay_ms: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Most frames decoded of one animation (longer ones are cut, the loop restarts).
+pub const MAX_FRAMES: usize = 90;
+
+/// Does the WebP carry an animation (an `ANIM` chunk in its extended header)?
+pub fn animated(sticker: &Sticker) -> bool {
+    let b = sticker.bytes;
+    b.len() > 30 && &b[0..4] == b"RIFF" && &b[8..16] == b"WEBPVP8X" && b[20] & 0x02 != 0
+}
+
+/// Every frame of an animated sticker scaled to fit `max` px (up to [`MAX_FRAMES`]);
+/// `None` for still or broken pictures. Decoded only while the sticker is on screen.
+pub fn frames(sticker: &Sticker, max: u32) -> Option<Vec<Frame>> {
+    use image::AnimationDecoder;
+    if !animated(sticker) {
+        return None;
+    }
+    let decoder =
+        image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(sticker.bytes)).ok()?;
+    let mut out = Vec::new();
+    for frame in decoder.into_frames().take(MAX_FRAMES) {
+        let frame = frame.ok()?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        let delay_ms = (num / den.max(1)).clamp(20, 1000);
+        let picture = image::DynamicImage::ImageRgba8(frame.into_buffer());
+        let picture = if picture.width() > max || picture.height() > max {
+            picture.resize(max, max, image::imageops::FilterType::Triangle)
+        } else {
+            picture
+        };
+        let rgba = picture.to_rgba8();
+        out.push(Frame {
+            delay_ms,
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
+        });
+    }
+    (out.len() > 1).then_some(out)
+}
+
+/// The frame shown `elapsed_ms` after the animation started (it loops).
+pub fn frame_at(delays: &[u32], elapsed_ms: u64) -> usize {
+    let total: u64 = delays.iter().map(|&d| u64::from(d)).sum();
+    if total == 0 {
+        return 0;
+    }
+    let mut t = elapsed_ms % total;
+    for (i, &d) in delays.iter().enumerate() {
+        if t < u64::from(d) {
+            return i;
+        }
+        t -= u64::from(d);
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +136,21 @@ mod tests {
             assert!(w <= 64 && h <= 64 && px.len() == (w * h * 4) as usize);
         }
         assert!(offered("").iter().all(|s| !s.hidden));
+        for s in STICKERS.iter().filter(|s| animated(s)) {
+            let f = frames(s, 64).expect(s.id);
+            assert!(f.len() > 1 && f.len() <= MAX_FRAMES);
+            assert!(f.iter().all(|f| f.width <= 64 && f.delay_ms >= 20));
+        }
+    }
+
+    #[test]
+    fn animation_loops_over_the_frame_delays() {
+        let d = [100, 50, 200];
+        assert_eq!(frame_at(&d, 0), 0);
+        assert_eq!(frame_at(&d, 99), 0);
+        assert_eq!(frame_at(&d, 100), 1);
+        assert_eq!(frame_at(&d, 151), 2);
+        assert_eq!(frame_at(&d, 350), 0, "loops");
+        assert_eq!(frame_at(&[], 10), 0);
     }
 }

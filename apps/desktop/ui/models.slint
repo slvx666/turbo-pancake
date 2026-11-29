@@ -61,6 +61,14 @@ export struct MessageRow {
     has-sticker: bool,
     sticker-image: image,
     sticker-missing: bool,
+    // Animated stickers play (frames decoded only while on screen).
+    sticker-id: string,
+    sticker-animated: bool,
+    // The replied message (jump to it on click).
+    reply-key: string,
+    // Emoji-only messages: a colour picture of the emoji where the system draws one.
+    emoji-image: image,
+    has-emoji-image: bool,
 }
 
 // The sticker panel.
@@ -86,4 +94,63 @@ export struct BlockedRow {
     username: string,
     initials: string,
     avatar: int,
+}
+
+// A member in the right panel (FEATURES_PLAN 2.1): presence, voice, creator mark.
+export struct GroupMemberRow {
+    id: string,
+    name: string,
+    creator: bool,
+    initials: string,
+    avatar: int,
+    username: string,
+    online: bool,
+    // In this group's call right now.
+    in-voice: bool,
+    // Speaking in our own call (known only while we are in it).
+    speaking: bool,
+    is-self: bool,
+    // "В ГОЛОСЕ — 2" on the first member of a block, else "".
+    header: string,
+}
+
+// The right panel's "Медиа / Файлы / Ссылки" (from the loaded part of the chat).
+export struct MediaItem {
+    // Attachment id (media, files) or the link itself.
+    key: string,
+    title: string,
+    detail: string,
+    image: image,
+    has-image: bool,
+}
+
+// One cell of the emoji panel: a colour picture where the system can draw one.
+export struct EmojiCell {
+    text: string,
+    image: image,
+    has-image: bool,
+}
+
+// A titled block of the emoji panel; `offset` = its y in the scroll area (px).
+export struct EmojiSection {
+    title: string,
+    icon: EmojiCell,
+    items: [EmojiCell],
+    offset: float,
+}
+
+// Settings → Notifications: one interface sound with its switch.
+export struct CueRow {
+    key: string,
+    title: string,
+    enabled: bool,
+}
+
+// "Новая группа": a friend to tick.
+export struct FriendPick {
+    username: string,
+    name: string,
+    initials: string,
+    avatar: int,
+    picked: bool,
 }

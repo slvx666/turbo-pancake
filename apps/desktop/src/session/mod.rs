@@ -192,6 +192,14 @@ pub enum Command {
     SetMemberVolume(String, f32),
     /// Voice activation threshold in dBFS; `None` = always send.
     SetVoiceGate(Option<f32>),
+    /// Microphone gain before processing, 0.0–2.0 (FEATURES_PLAN 1.5).
+    SetInputGain(f32),
+    /// Microphone check: hear the own processed microphone. Outside a call it opens the
+    /// devices for the check only (no network) and closes them when it ends.
+    MicTest(bool),
+    /// Local volume of the watched share's sound, 0.0–2.0, on top of the member's
+    /// volume (FEATURES_PLAN 1.11).
+    SetShareVolume(f32),
     /// Start sharing (or switch monitor / quality: the running share is replaced).
     StartShare(ShareConfig),
     StopShare,
@@ -319,6 +327,8 @@ pub struct Snapshot {
     pub preview_first: usize,
     pub max_previews: usize,
     pub previews: Option<PreviewStats>,
+    /// The microphone check runs.
+    pub mic_test: bool,
 }
 
 impl Snapshot {
@@ -534,6 +544,9 @@ struct Core {
     tracks: HashMap<String, u32>,
     /// Per-member playback gain set by the user: peer id → gain.
     member_volumes: HashMap<String, f32>,
+    input_gain: f32,
+    mic_test: bool,
+    share_volume: f32,
     audio: Option<Audio>,
     media: Option<Media>,
     /// Transport of the next media session.
@@ -621,6 +634,9 @@ impl Core {
             member_order: 0,
             tracks: HashMap::new(),
             member_volumes: HashMap::new(),
+            input_gain: 1.0,
+            mic_test: false,
+            share_volume: 1.0,
             audio: None,
             media: None,
             next_transport,
@@ -1007,7 +1023,37 @@ impl Core {
                 self.leave_room();
                 self.want_room = None;
                 self.stop_audio();
+                self.mic_test = false;
                 self.auth_changed = true;
+            }
+            Command::SetInputGain(g) => {
+                self.input_gain = if g.is_finite() {
+                    g.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
+                let g = self.input_gain;
+                self.with_engine(|e| e.set_input_gain(g));
+            }
+            Command::MicTest(on) => {
+                if on && self.audio.is_none() {
+                    self.start_audio();
+                }
+                self.mic_test = on && self.audio.is_some();
+                self.with_engine(|e| e.set_monitor(on));
+                // Outside a call the devices were opened for the check only.
+                if !on && self.want_room.is_none() && self.audio.is_some() {
+                    self.stop_audio();
+                }
+                self.dirty = true;
+            }
+            Command::SetShareVolume(v) => {
+                self.share_volume = if v.is_finite() {
+                    v.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
+                self.sync_playback_volume();
             }
             Command::SetMuted(m) => {
                 if m != self.cfg.engine.muted {
@@ -1094,6 +1140,12 @@ impl Core {
         (self.remote_volume * own).clamp(0.0, 4.0)
     }
 
+    /// Engine gain of the watched share's sound: the member's gain × the share volume.
+    pub(super) fn share_gain(&self) -> f32 {
+        let member = self.watching.as_deref().map_or(0.0, |p| self.gain(p));
+        (member * self.share_volume).clamp(0.0, 4.0)
+    }
+
     fn sync_playback_volume(&mut self) {
         let mut peers: Vec<(PeerId, f32)> = self
             .tracks
@@ -1101,7 +1153,7 @@ impl Core {
             .map(|(peer, ssrc)| (PeerId::from(*ssrc), self.gain(peer)))
             .collect();
         if let Some(ssrc) = self.watched_audio {
-            let volume = self.watching.as_deref().map_or(0.0, |p| self.gain(p));
+            let volume = self.share_gain();
             peers.push((PeerId::from(ssrc), volume));
         }
         self.with_engine(|e| {
@@ -1220,6 +1272,7 @@ impl Core {
         self.snap.room = self.want_room.clone();
         self.snap.joined = self.joined.is_some();
         self.snap.engine = self.audio.as_ref().map(|a| a.engine.status());
+        self.snap.mic_test = self.mic_test;
         let mut members: Vec<(&u64, &String, &String)> = self
             .members
             .iter()

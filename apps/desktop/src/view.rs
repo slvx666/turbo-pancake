@@ -91,6 +91,24 @@ pub struct CallView {
     pub preview_page: usize,
     pub preview_pages: usize,
     pub preview_info: String,
+    /// The call screen's link badge: "32 мс · потерь 0 %" ("" before the first stats).
+    pub quality: String,
+    /// The microphone check runs.
+    pub mic_test: bool,
+}
+
+/// "32 мс · потерь 0 %": round trip and the worse direction's loss.
+pub fn quality_text(rtt_ms: Option<f64>, egress: Option<f32>, ingress: Option<f32>) -> String {
+    let Some(rtt) = rtt_ms else {
+        return String::new();
+    };
+    let loss = egress.unwrap_or(0.0).max(ingress.unwrap_or(0.0)).max(0.0) * 100.0;
+    let loss = if loss < 1.0 && loss > 0.0 {
+        format!("{loss:.1}")
+    } else {
+        format!("{loss:.0}")
+    };
+    format!("{rtt:.0} мс · потерь {loss} %")
 }
 
 fn member_view(m: &Member) -> MemberView {
@@ -159,6 +177,11 @@ pub fn render(s: &Snapshot) -> CallView {
         }
     };
     let mut stats = String::new();
+    let quality = s
+        .call
+        .as_ref()
+        .map(|c| quality_text(c.rtt_ms, c.egress_loss, c.ingress_loss))
+        .unwrap_or_default();
     if let Some(c) = &s.call {
         let pct = |l: Option<f32>| l.map_or("—".to_string(), |l| format!("{:.1} %", l * 100.0));
         stats = format!(
@@ -359,6 +382,8 @@ pub fn render(s: &Snapshot) -> CallView {
         preview_page: s.preview_first / per_page,
         preview_pages,
         preview_info,
+        quality,
+        mic_test: s.mic_test,
     }
 }
 
@@ -611,6 +636,23 @@ pub fn log_line(s: &Snapshot, elapsed_ms: u128) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_badge_text() {
+        assert_eq!(quality_text(None, Some(0.1), None), "");
+        assert_eq!(
+            quality_text(Some(31.6), Some(0.0), Some(0.0)),
+            "32 мс · потерь 0 %"
+        );
+        assert_eq!(
+            quality_text(Some(80.0), Some(0.004), Some(0.02)),
+            "80 мс · потерь 2 %"
+        );
+        assert_eq!(
+            quality_text(Some(80.0), Some(0.004), None),
+            "80 мс · потерь 0.4 %"
+        );
+    }
     use crate::session::MediaStatus;
 
     #[test]

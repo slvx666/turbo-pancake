@@ -7,6 +7,88 @@ use std::path::{Path, PathBuf};
 
 pub const UI_SCALE_MIN: u32 = 100;
 pub const UI_SCALE_MAX: u32 = 200;
+/// The conversation column can be dragged between these widths (FEATURES_PLAN 2.1).
+pub const SIDEBAR_MIN: u32 = 240;
+pub const SIDEBAR_MAX: u32 = 360;
+/// Recently used emoji kept for the panel's first row.
+pub const RECENT_EMOJI_MAX: usize = 16;
+
+/// The main window's last place on the screen, physical pixels (FEATURES_PLAN 1.13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowPlace {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+impl WindowPlace {
+    /// A place that can be restored: a sane size whose top-left area lies on one of the
+    /// given screens (x, y, width, height), so a window never reopens off-screen after a
+    /// monitor was unplugged.
+    pub fn usable(&self, screens: &[(i32, i32, u32, u32)]) -> bool {
+        if !(480..=16_384).contains(&self.width) || !(320..=16_384).contains(&self.height) {
+            return false;
+        }
+        // The title bar's left part (100 × 40 px) must be visible somewhere.
+        let (px, py) = (self.x.saturating_add(100), self.y.saturating_add(40));
+        screens.iter().any(|&(x, y, w, h)| {
+            px > x
+                && py > y
+                && i64::from(px) < i64::from(x) + i64::from(w)
+                && i64::from(py) < i64::from(y) + i64::from(h)
+        })
+    }
+}
+
+/// Microphone processing presets (FEATURES_PLAN 2.6 "профиль ввода").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InputProfile {
+    /// Noise and echo removed, automatic gain: speech only.
+    #[default]
+    VoiceIsolation,
+    /// Untouched sound for a good microphone in a quiet room (music, instruments).
+    Studio,
+    /// The user's own switches.
+    Custom,
+}
+
+impl InputProfile {
+    pub fn from_index(i: i32) -> Self {
+        match i {
+            1 => Self::Studio,
+            2 => Self::Custom,
+            _ => Self::VoiceIsolation,
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        match self {
+            Self::VoiceIsolation => 0,
+            Self::Studio => 1,
+            Self::Custom => 2,
+        }
+    }
+
+    /// (noise suppression, echo cancellation, auto gain) of the preset; `None` for the
+    /// custom profile (the user's switches apply).
+    pub fn processing(self) -> Option<(bool, bool, bool)> {
+        match self {
+            Self::VoiceIsolation => Some((true, true, true)),
+            Self::Studio => Some((false, false, false)),
+            Self::Custom => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VoiceIsolation => "Изоляция голоса",
+            Self::Studio => "Студия",
+            Self::Custom => "Пользовательский",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppSettings {
@@ -33,6 +115,23 @@ pub struct AppSettings {
     pub echo_cancellation: bool,
     /// The feed as bubbles (FEATURES_PLAN 2.3); off — the compact list.
     pub feed_bubbles: bool,
+    /// Width of the conversation column, logical px (240–360).
+    pub sidebar_width: u32,
+    /// The conversation column shows avatars only.
+    pub sidebar_narrow: bool,
+    /// The right profile / members panel is open.
+    pub right_panel: bool,
+    pub window: Option<WindowPlace>,
+    /// Microphone gain, percent (0–200).
+    pub input_gain: u8,
+    pub input_profile: InputProfile,
+    pub auto_gain: bool,
+    /// Volume of a watched share's sound, percent (0–200).
+    pub share_volume: u8,
+    /// Recently sent emoji, newest first.
+    pub recent_emoji: Vec<String>,
+    /// UI sounds the user switched off, by `sounds::Cue` key.
+    pub muted_cues: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -53,6 +152,16 @@ impl Default for AppSettings {
             noise_suppression: true,
             echo_cancellation: true,
             feed_bubbles: true,
+            sidebar_width: 264,
+            sidebar_narrow: false,
+            right_panel: true,
+            window: None,
+            input_gain: 100,
+            input_profile: InputProfile::default(),
+            auto_gain: false,
+            share_volume: 100,
+            recent_emoji: Vec::new(),
+            muted_cues: Vec::new(),
         }
     }
 }
@@ -63,6 +172,33 @@ fn parse_bool(v: &str) -> Option<bool> {
         "false" | "0" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// A comma-separated list of short tokens (emoji, cue keys); no separators inside.
+fn token_list(value: &str, max: usize) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.chars().count() <= 16 && !t.contains(['=', '\r', '\n']))
+        .take(max)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn window_place(value: &str) -> Option<WindowPlace> {
+    let mut parts = value.split(',').map(str::trim);
+    let x = parts.next()?.parse().ok()?;
+    let y = parts.next()?.parse().ok()?;
+    let width = parts.next()?.parse().ok()?;
+    let height = parts.next()?.parse().ok()?;
+    let maximized = parse_bool(parts.next().unwrap_or("false")).unwrap_or(false);
+    Some(WindowPlace {
+        x,
+        y,
+        width,
+        height,
+        maximized,
+    })
 }
 
 fn device_id(value: &str) -> String {
@@ -115,6 +251,32 @@ impl AppSettings {
                     s.echo_cancellation = value.unwrap_or(s.echo_cancellation);
                 }
                 "feed_bubbles" => s.feed_bubbles = value.unwrap_or(s.feed_bubbles),
+                "sidebar_width" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.sidebar_width = v.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+                    }
+                }
+                "sidebar_narrow" => s.sidebar_narrow = value.unwrap_or(s.sidebar_narrow),
+                "right_panel" => s.right_panel = value.unwrap_or(s.right_panel),
+                "window" => s.window = window_place(raw),
+                "input_gain" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.input_gain = v.min(200) as u8;
+                    }
+                }
+                "input_profile" => {
+                    if let Ok(v) = raw.parse::<i32>() {
+                        s.input_profile = InputProfile::from_index(v);
+                    }
+                }
+                "auto_gain" => s.auto_gain = value.unwrap_or(s.auto_gain),
+                "share_volume" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.share_volume = v.min(200) as u8;
+                    }
+                }
+                "recent_emoji" => s.recent_emoji = token_list(raw, RECENT_EMOJI_MAX),
+                "muted_cues" => s.muted_cues = token_list(raw, 32),
                 "sound_volume" => {
                     if let Ok(v) = raw.parse::<u32>() {
                         s.sound_volume = v.min(100) as u8;
@@ -147,7 +309,33 @@ impl AppSettings {
             self.noise_suppression,
             self.echo_cancellation,
             self.feed_bubbles,
+        ) + &format!(
+            "sidebar_width={}\nsidebar_narrow={}\nright_panel={}\nwindow={}\ninput_gain={}\n\
+             input_profile={}\nauto_gain={}\nshare_volume={}\nrecent_emoji={}\nmuted_cues={}\n",
+            self.sidebar_width,
+            self.sidebar_narrow,
+            self.right_panel,
+            self.window.map_or(String::new(), |w| format!(
+                "{},{},{},{},{}",
+                w.x, w.y, w.width, w.height, w.maximized
+            )),
+            self.input_gain,
+            self.input_profile.index(),
+            self.auto_gain,
+            self.share_volume,
+            self.recent_emoji.join(","),
+            self.muted_cues.join(","),
         )
+    }
+
+    /// Puts `emoji` first in the recent list (no duplicates, bounded).
+    pub fn remember_emoji(&mut self, emoji: &str) {
+        if emoji.is_empty() || emoji.contains([',', '=', '\n']) || emoji.chars().count() > 16 {
+            return;
+        }
+        self.recent_emoji.retain(|e| e != emoji);
+        self.recent_emoji.insert(0, emoji.to_owned());
+        self.recent_emoji.truncate(RECENT_EMOJI_MAX);
     }
 
     /// The stored settings; defaults when the file is missing or unreadable.
@@ -200,6 +388,22 @@ mod tests {
             noise_suppression: false,
             echo_cancellation: false,
             feed_bubbles: false,
+            sidebar_width: 300,
+            sidebar_narrow: true,
+            right_panel: false,
+            window: Some(WindowPlace {
+                x: -1900,
+                y: 40,
+                width: 1280,
+                height: 800,
+                maximized: true,
+            }),
+            input_gain: 150,
+            input_profile: InputProfile::Studio,
+            auto_gain: true,
+            share_volume: 60,
+            recent_emoji: vec!["👍".into(), "😂".into()],
+            muted_cues: vec!["message".into()],
         };
         assert_eq!(AppSettings::parse(&s.to_text()), s);
         assert_eq!(AppSettings::parse(""), AppSettings::default());
@@ -221,6 +425,55 @@ mod tests {
         assert_eq!(s.vad_threshold, -45);
         assert_eq!(AppSettings::parse("remote_volume=900").remote_volume, 200);
         assert_eq!(AppSettings::parse("vad_threshold=-100").vad_threshold, -60);
+    }
+
+    #[test]
+    fn layout_keys_are_clamped_and_the_window_place_is_checked() {
+        let s = AppSettings::parse("sidebar_width=9000\ninput_gain=900\nshare_volume=-1\n");
+        assert_eq!(s.sidebar_width, SIDEBAR_MAX);
+        assert_eq!(s.input_gain, 200);
+        assert_eq!(s.share_volume, 100);
+        assert_eq!(
+            AppSettings::parse("sidebar_width=10").sidebar_width,
+            SIDEBAR_MIN
+        );
+        assert_eq!(AppSettings::parse("window=1,2,oops").window, None);
+        assert_eq!(
+            AppSettings::parse("input_profile=7").input_profile,
+            InputProfile::VoiceIsolation
+        );
+        let screens = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)];
+        let place = |x, y, width, height| WindowPlace {
+            x,
+            y,
+            width,
+            height,
+            maximized: false,
+        };
+        assert!(place(100, 100, 1280, 800).usable(&screens));
+        assert!(
+            place(2000, 50, 1280, 800).usable(&screens),
+            "second monitor"
+        );
+        assert!(
+            !place(4000, 50, 1280, 800).usable(&screens),
+            "unplugged monitor"
+        );
+        assert!(!place(100, 100, 100, 100).usable(&screens), "too small");
+        assert!(
+            !place(-200, -60, 1280, 800).usable(&screens[..1]),
+            "title bar off-screen"
+        );
+        let mut s = AppSettings::default();
+        for e in ["😀", "👍", "😀", "a,b"] {
+            s.remember_emoji(e);
+        }
+        assert_eq!(s.recent_emoji, ["😀", "👍"]);
+        assert_eq!(
+            InputProfile::Studio.processing(),
+            Some((false, false, false))
+        );
+        assert_eq!(InputProfile::Custom.processing(), None);
     }
 
     #[test]

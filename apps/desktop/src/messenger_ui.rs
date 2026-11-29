@@ -19,9 +19,10 @@ use turbo_pancake_messenger_client::{
 use turbo_pancake_protocol::v1;
 
 use crate::{
-    BlockedRow, ConversationRow, GroupMemberRow, MainWindow, MessageRow, SessionRow, StickerItem,
+    BlockedRow, ConversationRow, EmojiCell, EmojiSection, FriendPick, GroupMemberRow,
+    IncomingWindow, MainWindow, MediaItem, MessageRow, SessionRow, StickerItem,
 };
-use turbo_pancake_desktop::stickers;
+use turbo_pancake_desktop::{emoji, emoji_render, float_window, stickers};
 
 /// Scripted use for trials without input (`--login`, `--chat-with`, `--send`).
 #[derive(Clone, Debug, Default)]
@@ -81,10 +82,28 @@ struct UiState {
     server: Option<ServerInfo>,
     /// The sidebar search text (filters the list).
     search: String,
+    // ---- FEATURES_PLAN phase 1, mockup ----
+    /// The file waiting for "Отправить" in the attachment preview.
+    pending_file: Option<PathBuf>,
+    /// The scripted file (trials) is sent at once, without the preview.
+    script_file_direct: bool,
+    /// The chat was just opened: show it at its "НОВОЕ" line once the rows arrive.
+    jump_new_pending: bool,
+    /// "Новая группа": friends (username, name, picked).
+    picks: Vec<(String, String, bool)>,
+    /// The incoming call shown in the card: (call id, conversation id).
+    card: Option<(String, String)>,
 }
 
 thread_local! {
     static STATE: RefCell<UiState> = RefCell::new(UiState::default());
+    /// Colour emoji pictures (panel, emoji-only messages), made on first use.
+    static EMOJI_IMAGES: RefCell<HashMap<(String, u32), Option<slint::Image>>> = RefCell::new(HashMap::new());
+    /// Frames of the animated stickers on screen (dropped a few seconds after the last use).
+    static ANIMATIONS: RefCell<Animations> = RefCell::new(Animations::default());
+    static ANIMATION_SWEEP: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+    /// The incoming call card's own window, created on the first call.
+    static CARD: RefCell<Option<IncomingWindow>> = const { RefCell::new(None) };
     /// Decoded sticker pictures for the feed (bounded: a few dozen at 160 px).
     static STICKER_IMAGES: RefCell<StickerCache> = RefCell::new(StickerCache::default());
 }
@@ -275,6 +294,13 @@ pub fn start(
 
 impl Messenger {
     pub fn stop(self) {
+        // The card's window and the decoded pictures go before the event loop is gone.
+        CARD.with_borrow_mut(|c| {
+            if let Some(card) = c.take() {
+                let _ = card.hide();
+            }
+        });
+        ANIMATIONS.with_borrow_mut(|a| a.map.clear());
         drop(self.service);
     }
 }
@@ -467,10 +493,16 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
             s.send(Command::JoinCall {
                 call_id: call.call_id,
             });
+            if let Some(w) = weak.upgrade() {
+                w.set_voice_selected(true);
+            }
         } else {
             s.send(Command::StartCall {
                 conversation_id: id,
             });
+            if let Some(w) = weak.upgrade() {
+                w.set_voice_selected(true);
+            }
         }
     });
     let s = service.clone();
@@ -572,6 +604,8 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
             if w.get_signed_in() {
                 if let Some(id) = &conversation {
                     open(&w, &s, id);
+                    // The call screen in place of the feed (FEATURES_PLAN 2.5).
+                    w.set_voice_selected(true);
                 }
             } else {
                 w.set_voice_selected(true);
@@ -595,12 +629,6 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
             && let Some(w) = weak.upgrade()
         {
             w.invoke_send_file(path.to_string_lossy().into_owned().into());
-        }
-    });
-    let (s, weak) = (service.clone(), window.as_weak());
-    window.on_send_file(move |path| {
-        if let Some(w) = weak.upgrade() {
-            send_file(&w, &s, PathBuf::from(path.as_str()));
         }
     });
     let weak = window.as_weak();
@@ -726,24 +754,7 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
             });
         }
     });
-    let s = service.clone();
-    window.on_draft_changed(move |text| {
-        let Some(conv) = current() else { return };
-        let compose = STATE.with_borrow(|st| st.compose.clone());
-        if !matches!(compose, Compose::Edit { .. }) {
-            STATE.with_borrow_mut(|st| {
-                if let Some(c) = st.conversations.iter_mut().find(|c| c.id == conv) {
-                    c.draft = text.to_string();
-                    c.draft_reply_to = compose.reply_to().to_owned();
-                }
-            });
-            s.send(Command::SaveDraft {
-                conversation_id: conv,
-                body: text.to_string(),
-                reply_to_id: compose.reply_to().to_owned(),
-            });
-        }
-    });
+    wire_phase1(window, service);
 }
 
 fn current() -> Option<String> {
@@ -936,6 +947,12 @@ fn to_row(r: chat::MessageRowData) -> MessageRow {
         .attachment
         .as_ref()
         .and_then(|a| STATE.with_borrow(|s| s.previews.get(&a.attachment_id).cloned()));
+    // 1–3 emoji: a colour picture (48 px shown; drawn at 96 px for sharpness).
+    let emoji_image = if r.emoji_only && !r.deleted {
+        emoji_picture(r.body.trim(), 96, 3)
+    } else {
+        None
+    };
     MessageRow {
         key: r.key.into(),
         author: r.author.into(),
@@ -978,6 +995,11 @@ fn to_row(r: chat::MessageRowData) -> MessageRow {
         new_divider: r.new_divider,
         emoji_only: r.emoji_only,
         link: r.link.into(),
+        sticker_animated: stickers::find(&r.sticker).is_some_and(stickers::animated),
+        sticker_id: r.sticker.as_str().into(),
+        reply_key: r.reply_key.into(),
+        has_emoji_image: emoji_image.is_some(),
+        emoji_image: emoji_image.unwrap_or_default(),
         has_sticker: !r.sticker.is_empty(),
         sticker_missing: !r.sticker.is_empty() && stickers::find(&r.sticker).is_none(),
         sticker_image: if r.sticker.is_empty() {
@@ -988,7 +1010,7 @@ fn to_row(r: chat::MessageRowData) -> MessageRow {
     }
 }
 
-fn send_file(w: &MainWindow, service: &Service, path: PathBuf) {
+fn send_file(w: &MainWindow, service: &Service, path: PathBuf, body: String) {
     let Some(conversation_id) = current() else {
         return;
     };
@@ -1008,7 +1030,6 @@ fn send_file(w: &MainWindow, service: &Service, path: PathBuf) {
         return;
     }
     let reply_to_id = STATE.with_borrow(|s| s.compose.reply_to().to_owned());
-    let body = w.get_compose_text().to_string();
     set_compose(w, Compose::New);
     w.set_compose_text("".into());
     w.set_chat_notice("".into());
@@ -1116,6 +1137,7 @@ fn open(w: &MainWindow, service: &Service, id: &str) {
     let draft = STATE.with_borrow_mut(|s| {
         s.current = Some(id.to_owned());
         s.messages.clear();
+        s.jump_new_pending = true;
         s.compose = Compose::New;
         s.history_known.remove(id);
         s.preview_requested.clear();
@@ -1215,18 +1237,6 @@ fn show_header(w: &MainWindow) {
     if let Some(c) = row {
         w.set_chat_group(c.kind == v1::ConversationKind::Group);
         w.set_chat_can_manage(c.can_manage);
-        w.set_group_members(ModelRc::new(VecModel::from(
-            c.members
-                .iter()
-                .map(|m| GroupMemberRow {
-                    id: m.user_id.clone().into(),
-                    name: format!("{} · @{}", m.display_name, m.username).into(),
-                    creator: m.role == v1::MemberRole::Creator as i32,
-                    initials: chat::initials(&m.display_name).into(),
-                    avatar: chat::avatar_index(&m.user_id),
-                })
-                .collect::<Vec<_>>(),
-        )));
         w.set_chat_title(c.title.as_str().into());
         w.set_chat_initials(chat::initials(&c.title).into());
         w.set_chat_avatar(chat::avatar_index(
@@ -1242,6 +1252,7 @@ fn show_header(w: &MainWindow) {
         w.set_chat_blocked_by_me(c.blocked_by_me);
     }
     update_calls(w);
+    show_panel(w);
 }
 
 fn update_calls(w: &MainWindow) {
@@ -1296,6 +1307,7 @@ fn update_calls(w: &MainWindow) {
         a.incoming_call(incoming.as_ref());
         a.outgoing_call(ringback.as_deref());
     });
+    show_card(w, incoming.as_ref());
     STATE.with_borrow_mut(|s| s.incoming = incoming.map(|c| c.call_id));
     w.set_active_call_title(title.into());
     w.set_incoming_title(incoming_title.into());
@@ -1636,7 +1648,15 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                 );
             }
             let model: Vec<MessageRow> = rows.into_iter().map(to_row).collect();
+            let divider = model.iter().position(|r| r.new_divider);
+            let first = !model.is_empty()
+                && STATE.with_borrow_mut(|s| std::mem::take(&mut s.jump_new_pending));
             sync_messages(w, model);
+            // A chat opens at its "НОВОЕ" line (FEATURES_PLAN 2.3), not at the bottom.
+            if first && let Some(i) = divider {
+                scroll_to(w, i.saturating_sub(1), None);
+            }
+            show_panel(w);
         }
         Update::Opened { conversation_id } => {
             w.set_new_group_open(false);
@@ -1796,6 +1816,7 @@ fn open_from_service(w: &MainWindow, id: &str) {
     w.set_compose_mode("".into());
     show_header(w);
     if let Some(path) = STATE.with_borrow_mut(|s| s.script.send_file.take()) {
+        STATE.with_borrow_mut(|s| s.script_file_direct = true);
         w.invoke_send_file(path.to_string_lossy().into_owned().into());
     }
     if STATE.with_borrow_mut(|s| std::mem::take(&mut s.script.call)) {
@@ -1975,4 +1996,783 @@ mod sync_tests {
         assert!(!take_repeat(&mut state));
         assert_eq!(state.script.call_cycles, 2);
     }
+}
+
+// ---- FEATURES_PLAN phase 1: the rest of the approved mockup ----
+
+thread_local! {
+    /// The service, for the incoming card's "Ответить сообщением". Weak: the service
+    /// must end in `Messenger::stop`, never in a thread-local destructor at exit.
+    static SERVICE: RefCell<std::rc::Weak<Service>> = const { RefCell::new(std::rc::Weak::new()) };
+}
+
+/// Frames of animated stickers: decoded off the UI thread on first sight, played by the
+/// feed's timer, dropped soon after the sticker leaves the screen.
+#[derive(Default)]
+struct Animations {
+    started: Option<std::time::Instant>,
+    map: HashMap<String, Animation>,
+}
+
+struct Animation {
+    delays: Vec<u32>,
+    /// Empty while the frames are being decoded.
+    frames: Vec<slint::Image>,
+    used: std::time::Instant,
+}
+
+/// Most animated stickers kept decoded at once.
+const MAX_ANIMATIONS: usize = 6;
+/// An animation not drawn for this long is dropped.
+const ANIMATION_IDLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn sticker_frame(id: &str) -> slint::Image {
+    let now = std::time::Instant::now();
+    let (frame, decode) = ANIMATIONS.with_borrow_mut(|a| {
+        let start = *a.started.get_or_insert(now);
+        let decode = !a.map.contains_key(id);
+        if decode {
+            while a.map.len() >= MAX_ANIMATIONS {
+                let oldest = a
+                    .map
+                    .iter()
+                    .min_by_key(|(_, v)| v.used)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => a.map.remove(&k),
+                    None => break,
+                };
+            }
+            a.map.insert(
+                id.to_owned(),
+                Animation {
+                    delays: Vec::new(),
+                    frames: Vec::new(),
+                    used: now,
+                },
+            );
+        }
+        let anim = a.map.get_mut(id).expect("inserted above");
+        anim.used = now;
+        let frame = (!anim.frames.is_empty()).then(|| {
+            let elapsed = now.saturating_duration_since(start).as_millis() as u64;
+            anim.frames[stickers::frame_at(&anim.delays, elapsed)].clone()
+        });
+        (frame, decode)
+    });
+    if decode {
+        let id = id.to_owned();
+        std::thread::spawn(move || {
+            let frames = stickers::find(&id).and_then(|s| stickers::frames(s, 160));
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(frames) = frames else {
+                    // A still picture after all: nothing to play.
+                    ANIMATIONS.with_borrow_mut(|a| a.map.remove(&id));
+                    return;
+                };
+                ANIMATIONS.with_borrow_mut(|a| {
+                    if let Some(anim) = a.map.get_mut(&id) {
+                        anim.delays = frames.iter().map(|f| f.delay_ms).collect();
+                        anim.frames = frames
+                            .iter()
+                            .map(|f| {
+                                slint::Image::from_rgba8(slint::SharedPixelBuffer::<
+                                    slint::Rgba8Pixel,
+                                >::clone_from_slice(
+                                    &f.rgba, f.width, f.height
+                                ))
+                            })
+                            .collect();
+                    }
+                });
+            });
+        });
+        start_animation_sweep();
+    }
+    frame.unwrap_or_else(|| sticker_image(id, 160).unwrap_or_default())
+}
+
+/// Drops animations nobody draws any more; runs only while some are kept.
+fn start_animation_sweep() {
+    ANIMATION_SWEEP.with_borrow_mut(|slot| {
+        if slot.is_some() {
+            return;
+        }
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::Repeated, ANIMATION_IDLE, || {
+            let empty = ANIMATIONS.with_borrow_mut(|a| {
+                let now = std::time::Instant::now();
+                a.map
+                    .retain(|_, v| now.saturating_duration_since(v.used) < ANIMATION_IDLE);
+                a.map.is_empty()
+            });
+            if empty {
+                ANIMATION_SWEEP.with_borrow_mut(|slot| slot.take());
+            }
+        });
+        *slot = Some(timer);
+    });
+}
+
+/// A colour picture of `text` (emoji) `px` high, cropped to what was drawn; cached.
+fn emoji_picture(text: &str, px: u32, width_em: u32) -> Option<slint::Image> {
+    let key = (text.to_owned(), px);
+    if let Some(img) = EMOJI_IMAGES.with_borrow(|c| c.get(&key).cloned()) {
+        return img;
+    }
+    let img = emoji_render::render(text, px, width_em).map(|(w, h, mut px_data)| {
+        // Crop empty columns (several emoji drawn in a wide box).
+        let used = |x: u32| (0..h).any(|y| px_data[((y * w + x) * 4 + 3) as usize] > 0);
+        let first = (0..w).find(|&x| used(x)).unwrap_or(0);
+        let last = (0..w).rev().find(|&x| used(x)).unwrap_or(w - 1);
+        let (first, last) = (first.saturating_sub(1), (last + 1).min(w - 1));
+        let cw = last - first + 1;
+        if cw < w {
+            let mut out = Vec::with_capacity((cw * h * 4) as usize);
+            for y in 0..h {
+                let row = ((y * w + first) * 4) as usize;
+                out.extend_from_slice(&px_data[row..row + (cw * 4) as usize]);
+            }
+            px_data = out;
+        }
+        let w = if cw < w { cw } else { w };
+        slint::Image::from_rgba8_premultiplied(
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&px_data, w, h),
+        )
+    });
+    EMOJI_IMAGES.with_borrow_mut(|c| {
+        if c.len() > 600 {
+            c.clear();
+        }
+        c.insert(key, img.clone());
+    });
+    img
+}
+
+fn emoji_cell(text: &str) -> EmojiCell {
+    let image = emoji_picture(text, 40, 1);
+    EmojiCell {
+        text: text.into(),
+        has_image: image.is_some(),
+        image: image.unwrap_or_default(),
+    }
+}
+
+/// Header and row heights of the emoji panel (shell.slint), for the category jumps.
+const EMOJI_HEADER: f32 = 26.0;
+const EMOJI_ROW: f32 = 38.0;
+
+fn emoji_sections() -> Vec<EmojiSection> {
+    let recent = crate::recent_emoji();
+    let mut out = Vec::new();
+    let mut offset = 0.0;
+    let mut push = |title: &str, icon: &str, items: Vec<EmojiCell>| {
+        let rows = items.len().div_ceil(8) as f32;
+        out.push(EmojiSection {
+            title: title.into(),
+            icon: emoji_cell(icon),
+            items: ModelRc::new(VecModel::from(items)),
+            offset,
+        });
+        offset += EMOJI_HEADER + rows * EMOJI_ROW;
+    };
+    if !recent.is_empty() {
+        push(
+            "НЕДАВНИЕ",
+            "🕘",
+            recent.iter().map(|e| emoji_cell(e)).collect(),
+        );
+    }
+    for c in emoji::CATEGORIES {
+        push(
+            c.title,
+            c.icon,
+            c.items.iter().map(|e| emoji_cell(e.text)).collect(),
+        );
+    }
+    out
+}
+
+fn panel_items(messages: &[MessageView]) -> (Vec<MediaItem>, Vec<MediaItem>, Vec<MediaItem>) {
+    let (mut media, mut files, mut links) = (Vec::new(), Vec::new(), Vec::new());
+    for m in messages.iter().rev().filter(|m| !m.deleted) {
+        if let Some(a) = &m.attachment {
+            let image = a.image || a.content_type.starts_with("image/");
+            if image {
+                let picture = STATE.with_borrow(|s| s.previews.get(&a.attachment_id).cloned());
+                media.push(MediaItem {
+                    key: a.attachment_id.clone().into(),
+                    title: a.file_name.clone().into(),
+                    detail: SharedString::default(),
+                    has_image: picture.is_some(),
+                    image: picture.unwrap_or_default(),
+                });
+            } else {
+                files.push(MediaItem {
+                    key: a.attachment_id.clone().into(),
+                    title: a.file_name.clone().into(),
+                    detail: format!("{} · {}", file_size(a.size_bytes), m.author_name).into(),
+                    image: slint::Image::default(),
+                    has_image: false,
+                });
+            }
+        }
+        let link = chat::first_link(&m.body);
+        if !link.is_empty() {
+            links.push(MediaItem {
+                key: link.clone().into(),
+                title: link.into(),
+                detail: m.author_name.clone().into(),
+                image: slint::Image::default(),
+                has_image: false,
+            });
+        }
+    }
+    media.truncate(60);
+    files.truncate(60);
+    links.truncate(60);
+    (media, files, links)
+}
+
+/// The right panel's data for the open conversation (FEATURES_PLAN 2.1).
+fn show_panel(w: &MainWindow) {
+    let speaking: HashMap<String, bool> = {
+        let m = w.get_members();
+        (0..m.row_count())
+            .filter_map(|i| m.row_data(i))
+            .map(|r| (r.name.to_string(), r.speaking))
+            .collect()
+    };
+    let (members, common, items) = STATE.with_borrow(|s| {
+        let Some(cur) = s.current.as_ref() else {
+            return (Vec::new(), String::new(), panel_items(&[]));
+        };
+        let Some(c) = s.conversations.iter().find(|c| &c.id == cur) else {
+            return (Vec::new(), String::new(), panel_items(&[]));
+        };
+        let voice: HashSet<&str> = s
+            .calls
+            .iter()
+            .filter(|call| &call.conversation_id == cur)
+            .flat_map(|call| call.participants.iter().map(|p| p.user_id.as_str()))
+            .collect();
+        let ours = s
+            .participation
+            .as_ref()
+            .and_then(|p| p.call.as_ref())
+            .is_some_and(|call| &call.conversation_id == cur);
+        let list = chat::panel_members(
+            c.members
+                .iter()
+                .map(|m| chat::PanelMember {
+                    user_id: m.user_id.clone(),
+                    name: m.display_name.clone(),
+                    online: (m.online || m.user_id == s.user_id) && s.server_online,
+                    in_voice: voice.contains(m.user_id.as_str()),
+                })
+                .collect(),
+        );
+        let rows: Vec<GroupMemberRow> = list
+            .into_iter()
+            .map(|(m, header)| {
+                let stored = c.members.iter().find(|x| x.user_id == m.user_id);
+                GroupMemberRow {
+                    id: m.user_id.clone().into(),
+                    name: m.name.clone().into(),
+                    creator: stored.is_some_and(|x| x.role == v1::MemberRole::Creator as i32),
+                    initials: chat::initials(&m.name).into(),
+                    avatar: chat::avatar_index(&m.user_id),
+                    username: stored.map_or(String::new(), |x| x.username.clone()).into(),
+                    online: m.online,
+                    in_voice: m.in_voice,
+                    speaking: ours && m.in_voice && speaking.get(&m.name).copied().unwrap_or(false),
+                    is_self: m.user_id == s.user_id,
+                    header: header.into(),
+                }
+            })
+            .collect();
+        let common = if c.kind == v1::ConversationKind::Group || c.peer_user_id.is_empty() {
+            String::new()
+        } else {
+            s.conversations
+                .iter()
+                .filter(|g| {
+                    g.kind == v1::ConversationKind::Group
+                        && g.members.iter().any(|m| m.user_id == c.peer_user_id)
+                })
+                .map(|g| g.title.clone())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        (rows, common, panel_items(&s.messages))
+    });
+    update_model(w.get_group_members(), members, |m| w.set_group_members(m));
+    w.set_chat_common_groups(common.into());
+    let (media, files, links) = items;
+    update_model(w.get_chat_media(), media, |m| w.set_chat_media(m));
+    update_model(w.get_chat_files(), files, |m| w.set_chat_files(m));
+    update_model(w.get_chat_links(), links, |m| w.set_chat_links(m));
+}
+
+/// Scrolls the feed to row `index` (and marks it for a moment when `flash`).
+fn scroll_to(w: &MainWindow, index: usize, flash: Option<SharedString>) {
+    w.set_scroll_target(index as i32);
+    w.set_scroll_target_tick(w.get_scroll_target_tick().wrapping_add(1));
+    if let Some(key) = flash {
+        w.set_flash_key(key.clone());
+        let weak = w.as_weak();
+        slint::Timer::single_shot(std::time::Duration::from_millis(1600), move || {
+            if let Some(w) = weak.upgrade()
+                && w.get_flash_key() == key
+            {
+                w.set_flash_key("".into());
+            }
+        });
+    }
+}
+
+fn jump_to(w: &MainWindow, key: &str) {
+    let model = w.get_messages();
+    match (0..model.row_count()).find(|&i| model.row_data(i).is_some_and(|r| r.key == key)) {
+        Some(i) => scroll_to(w, i, Some(key.into())),
+        None => {
+            w.set_chat_notice("Исходное сообщение ещё не загружено — прокрутите ленту вверх".into())
+        }
+    }
+}
+
+/// "Новая группа": friends are the people with a direct chat (FEATURES_PLAN 2.2).
+fn show_picks(w: &MainWindow) {
+    let (rows, title) = STATE.with_borrow(|s| {
+        let rows: Vec<FriendPick> = s
+            .picks
+            .iter()
+            .map(|(username, name, picked)| FriendPick {
+                username: username.clone().into(),
+                name: name.clone().into(),
+                initials: chat::initials(name).into(),
+                avatar: chat::avatar_index(username),
+                picked: *picked,
+            })
+            .collect();
+        let names: Vec<String> = s
+            .picks
+            .iter()
+            .filter(|p| p.2)
+            .map(|p| p.1.clone())
+            .collect();
+        (rows, chat::default_group_title(&names))
+    });
+    w.set_friend_picks(ModelRc::new(VecModel::from(rows)));
+    w.set_new_group_title(title.into());
+}
+
+fn open_new_group(w: &MainWindow, preselect: Option<String>) {
+    STATE.with_borrow_mut(|s| {
+        let mut picks: Vec<(String, String, bool)> = s
+            .conversations
+            .iter()
+            .filter(|c| c.kind != v1::ConversationKind::Group && !c.peer_username.is_empty())
+            .map(|c| {
+                (
+                    c.peer_username.clone(),
+                    c.title.clone(),
+                    preselect.as_deref() == Some(c.peer_username.as_str()),
+                )
+            })
+            .collect();
+        picks.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        s.picks = picks;
+    });
+    show_picks(w);
+    w.set_new_group_dialog(true);
+}
+
+fn stage_file(w: &MainWindow, path: PathBuf) {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let image = matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+    );
+    STATE.with_borrow_mut(|s| s.pending_file = Some(path.clone()));
+    w.set_attachment_name(name.into());
+    w.set_attachment_size(file_size(size).into());
+    w.set_attachment_is_image(image);
+    w.set_attachment_picture(slint::Image::default());
+    w.set_attachment_caption(w.get_compose_text());
+    w.set_attachment_open(true);
+    if image && size <= turbo_pancake_protocol::MAX_ATTACHMENT_BYTES as u64 {
+        // Decoded off the UI thread, scaled down for the preview only.
+        let weak = w.as_weak();
+        std::thread::spawn(move || {
+            let picture = image::open(&path).ok().map(|i| {
+                let i = i.thumbnail(800, 600).to_rgba8();
+                (i.width(), i.height(), i.into_raw())
+            });
+            let _ = weak.upgrade_in_event_loop(move |w| {
+                let same = STATE.with_borrow(|s| s.pending_file.as_ref() == Some(&path));
+                if let (true, Some((pw, ph, px))) = (same, picture) {
+                    w.set_attachment_picture(slint::Image::from_rgba8(slint::SharedPixelBuffer::<
+                        slint::Rgba8Pixel,
+                    >::clone_from_slice(
+                        &px, pw, ph
+                    )));
+                }
+            });
+        });
+    }
+}
+
+/// The incoming call card (FEATURES_PLAN 2.5): shown while a call rings for us.
+fn show_card(w: &MainWindow, incoming: Option<&IncomingCall>) {
+    let wanted = incoming.map(|c| (c.call_id.clone(), c.conversation_id.clone()));
+    let changed = STATE.with_borrow_mut(|s| {
+        let changed = s.card != wanted;
+        s.card = wanted.clone();
+        changed
+    });
+    if !changed {
+        return;
+    }
+    let Some((call_id, conversation_id)) = wanted else {
+        CARD.with_borrow(|c| {
+            if let Some(card) = c {
+                let _ = card.hide();
+            }
+        });
+        return;
+    };
+    let (caller, place, group, in_call) = STATE.with_borrow(|s| {
+        let conv = s.conversations.iter().find(|c| c.id == conversation_id);
+        let call = s.calls.iter().find(|c| c.call_id == call_id);
+        let starter = call.map(|c| c.started_by.clone()).unwrap_or_default();
+        let group = conv.is_some_and(|c| c.kind == v1::ConversationKind::Group);
+        let caller = conv
+            .and_then(|c| c.members.iter().find(|m| m.user_id == starter))
+            .map(|m| m.display_name.clone())
+            .or_else(|| conv.map(|c| c.title.clone()))
+            .unwrap_or_else(|| "Кто-то".into());
+        let place = if group {
+            conv.map(|c| c.title.clone()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        (caller, place, group, s.participation.is_some())
+    });
+    let created = CARD.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = IncomingWindow::new().ok();
+            if let Some(card) = slot.as_ref() {
+                let weak = w.as_weak();
+                card.on_accept(move |with_mic| {
+                    let Some(w) = weak.upgrade() else { return };
+                    if !with_mic {
+                        w.set_muted(true);
+                        w.invoke_mute_changed(true);
+                    }
+                    if STATE.with_borrow(|s| s.participation.is_some()) {
+                        w.invoke_leave();
+                    }
+                    w.invoke_accept_call();
+                    let weak = w.as_weak();
+                    slint::Timer::single_shot(std::time::Duration::from_millis(700), move || {
+                        if let Some(w) = weak.upgrade() {
+                            w.invoke_open_voice();
+                        }
+                    });
+                });
+                let weak = w.as_weak();
+                card.on_decline(move || {
+                    if let Some(w) = weak.upgrade() {
+                        w.invoke_decline_call();
+                    }
+                });
+                let weak = w.as_weak();
+                card.on_reply(move |text| {
+                    let Some(w) = weak.upgrade() else { return };
+                    let target = STATE.with_borrow(|s| s.card.clone());
+                    w.invoke_decline_call();
+                    if let Some((_, conversation_id)) = target {
+                        SERVICE.with_borrow(|s| {
+                            if let Some(s) = s.upgrade() {
+                                s.send(Command::Send {
+                                    conversation_id,
+                                    body: text.to_string(),
+                                    reply_to_id: String::new(),
+                                });
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        slot.is_some()
+    });
+    if !created {
+        return;
+    }
+    let dark = w.global::<crate::Theme>().get_dark();
+    let near = crate::native_handle(w.window()).unwrap_or(0);
+    CARD.with_borrow(|slot| {
+        let Some(card) = slot else { return };
+        card.invoke_apply_theme(dark);
+        card.invoke_reset();
+        card.set_caller(caller.into());
+        card.set_place(place.into());
+        card.set_initials(chat::initials(&card.get_caller()).into());
+        card.set_avatar(chat::avatar_index(&conversation_id));
+        card.set_group(group);
+        card.set_in_call(in_call);
+        if card.show().is_ok() {
+            let size = card.window().size();
+            if let Some(hwnd) = crate::native_handle(card.window()) {
+                float_window::place(hwnd, near, (size.width as i32, size.height as i32));
+            }
+        }
+    });
+}
+
+fn wire_phase1(window: &MainWindow, service: &Rc<Service>) {
+    SERVICE.with_borrow_mut(|s| *s = Rc::downgrade(service));
+    // Emoji panel: pictures made only now (and cached for the next opening).
+    let weak = window.as_weak();
+    window.on_open_emoji(move || {
+        if let Some(w) = weak.upgrade() {
+            w.set_emoji_searching(false);
+            w.set_emoji_sections(ModelRc::new(VecModel::from(emoji_sections())));
+        }
+    });
+    let weak = window.as_weak();
+    window.on_emoji_search(move |q| {
+        let Some(w) = weak.upgrade() else { return };
+        if q.trim().is_empty() {
+            w.set_emoji_searching(false);
+            return;
+        }
+        let cells: Vec<EmojiCell> = emoji::search(&q).into_iter().map(emoji_cell).collect();
+        w.set_emoji_results(ModelRc::new(VecModel::from(cells)));
+        w.set_emoji_searching(true);
+    });
+    let weak = window.as_weak();
+    window.on_emoji_picked(move |e| {
+        let Some(w) = weak.upgrade() else { return };
+        let text = format!("{}{}", w.get_compose_text(), e);
+        w.set_compose_text(text.as_str().into());
+        w.invoke_draft_changed(text.into());
+        crate::remember_emoji(&e);
+    });
+    // `:shortcode:` → emoji as soon as the closing colon is typed.
+    let weak = window.as_weak();
+    let s = service.clone();
+    window.on_draft_changed(move |text| {
+        let Some(w) = weak.upgrade() else { return };
+        let text = match emoji::replace_shortcode(&text) {
+            Some(replaced) => {
+                w.set_compose_text(replaced.as_str().into());
+                SharedString::from(replaced)
+            }
+            None => text,
+        };
+        save_draft(&s, &text);
+    });
+    // ↑ in the empty composer: edit the last own message.
+    let weak = window.as_weak();
+    window.on_edit_last(move || {
+        let Some(w) = weak.upgrade() else {
+            return false;
+        };
+        let key = STATE.with_borrow(|s| {
+            s.messages
+                .iter()
+                .rev()
+                .find(|m| {
+                    m.mine
+                        && !m.deleted
+                        && m.service.is_none()
+                        && m.sticker.is_empty()
+                        && !m.body.is_empty()
+                        && !m.message_id.is_empty()
+                })
+                .map(|m| m.key.clone())
+        });
+        match key {
+            Some(k) => {
+                w.invoke_edit_message(k.into());
+                true
+            }
+            None => false,
+        }
+    });
+    let weak = window.as_weak();
+    window.on_jump_to(move |key| {
+        if let Some(w) = weak.upgrade()
+            && !key.is_empty()
+        {
+            jump_to(&w, &key);
+        }
+    });
+    let weak = window.as_weak();
+    window.on_jump_to_attachment(move |id| {
+        let Some(w) = weak.upgrade() else { return };
+        let model = w.get_messages();
+        if let Some(row) = (0..model.row_count())
+            .filter_map(|i| model.row_data(i))
+            .find(|r| r.attachment_id == id)
+        {
+            jump_to(&w, &row.key);
+        }
+    });
+    window.on_sticker_frame(|id, _tick| sticker_frame(&id));
+    // "👤+" in a direct chat: a group with this person, like Discord.
+    let weak = window.as_weak();
+    window.on_add_people(move || {
+        let Some(w) = weak.upgrade() else { return };
+        let peer = STATE.with_borrow(|s| {
+            let cur = s.current.as_ref()?;
+            s.conversations
+                .iter()
+                .find(|c| &c.id == cur)
+                .map(|c| c.peer_username.clone())
+        });
+        open_new_group(&w, peer);
+    });
+    let weak = window.as_weak();
+    window.on_new_group_opened(move || {
+        if let Some(w) = weak.upgrade() {
+            open_new_group(&w, None);
+        }
+    });
+    let weak = window.as_weak();
+    window.on_new_group_toggle(move |i| {
+        let Some(w) = weak.upgrade() else { return };
+        STATE.with_borrow_mut(|s| {
+            if let Some(p) = usize::try_from(i).ok().and_then(|i| s.picks.get_mut(i)) {
+                p.2 = !p.2;
+            }
+        });
+        show_picks(&w);
+    });
+    let weak = window.as_weak();
+    window.on_new_group_add(move |u| {
+        let Some(w) = weak.upgrade() else { return };
+        let u = u.trim().trim_start_matches('@').to_owned();
+        if u.is_empty() {
+            return;
+        }
+        STATE.with_borrow_mut(|s| match s.picks.iter_mut().find(|p| p.0 == u) {
+            Some(p) => p.2 = true,
+            None => s.picks.insert(0, (u.clone(), format!("@{u}"), true)),
+        });
+        show_picks(&w);
+    });
+    let weak = window.as_weak();
+    let s = service.clone();
+    window.on_new_group_create(move |title| {
+        let Some(w) = weak.upgrade() else { return };
+        let (usernames, names) = STATE.with_borrow(|st| {
+            let picked: Vec<&(String, String, bool)> = st.picks.iter().filter(|p| p.2).collect();
+            (
+                picked.iter().map(|p| p.0.clone()).collect::<Vec<_>>(),
+                picked.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+            )
+        });
+        if usernames.is_empty() {
+            w.set_find_error("Отметьте хотя бы одного друга".into());
+            return;
+        }
+        let title = if title.trim().is_empty() {
+            chat::default_group_title(&names)
+        } else {
+            title.trim().to_owned()
+        };
+        s.send(Command::CreateGroup { title, usernames });
+        w.set_new_group_dialog(false);
+        w.set_find_error("".into());
+    });
+    // Alt+↑/↓, Ctrl+Tab: the neighbouring conversation in the list as shown.
+    let weak = window.as_weak();
+    window.on_switch_conversation(move |delta| {
+        let Some(w) = weak.upgrade() else { return };
+        let model = w.get_conversations();
+        let ids: Vec<SharedString> = (0..model.row_count())
+            .filter_map(|i| model.row_data(i))
+            .map(|r| r.id)
+            .collect();
+        let cur = w.get_current_conversation();
+        let at = ids.iter().position(|id| *id == cur);
+        if let Some(next) = chat::step_index(ids.len(), at, delta) {
+            w.invoke_open_conversation(ids[next].clone());
+        }
+    });
+    // Files go through the preview with a caption (the scripted trial file goes at once).
+    let (s, weak) = (service.clone(), window.as_weak());
+    window.on_send_file(move |path| {
+        let Some(w) = weak.upgrade() else { return };
+        let path = PathBuf::from(path.as_str());
+        if STATE.with_borrow_mut(|st| std::mem::take(&mut st.script_file_direct)) {
+            let body = w.get_compose_text().to_string();
+            send_file(&w, &s, path, body);
+        } else if w.get_chat_can_send() && current().is_some() {
+            stage_file(&w, path);
+        }
+    });
+    let (s, weak) = (service.clone(), window.as_weak());
+    window.on_attachment_send(move |caption| {
+        let Some(w) = weak.upgrade() else { return };
+        w.set_attachment_open(false);
+        if let Some(path) = STATE.with_borrow_mut(|st| st.pending_file.take()) {
+            send_file(&w, &s, path, caption.to_string());
+        }
+        w.set_attachment_picture(slint::Image::default());
+    });
+    let weak = window.as_weak();
+    window.on_attachment_cancel(move || {
+        STATE.with_borrow_mut(|st| st.pending_file = None);
+        if let Some(w) = weak.upgrade() {
+            w.set_attachment_open(false);
+            w.set_attachment_picture(slint::Image::default());
+        }
+    });
+    // "Написать" in the call's member menu: the direct chat with that person.
+    let weak = window.as_weak();
+    window.on_message_member(move |name| {
+        let Some(w) = weak.upgrade() else { return };
+        let id = STATE.with_borrow(|s| {
+            s.conversations
+                .iter()
+                .find(|c| c.kind != v1::ConversationKind::Group && c.title == name.as_str())
+                .map(|c| c.id.clone())
+        });
+        match id {
+            Some(id) => w.invoke_open_conversation(id.into()),
+            None => w.set_find_error(format!("Нет личного чата с {name}").into()),
+        }
+    });
+}
+
+fn save_draft(s: &Service, text: &str) {
+    let Some(conv) = current() else { return };
+    let compose = STATE.with_borrow(|st| st.compose.clone());
+    if matches!(compose, Compose::Edit { .. }) {
+        return;
+    }
+    STATE.with_borrow_mut(|st| {
+        if let Some(c) = st.conversations.iter_mut().find(|c| c.id == conv) {
+            c.draft = text.to_owned();
+            c.draft_reply_to = compose.reply_to().to_owned();
+        }
+    });
+    s.send(Command::SaveDraft {
+        conversation_id: conv,
+        body: text.to_owned(),
+        reply_to_id: compose.reply_to().to_owned(),
+    });
 }
