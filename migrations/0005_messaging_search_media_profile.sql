@@ -55,6 +55,9 @@ CREATE TABLE message_attachments (
     UNIQUE (message_id, attachment_id)
 );
 CREATE INDEX message_attachments_by_attachment ON message_attachments (attachment_id);
+-- An album sends several uploads with one message.
+DROP INDEX attachments_message_unique;
+CREATE INDEX attachments_by_message ON attachments (message_id) WHERE message_id IS NOT NULL;
 INSERT INTO message_attachments (message_id, position, attachment_id)
     SELECT id, 0, attachment_id FROM messages WHERE attachment_id IS NOT NULL;
 
@@ -80,9 +83,15 @@ CREATE UNIQUE INDEX conversations_saved_owner ON conversations (created_by) WHER
 -- ---- Phase 4: search and media ----
 
 -- Full-text search over the members' own text (Russian stemming + exact words).
+-- `search_text` is the body in lower case, written by the server (Unicode rules of the
+-- server, not of the database: a cluster made with the C locale does not lower-case
+-- Cyrillic). Rows from before this migration get the database's `lower()` once.
+ALTER TABLE messages ADD COLUMN search_text text;
+UPDATE messages SET search_text = lower(body)
+ WHERE service_code IS NULL AND sticker = '' AND body IS NOT NULL AND deleted_at IS NULL;
 ALTER TABLE messages ADD COLUMN search tsvector GENERATED ALWAYS AS (
-    CASE WHEN service_code IS NULL AND sticker = '' AND body IS NOT NULL
-         THEN to_tsvector('russian', body) || to_tsvector('simple', body)
+    CASE WHEN service_code IS NULL AND sticker = '' AND search_text IS NOT NULL
+         THEN to_tsvector('russian', search_text) || to_tsvector('simple', search_text)
          ELSE ''::tsvector END) STORED;
 CREATE INDEX messages_search ON messages USING gin (search);
 -- Messages with a link (the "Links" tab).

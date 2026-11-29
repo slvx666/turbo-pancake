@@ -363,7 +363,9 @@ async fn access(pool: &sqlx::PgPool, me: &AuthUser, conv: Uuid) -> ApiResult<(bo
         return Err(ApiError::not_found());
     }
     if rows[0].1 == "saved" {
-        return Err(ApiError::forbidden("there is nobody to call in saved messages"));
+        return Err(ApiError::forbidden(
+            "there is nobody to call in saved messages",
+        ));
     }
     let direct = rows[0].1 == "direct";
     let members: Vec<_> = rows.into_iter().map(|(u, _)| u).collect();

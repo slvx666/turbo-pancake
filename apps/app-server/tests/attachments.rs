@@ -232,6 +232,7 @@ async fn attachments_are_authorized_idempotent_verified_and_removed() {
                 reply_to_id: String::new(),
                 attachment_id: file.attachment_id.clone(),
                 sticker: String::new(),
+                ..Default::default()
             }
             .encode_to_vec(),
         ),

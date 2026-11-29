@@ -93,6 +93,7 @@ fn send_req(nonce: &str) -> Vec<u8> {
         reply_to_id: String::new(),
         attachment_id: String::new(),
         sticker: String::new(),
+        ..Default::default()
     }
     .encode_to_vec()
 }

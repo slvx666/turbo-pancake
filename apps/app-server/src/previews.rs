@@ -187,9 +187,9 @@ fn unescape(s: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             "nbsp" => Some(' '),
-            n if n.starts_with("#x") || n.starts_with("#X") => {
-                u32::from_str_radix(&n[2..], 16).ok().and_then(char::from_u32)
-            }
+            n if n.starts_with("#x") || n.starts_with("#X") => u32::from_str_radix(&n[2..], 16)
+                .ok()
+                .and_then(char::from_u32),
             n if n.starts_with('#') => n[1..].parse().ok().and_then(char::from_u32),
             _ => None,
         };
@@ -213,11 +213,7 @@ fn clean(s: &str, max: usize) -> String {
     let text = unescape(s);
     let words: Vec<&str> = text.split_whitespace().collect();
     let line = words.join(" ");
-    let mut out: String = line
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect();
+    let mut out: String = line.chars().filter(|c| !c.is_control()).take(max).collect();
     if line.chars().count() > max {
         out.push('…');
     }
@@ -289,7 +285,9 @@ pub fn parse(html: &str) -> Page {
             .find(|(n, _)| n == "content")
             .map(|(_, v)| v.clone());
         match (key.as_deref(), content) {
-            (Some("og:title" | "twitter:title"), Some(c)) if og_title.is_none() => og_title = Some(c),
+            (Some("og:title" | "twitter:title"), Some(c)) if og_title.is_none() => {
+                og_title = Some(c)
+            }
             (Some("og:description" | "twitter:description"), Some(c)) if og_desc.is_none() => {
                 og_desc = Some(c)
             }
@@ -425,7 +423,13 @@ mod tests {
         ] {
             assert!(!is_public(bad.parse().unwrap()), "{bad}");
         }
-        for good in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700::1111", "::ffff:8.8.8.8"] {
+        for good in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+        ] {
             assert!(is_public(good.parse().unwrap()), "{good}");
         }
     }
@@ -464,6 +468,12 @@ mod tests {
         let p = parse("<title>\n  Only\ta  title &#x41;&#66; </title>");
         assert_eq!(p.title, "Only a title AB");
         assert_eq!(parse("<p>nothing</p>"), Page::default());
-        assert!(parse(&format!("<title>{}</title>", "я".repeat(500))).title.chars().count() <= 201);
+        assert!(
+            parse(&format!("<title>{}</title>", "я".repeat(500)))
+                .title
+                .chars()
+                .count()
+                <= 201
+        );
     }
 }

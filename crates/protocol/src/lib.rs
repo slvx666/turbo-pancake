@@ -169,8 +169,7 @@ pub fn validate_status_text(text: &str) -> Result<(), ValidationError> {
 
 /// "About me": line breaks allowed, other control characters not.
 pub fn validate_about(text: &str) -> Result<(), ValidationError> {
-    if text.chars().count() <= MAX_ABOUT_CHARS
-        && !text.chars().any(|c| c.is_control() && c != '\n')
+    if text.chars().count() <= MAX_ABOUT_CHARS && !text.chars().any(|c| c.is_control() && c != '\n')
     {
         Ok(())
     } else {
@@ -601,7 +600,10 @@ mod tests {
         assert_eq!(mentions("@allan").usernames, vec!["allan"]);
         assert!(!mentions("@allan").all);
         assert!(mentions("x@bob").usernames.is_empty());
-        assert!(mentions("@ab").usernames.is_empty(), "too short for a username");
+        assert!(
+            mentions("@ab").usernames.is_empty(),
+            "too short for a username"
+        );
         for ok in ["👍", "❤️", "👨‍👩‍👧", "🇷🇺", "#️⃣", "🔥"] {
             assert!(validate_reaction(ok).is_ok(), "{ok}");
         }

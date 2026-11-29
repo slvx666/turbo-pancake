@@ -190,15 +190,19 @@ pub async fn presence_event(
     let Some(row) = crate::auth::user_by_id(pool, user).await? else {
         return Ok(None);
     };
-    let u = row.to_proto(registry.is_online(user));
-    Ok(Some(v1::PresenceChanged {
+    Ok(Some(presence_of(row.to_proto(registry.is_online(user)))))
+}
+
+/// The presence event carrying the presence fields of `u` as a viewer sees them.
+pub fn presence_of(u: v1::User) -> v1::PresenceChanged {
+    v1::PresenceChanged {
         user_id: u.user_id,
         online: u.online,
         presence: u.presence,
         status_text: u.status_text,
         status_expires_at_ms: u.status_expires_at_ms,
         last_seen_at_ms: u.last_seen_at_ms,
-    }))
+    }
 }
 
 /// Announces `user`'s presence to its contacts (and the user's own other devices, which
@@ -207,7 +211,7 @@ pub async fn presence_event(
 pub fn announce_presence(pool: PgPool, registry: std::sync::Arc<Registry>, user: Uuid) {
     tokio::spawn(async move {
         let sent = async {
-            let list = contacts(&pool, user).await?;
+            let list: Vec<Uuid> = contacts(&pool, user).await?;
             if let Some(event) = presence_event(&pool, &registry, user).await? {
                 let body = S::PresenceChanged(event);
                 for c in list {
@@ -215,7 +219,7 @@ pub fn announce_presence(pool: PgPool, registry: std::sync::Arc<Registry>, user:
                 }
                 registry.send(user, body);
             }
-            sqlx::Result::Ok(())
+            Ok::<(), sqlx::Error>(())
         };
         if let Err(e) = sent.await {
             tracing::warn!(error = %e, "presence fan-out failed");

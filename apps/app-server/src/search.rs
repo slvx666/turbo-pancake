@@ -88,7 +88,9 @@ pub async fn search(
     if !state.limiters.search.check(&me.user_id) {
         return Err(ApiError::rate_limited());
     }
-    let q = query.q.trim();
+    // Lower case here, like `messages.search_text` (independent of the database locale).
+    let lowered = query.q.trim().to_lowercase();
+    let q = lowered.as_str();
     if q.chars().count() > 200 {
         return Err(ApiError::bad_request("query is too long"));
     }
@@ -167,7 +169,9 @@ pub async fn media(
 ) -> ApiResult<Proto<v1::MessagePage>> {
     let conv = parse_id(&conv)?;
     if !matches!(query.kind.as_str(), "media" | "file" | "voice" | "link") {
-        return Err(ApiError::bad_request("kind must be media, file, voice or link"));
+        return Err(ApiError::bad_request(
+            "kind must be media, file, voice or link",
+        ));
     }
     let kind = kind_filter(&query.kind)?;
     let cleared = access(&pool, conv, me.user_id).await?.cleared;

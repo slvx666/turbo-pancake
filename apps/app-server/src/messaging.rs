@@ -276,10 +276,11 @@ pub async fn hide(
             .await?;
         rows.push(reload(&mut tx, id).await?);
     }
-    let members = access_on(&mut tx, conv, me.user_id).await?.members;
     tx.commit().await?;
+    // Only the caller's devices: for the others nothing changed (the feed may serve their
+    // unchanged copy again, harmlessly) and they must not learn of the hiding.
     for row in &rows {
-        fan_out(&state, &members, row, S::MessageEdited);
+        fan_out(&state, &[me.user_id], row, S::MessageEdited);
     }
     Ok(Proto(v1::Empty {}))
 }
@@ -322,7 +323,9 @@ pub async fn settings(
     if let Some(until) = req.muted_until_ms {
         let now = crate::api::ms(time::OffsetDateTime::now_utc());
         if until != 0 && until != proto::MUTED_FOREVER && until <= now {
-            return Err(ApiError::bad_request("muted_until_ms must be in the future"));
+            return Err(ApiError::bad_request(
+                "muted_until_ms must be in the future",
+            ));
         }
         sqlx::query(
             "UPDATE conversation_members SET muted_until = CASE

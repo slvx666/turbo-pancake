@@ -243,7 +243,11 @@ pub async fn avatar(
     Path(hash): Path<String>,
     Query(q): Query<AvatarQuery>,
 ) -> ApiResult<Response> {
-    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
         return Err(ApiError::not_found());
     }
     let column = match q.size.unwrap_or(proto::AVATAR_LARGE) {
@@ -260,7 +264,10 @@ pub async fn avatar(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/jpeg")
-        .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
+        .header(
+            header::CACHE_CONTROL,
+            "private, max-age=31536000, immutable",
+        )
         .header("x-content-type-options", "nosniff")
         .header("content-security-policy", "default-src 'none'; sandbox")
         .body(axum::body::Body::from(bytes))

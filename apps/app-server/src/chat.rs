@@ -28,7 +28,10 @@ pub(crate) fn query_param<'a>(raw: &'a Option<String>, key: &str) -> Option<&'a 
         .map(|(_, v)| v)
 }
 
-pub(crate) fn query_num<T: std::str::FromStr>(raw: &Option<String>, key: &str) -> ApiResult<Option<T>> {
+pub(crate) fn query_num<T: std::str::FromStr>(
+    raw: &Option<String>,
+    key: &str,
+) -> ApiResult<Option<T>> {
     query_param(raw, key)
         .map(|v| {
             v.parse()
@@ -142,14 +145,18 @@ async fn after_block_change(
         state.registry.send(other, body);
     }
     for (viewer, user) in [(me, other), (other, me)] {
-        let online = visible_online(state, pool, viewer, user).await?;
-        state.registry.send(
-            viewer,
-            S::PresenceChanged(v1::PresenceChanged {
-                user_id: user.to_string(),
-                online,
-            }),
-        );
+        let Some(row) = user_by_id(pool, user).await? else {
+            continue;
+        };
+        let (x, y) = blocks_between(pool, viewer, user).await?;
+        let u = if x || y {
+            row.to_blocked_proto()
+        } else {
+            row.to_proto(visible_online(state, pool, viewer, user).await?)
+        };
+        state
+            .registry
+            .send(viewer, S::PresenceChanged(crate::events::presence_of(u)));
     }
     Ok(())
 }
@@ -687,7 +694,11 @@ pub(crate) fn attachments_of(json: Option<&str>) -> Vec<v1::Attachment> {
     else {
         return Vec::new();
     };
-    let bytes = |v: &serde_json::Value| v.as_str().and_then(|h| hex::decode(h).ok()).unwrap_or_default();
+    let bytes = |v: &serde_json::Value| {
+        v.as_str()
+            .and_then(|h| hex::decode(h).ok())
+            .unwrap_or_default()
+    };
     list.iter()
         .map(|a| v1::Attachment {
             attachment_id: a["id"].as_str().unwrap_or("").to_owned(),
@@ -825,18 +836,35 @@ impl MsgRow {
 /// What a service message records (stored as `service_code` + parameters).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Service {
-    GroupCreated { title: String },
-    MemberAdded { user: Uuid, name: String },
-    MemberRemoved { user: Uuid, name: String },
+    GroupCreated {
+        title: String,
+    },
+    MemberAdded {
+        user: Uuid,
+        name: String,
+    },
+    MemberRemoved {
+        user: Uuid,
+        name: String,
+    },
     MemberLeft,
-    GroupRenamed { title: String },
-    CallEnded { duration_ms: i64 },
+    GroupRenamed {
+        title: String,
+    },
+    CallEnded {
+        duration_ms: i64,
+    },
     CallMissed,
     CallDeclined,
     /// 2.x phase 2: `text` = the start of the pinned message's text.
-    MessagePinned { message: Uuid, text: String },
+    MessagePinned {
+        message: Uuid,
+        text: String,
+    },
     /// 2.x phase 5: the group avatar changed to `hash` ("" = removed).
-    GroupAvatar { hash: String },
+    GroupAvatar {
+        hash: String,
+    },
 }
 
 impl Service {
@@ -1174,12 +1202,11 @@ struct Forward {
 /// not deleted, not hidden for `me`) in a conversation of `me` after their boundary.
 async fn forward_source(pool: &PgPool, me: Uuid, id: &str) -> ApiResult<Forward> {
     let id = parse_id(id).map_err(|_| ApiError::bad_request("malformed forward_from_id"))?;
-    let row: Option<MsgRow> = sqlx::query_as(&format!(
-        "SELECT {MSG_COLS} FROM messages WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
+    let row: Option<MsgRow> =
+        sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages WHERE id = $1"))
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
     let Some(row) = row else {
         return Err(ApiError::not_found());
     };
@@ -1374,8 +1401,8 @@ pub async fn send_message(
     sqlx::query(
         "INSERT INTO messages (id, conversation_id, server_sequence, change_seq, author_id,
                                client_nonce, body, reply_to_id, attachment_id, sticker,
-                               forwarded_from_user, forwarded_from_name)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                               forwarded_from_user, forwarded_from_name, search_text)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(id)
     .bind(conv)
@@ -1389,6 +1416,7 @@ pub async fn send_message(
     .bind(&sticker_id)
     .bind(forward.as_ref().map(|f| f.from_user))
     .bind(forward.as_ref().map_or("", |f| f.from_name.as_str()))
+    .bind((sticker_id.is_empty() && !body.is_empty()).then(|| body.to_lowercase()))
     .execute(&mut *tx)
     .await?;
     for (position, file) in files.iter().enumerate() {
@@ -1483,12 +1511,16 @@ pub async fn edit_message(
     if row.forwarded_from_user.is_some() {
         return Err(ApiError::forbidden("a forwarded message cannot be edited"));
     }
-    sqlx::query("UPDATE messages SET body = $2, edited_at = now(), change_seq = $3 WHERE id = $1")
-        .bind(msg)
-        .bind(&req.body)
-        .bind(change)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE messages SET body = $2, search_text = $4, edited_at = now(), change_seq = $3
+          WHERE id = $1",
+    )
+    .bind(msg)
+    .bind(&req.body)
+    .bind(change)
+    .bind(req.body.to_lowercase())
+    .execute(&mut *tx)
+    .await?;
     store_mentions(&mut tx, conv, msg, &req.body).await?;
     let row = reload(&mut tx, msg).await?;
     tx.commit().await?;
@@ -1518,7 +1550,7 @@ pub async fn delete_message(
         return Ok(Proto(row.to_proto(me.user_id)));
     }
     sqlx::query(
-        "UPDATE messages SET body = NULL, deleted_at = now(), change_seq = $2, attachment_id = NULL,
+        "UPDATE messages SET body = NULL, search_text = NULL, deleted_at = now(), change_seq = $2, attachment_id = NULL,
                              pinned_at = NULL, pinned_by = NULL, mention_all = false
           WHERE id = $1",
     )

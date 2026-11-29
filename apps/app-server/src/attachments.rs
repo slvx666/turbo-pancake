@@ -12,8 +12,8 @@ use turbo_pancake_protocol::v1;
 use uuid::Uuid;
 
 use crate::api::{ApiError, ApiResult, AuthUser, Code, Db, Proto};
-use turbo_pancake_protocol as proto;
 use crate::{AppState, chat};
+use turbo_pancake_protocol as proto;
 
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 
@@ -125,7 +125,7 @@ const PREVIEW_SIDE: u32 = 24;
 pub(crate) static DECODE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// Size, thumbnail (JPEG ≤ 320 px) and a tiny blurred-preview JPEG of a picture.
-struct Picture {
+pub(crate) struct Picture {
     width: u32,
     height: u32,
     thumbnail: Option<Vec<u8>>,
@@ -144,7 +144,10 @@ fn jpeg(img: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
 /// Decodes the picture (first frame) and makes the small versions. A picture that does
 /// not decode is still a file: only its header was checked before.
 pub(crate) fn picture(path: &Path) -> Option<Picture> {
-    let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
@@ -276,7 +279,11 @@ pub async fn upload(
         return Err(e);
     }
     let voice = query.voice.as_deref() == Some("1");
-    let format = if voice { None } else { image_format(&signature) };
+    let format = if voice {
+        None
+    } else {
+        image_format(&signature)
+    };
     if let Some(format) = format
         && let Err(e) = check_image(&temporary, format)
     {
@@ -288,7 +295,9 @@ pub async fn upload(
         Some(Ok(w)) if w.len() <= proto::MAX_WAVEFORM_BARS => w,
         Some(_) => {
             let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(ApiError::bad_request("waveform must be at most 100 hex bytes"));
+            return Err(ApiError::bad_request(
+                "waveform must be at most 100 hex bytes",
+            ));
         }
     };
     let duration_ms = query.duration_ms.unwrap_or(0);
@@ -310,7 +319,9 @@ pub async fn upload(
         None
     };
     let thumbnail_written = match pic.as_ref().and_then(|p| p.thumbnail.as_ref()) {
-        Some(bytes) => tokio::fs::write(store.thumbnail_path(id), bytes).await.is_ok(),
+        Some(bytes) => tokio::fs::write(store.thumbnail_path(id), bytes)
+            .await
+            .is_ok(),
         None => false,
     };
     let attachment = v1::Attachment {
@@ -388,7 +399,6 @@ async fn existing(
     user: Uuid,
     name: &str,
 ) -> ApiResult<Option<v1::Attachment>> {
-    use turbo_pancake_protocol::v1;
     let row: Option<(Uuid, Uuid, String)> = sqlx::query_as(
         "SELECT conversation_id, uploader_id, file_name FROM attachments WHERE id = $1",
     )
@@ -511,17 +521,22 @@ pub async fn thumbnail(
     if !has {
         return Err(ApiError::not_found());
     }
-    let bytes = tokio::fs::read(store.thumbnail_path(id)).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            ApiError::not_found()
-        } else {
-            storage(e)
-        }
-    })?;
+    let bytes = tokio::fs::read(store.thumbnail_path(id))
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ApiError::not_found()
+            } else {
+                storage(e)
+            }
+        })?;
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/jpeg")
-        .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
+        .header(
+            header::CACHE_CONTROL,
+            "private, max-age=31536000, immutable",
+        )
         .header("x-content-type-options", "nosniff")
         .header("content-security-policy", "default-src 'none'; sandbox")
         .body(axum::body::Body::from(bytes))
@@ -568,9 +583,11 @@ pub async fn collect_expired(state: &AppState) {
                 return;
             }
         };
-        let Some(id) = entry.file_name().to_str().and_then(|name| {
-            Uuid::parse_str(name.strip_suffix(".thumb").unwrap_or(name)).ok()
-        }) else {
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| Uuid::parse_str(name.strip_suffix(".thumb").unwrap_or(name)).ok())
+        else {
             continue;
         };
         if !entry.file_type().await.is_ok_and(|t| t.is_file()) {
