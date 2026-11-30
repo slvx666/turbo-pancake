@@ -1960,10 +1960,14 @@ async fn history_tokens_and_offline_state_survive_a_server_restart() {
     }
     let mut bob_ws = Live::connect(srv.addr, &bob.token).await.unwrap();
     srv.stop().await;
-    assert!(
-        bob_ws.next().await.is_none(),
-        "connection ends with the server"
-    );
+    // Events queued before the stop (2.x: the user's own presence on connect) may come
+    // first; then the connection ends with the server (`next` panics on a timeout).
+    while let Some(body) = bob_ws.next().await {
+        assert!(
+            matches!(body, S::PresenceChanged(_)),
+            "only presence before the end, got {body:?}"
+        );
+    }
 
     // Same database, new process state: migrations are a no-op, sessions still valid,
     // nobody is online, the conversation continues where it was.

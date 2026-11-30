@@ -105,7 +105,13 @@ S6 chat + call, reconnect on the invisible desktop
 addresses and a loopback page with the test switch are tested); recording of voice
 messages (the client sends a given Ogg file; recording comes with the full interface);
 avatars and statuses on screen; the server package for friends (`SERVER_FRIEND_GUIDE`
-§8) not built yet; GitHub CI result — see the PR; two real machines (owner).
+§8) not built yet; two real machines (owner).
+
+**GitHub CI:** the first two runs of this work failed once each in tests that wait on
+time: `history_tokens_and_offline_state_survive_a_server_restart` (the test expected
+the closing frame first; since 2.x the user's own presence may come before it — test
+fixed) and the known `two_sessions_call_through_the_server` (the runner chose the TCP
+tunnel instead of UDP; no media code changed, the next run passed it).
 
 ## Session log 2026-11-29, night — phase 1 UI to the approved mockup (owner request)
 
