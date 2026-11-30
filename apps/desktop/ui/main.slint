@@ -7,9 +7,11 @@ import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, RoundButton, Rou
 import { AttachmentPreview, NewGroupDialog, PanelAction, DeviceMenu } from "shell.slint";
 import { IncomingWindow } from "incoming.slint";
 export { IncomingWindow }
+import { X2, FriendsPage, ForwardDialog, PhotoViewer, CropDialog, ProfileCard, GlobalSearchPage, FriendRow, VoiceRoom, MissedCall, PinItem, SearchItem, ForwardTarget, MentionItem } from "x2.slint";
+export { X2, FriendRow, VoiceRoom, MissedCall, PinItem, SearchItem, ForwardTarget, MentionItem }
 import { ConversationRow, Sidebar, AuthPanel, ChatPanel } from "chat.slint";
-import { MemberRow, ShareRow, MessageRow, SessionRow, BlockedRow, StickerItem, GroupMemberRow, MediaItem, EmojiCell, EmojiSection, CueRow, FriendPick } from "models.slint";
-export { Theme, ConversationRow, MessageRow, GroupMemberRow, MemberRow, ShareRow, SessionRow, BlockedRow, StickerItem, MediaItem, EmojiCell, EmojiSection, CueRow, FriendPick }
+import { MemberRow, ShareRow, MessageRow, SessionRow, BlockedRow, StickerItem, GroupMemberRow, MediaItem, EmojiCell, EmojiSection, CueRow, FriendPick, AlbumCell } from "models.slint";
+export { Theme, ConversationRow, MessageRow, GroupMemberRow, MemberRow, ShareRow, SessionRow, BlockedRow, StickerItem, MediaItem, EmojiCell, EmojiSection, CueRow, FriendPick, AlbumCell }
 
 // A labelled form row (label over the control).
 component FormLabel inherits Text {
@@ -1544,6 +1546,7 @@ export component ShareWindow inherits Window {
             }
         }
     }
+
     TooltipLayer {
         area-width: root.width;
         area-height: root.height;
@@ -1915,6 +1918,38 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if event.text == Key.Escape {
+                if X2.card-open {
+                    X2.card-open = false;
+                    return accept;
+                }
+                if X2.forward-open {
+                    X2.forward-open = false;
+                    return accept;
+                }
+                if X2.crop-open {
+                    X2.crop-cancel();
+                    return accept;
+                }
+                if X2.confirm-kind != "" {
+                    X2.confirm-kind = "";
+                    return accept;
+                }
+                if X2.selected-count > 0 {
+                    X2.selection-cancel();
+                    return accept;
+                }
+                if X2.recording {
+                    X2.rec-finish(false);
+                    return accept;
+                }
+                if X2.search-open {
+                    X2.search-open = false;
+                    return accept;
+                }
+                if X2.chat-search-open {
+                    X2.chat-search-close();
+                    return accept;
+                }
                 if root.attachment-open {
                     root.attachment-cancel();
                     return accept;
@@ -1962,36 +1997,10 @@ export component MainWindow inherits Window {
             login(u, p) => { root.login(u, p); }
             register(u, p, d) => { root.register(u, p, d); }
         }
-        if !root.voice-selected && root.signed-in && root.current-conversation == "": Rectangle {
+        // Home: the Friends page (FEATURES_PLAN 2.2) when no chat is open.
+        if !root.voice-selected && root.signed-in && root.current-conversation == "": FriendsPage {
             width: parent.width;
             height: parent.height;
-            background: Theme.bg-content;
-            VerticalLayout {
-                alignment: center;
-                spacing: 12px;
-                padding: 24px;
-                HorizontalLayout {
-                    alignment: center;
-                    Icon {
-                        icon: Icons.chat;
-                        size: 28px;
-                        tint: Theme.text-faint;
-                    }
-                }
-                Text {
-                    text: "Здесь начинаются разговоры";
-                    color: Theme.text-strong;
-                    font-size: 22px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: "Откройте беседу слева или введите @username в поле «Найти или начать беседу» (Ctrl+K).";
-                    color: Theme.text-muted;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-            }
         }
         if !root.voice-selected && root.signed-in && root.current-conversation != "": chat := ChatPanel {
             width: parent.width;
@@ -2116,6 +2125,11 @@ export component MainWindow inherits Window {
             animate: root.animate;
             sticker-frame(id, tick) => { return root.sticker-frame(id, tick); }
             show-popup: root.snapshot-popup;
+        }
+        // Search in every chat (FEATURES_PLAN 4.1), over the chat area.
+        if X2.search-open && root.signed-in && !root.voice-selected: GlobalSearchPage {
+            width: parent.width;
+            height: parent.height;
         }
         if root.voice-selected: CallView {
             width: parent.width;
@@ -2302,6 +2316,10 @@ export component MainWindow inherits Window {
             open-conversation(id) => { root.sidebar-open = false; root.open-conversation(id); }
             open-voice => { root.sidebar-open = false; root.open-voice(); }
             logout => { root.logout(); }
+            open-profile-settings => {
+                root.settings-section = 8;
+                root.app-settings-open = true;
+            }
         }
         // The column's edge: drag to resize; further left — avatars only.
         if !root.compact && root.signed-in: Rectangle {
@@ -2382,6 +2400,12 @@ export component MainWindow inherits Window {
                                 icon: Icons.users;
                                 selected: root.settings-section == 0;
                                 clicked => { root.settings-section = 0; }
+                            }
+                            if root.signed-in: NavItem {
+                                text: "Профиль";
+                                icon: Icons.user;
+                                selected: root.settings-section == 8;
+                                clicked => { root.settings-section = 8; }
                             }
                             if root.signed-in: NavItem {
                                 text: "Конфиденциальность";
@@ -2468,7 +2492,8 @@ export component MainWindow inherits Window {
                                         : root.settings-section == 3 ? "Голос и видео"
                                         : root.settings-section == 4 ? "Уведомления"
                                         : root.settings-section == 5 ? "Внешний вид"
-                                        : root.settings-section == 6 ? "Расширенные" : "О программе";
+                                        : root.settings-section == 6 ? "Расширенные"
+                                        : root.settings-section == 8 ? "Профиль" : "О программе";
                                     color: Theme.text-strong;
                                     font-size: 20px;
                                     font-weight: 700;
@@ -2530,6 +2555,88 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
+                                // Profile (FEATURES_PLAN 2.6 / 5.1–5.3): avatar, about, status.
+                                if root.settings-section == 8: Rectangle {
+                                    border-radius: 12px;
+                                    background: Theme.bg-elevated;
+                                    HorizontalLayout {
+                                        padding: 16px;
+                                        spacing: 14px;
+                                        Avatar {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 80px;
+                                            initials: root.user-initials;
+                                            color-index: root.user-avatar;
+                                            picture: X2.self-picture;
+                                            has-picture: X2.self-has-picture;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 8px;
+                                            Text {
+                                                text: root.user-name;
+                                                color: Theme.text-strong;
+                                                font-size: 18px;
+                                                font-weight: 700;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                alignment: start;
+                                                AppButton {
+                                                    text: "Сменить аватар";
+                                                    kind: ButtonKind.primary;
+                                                    small: true;
+                                                    enabled: X2.can-avatars;
+                                                    clicked => { X2.pick-avatar(false); }
+                                                }
+                                                if X2.self-has-picture: AppButton {
+                                                    text: "Убрать";
+                                                    kind: ButtonKind.ghost;
+                                                    small: true;
+                                                    clicked => { X2.remove-avatar(false); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 8 && !X2.can-avatars: Text {
+                                    text: "Сервер друга старой версии: аватарки, «О себе» и статусы появятся после его обновления.";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 8: SectionHeader { text: "О СЕБЕ"; }
+                                if root.settings-section == 8: HorizontalLayout {
+                                    spacing: 8px;
+                                    about-field := Field {
+                                        field-height: 36px;
+                                        text: X2.self-about;
+                                        placeholder: "Пара слов о себе (до 190 знаков)";
+                                        accepted(t) => { X2.set-about(t); }
+                                    }
+                                    AppButton {
+                                        text: "Сохранить";
+                                        enabled: about-field.text != X2.self-about;
+                                        clicked => { X2.set-about(about-field.text); }
+                                    }
+                                }
+                                if root.settings-section == 8: SectionHeader { text: "СТАТУС"; }
+                                if root.settings-section == 8: HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    for p[i] in ["В сети", "Не беспокоить", "Невидимка"]: AppButton {
+                                        text: p;
+                                        small: true;
+                                        kind: X2.self-presence == i ? ButtonKind.primary : ButtonKind.secondary;
+                                        clicked => { X2.set-presence(i); }
+                                    }
+                                }
+                                if root.settings-section == 8: Text {
+                                    text: "«Не беспокоить» выключает уведомления и звуки; «Невидимка» показывает вас друзьям не в сети. Свой текст статуса — по щелчку на аватаре внизу слева.";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
                                 if root.settings-section == 0: SectionHeader { text: "ОТОБРАЖАЕМОЕ ИМЯ"; }
                                 if root.settings-section == 0: HorizontalLayout {
                                     spacing: 8px;
@@ -2583,6 +2690,14 @@ export component MainWindow inherits Window {
                                     wrap: word-wrap;
                                 }
                                 // Privacy: blocked users.
+                                if root.settings-section == 1: SectionHeader { text: "«БЫЛ(А) В СЕТИ»"; }
+                                if root.settings-section == 1: ToggleRow {
+                                    text: "Скрывать, когда я был(а) в сети";
+                                    description: "Друзья не увидят время вашего последнего входа (и вы не увидите их — как в Telegram).";
+                                    enabled: X2.can-statuses;
+                                    checked: X2.last-seen-hidden;
+                                    toggled(on) => { X2.set-last-seen-hidden(on); }
+                                }
                                 if root.settings-section == 1: SectionHeader { text: "ЗАБЛОКИРОВАННЫЕ — " + root.blocked-users.length; }
                                 if root.settings-section == 1 && root.blocked-users.length == 0: Text {
                                     text: "Вы никого не блокировали. Заблокировать можно в меню «⋮» личного чата.";
@@ -2922,6 +3037,39 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
+                                // "Не беспокоить" by schedule (FEATURES_PLAN 6.3).
+                                if root.settings-section == 4: SectionHeader { text: "НЕ БЕСПОКОИТЬ ПО РАСПИСАНИЮ"; }
+                                if root.settings-section == 4: ToggleRow {
+                                    text: "Тихие часы";
+                                    description: "В эти часы уведомления и звуки выключены (звонок всё равно покажется в окне).";
+                                    checked: X2.quiet-hours;
+                                    toggled(on) => { X2.quiet-changed(on, X2.quiet-from, X2.quiet-to); }
+                                }
+                                if root.settings-section == 4: HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text { text: "с"; color: Theme.text-muted; vertical-alignment: center; }
+                                    quiet-from := Field {
+                                        width: 90px;
+                                        field-height: 34px;
+                                        text <=> X2.quiet-from;
+                                        placeholder: "23:00";
+                                        accepted(t) => { X2.quiet-changed(X2.quiet-hours, t, X2.quiet-to); }
+                                    }
+                                    Text { text: "до"; color: Theme.text-muted; vertical-alignment: center; }
+                                    quiet-to := Field {
+                                        width: 90px;
+                                        field-height: 34px;
+                                        text <=> X2.quiet-to;
+                                        placeholder: "08:00";
+                                        accepted(t) => { X2.quiet-changed(X2.quiet-hours, X2.quiet-from, t); }
+                                    }
+                                    AppButton {
+                                        text: "Сохранить";
+                                        small: true;
+                                        clicked => { X2.quiet-changed(X2.quiet-hours, X2.quiet-from, X2.quiet-to); }
+                                    }
+                                }
                                 if root.settings-section == 4: SectionHeader { text: "ЗВУКИ ИНТЕРФЕЙСА"; }
                                 if root.settings-section == 4: VerticalLayout {
                                     spacing: 2px;
@@ -3019,6 +3167,13 @@ export component MainWindow inherits Window {
                                     checked <=> root.close-to-tray;
                                     toggled(on) => { root.close-to-tray-changed(on); }
                                 }
+                                // FEATURES_PLAN 6.2.
+                                if root.settings-section == 6: ToggleRow {
+                                    text: "Запускать вместе с Windows";
+                                    description: "Приложение стартует свёрнутым в трей и сразу получает сообщения и звонки.";
+                                    checked: X2.autostart;
+                                    toggled(on) => { X2.autostart-changed(on); }
+                                }
                                 if root.settings-section == 6: Rectangle { height: 6px; }
                                 if root.settings-section == 6: SectionHeader { text: "ОБНОВЛЕНИЯ"; }
                                 if root.settings-section == 6: Rectangle {
@@ -3109,6 +3264,59 @@ export component MainWindow inherits Window {
         send(c) => { root.attachment-send(c); }
         cancel => { root.attachment-cancel(); }
     }
+
+    // 2.x overlays (FEATURES_PLAN 2.5, 4.3, 5.1, 5.5).
+    if X2.forward-open: ForwardDialog { }
+    if X2.crop-open: CropDialog { }
+    if X2.card-open: ProfileCard {
+        area-width: root.width;
+        area-height: root.height;
+    }
+    // A dangerous action from the chat list, confirmed first.
+    if X2.confirm-kind != "": Rectangle {
+        background: Theme.backdrop;
+        TouchArea { clicked => { X2.confirm-kind = ""; } }
+        Rectangle {
+            width: min(400px, root.width - 40px);
+            height: confirm-box.preferred-height;
+            border-radius: 12px;
+            background: Theme.bg-elevated;
+            border-width: 1px;
+            border-color: Theme.border;
+            TouchArea {}
+            confirm-box := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: X2.confirm-kind == "leave" ? "Покинуть «" + X2.confirm-title + "»?"
+                        : X2.confirm-kind == "delete" ? "Удалить чат с " + X2.confirm-title + "?"
+                        : "Очистить историю «" + X2.confirm-title + "»?";
+                    color: Theme.text-strong;
+                    font-size: 17px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: X2.confirm-kind == "leave"
+                        ? "Вы больше не будете получать сообщения группы. Вернуть вас сможет любой участник."
+                        : "Сообщения исчезнут только у вас, на всех ваших устройствах. У остальных всё останется.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    AppButton { text: "Отмена"; kind: ButtonKind.ghost; clicked => { X2.confirm-kind = ""; } }
+                    AppButton {
+                        text: X2.confirm-kind == "leave" ? "Покинуть" : X2.confirm-kind == "delete" ? "Удалить" : "Очистить";
+                        kind: ButtonKind.danger;
+                        clicked => { X2.confirm-yes(); }
+                    }
+                }
+            }
+        }
+    }
+    if X2.viewer-open: PhotoViewer { }
 
     TooltipLayer {
         area-width: root.width;

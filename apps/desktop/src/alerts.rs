@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -134,7 +134,12 @@ impl Sink for OsSink {
                 Action::Sound(s) => self.player.play(s),
                 Action::Loop(s) => self.player.set_loop(s),
                 Action::Notify(n, tag) => {
-                    if let Some(t) = *self.tray.lock().unwrap_or_else(|e| e.into_inner()) {
+                    // A toast with reply / read or accept / decline (FEATURES_PLAN 6.1);
+                    // the tray balloon where toasts are unavailable.
+                    let call = matches!(n.target, Target::Call(_));
+                    if !crate::toast::show(&n.title, &n.text, tag, call)
+                        && let Some(t) = *self.tray.lock().unwrap_or_else(|e| e.into_inner())
+                    {
                         t.balloon(&n.title, &n.text, tag);
                     }
                 }
@@ -267,6 +272,9 @@ pub struct Alerts {
     state: Mutex<State>,
     /// Cues the user switched off in the settings' sound list.
     muted: Mutex<Vec<Sound>>,
+    /// "Не беспокоить" (status or schedule): no message alerts, no ringtone or call
+    /// notification (the in-app card still shows the call).
+    quiet: AtomicBool,
 }
 
 /// The settings' list of interface sounds (FEATURES_PLAN 2.6): a title and the cues it
@@ -315,7 +323,17 @@ impl Alerts {
                 targets: VecDeque::new(),
             }),
             muted: Mutex::new(Vec::new()),
+            quiet: AtomicBool::new(false),
         }
+    }
+
+    /// "Не беспокоить" on or off (FEATURES_PLAN 5.2, 6.3).
+    pub fn set_quiet(&self, quiet: bool) {
+        self.quiet.store(quiet, Ordering::Relaxed);
+    }
+
+    pub fn quiet(&self) -> bool {
+        self.quiet.load(Ordering::Relaxed)
     }
 
     /// Switches cues off (by [`Sound::name`]); the rest play as usual.
@@ -476,8 +494,8 @@ impl Alerts {
                 }
                 push_bounded(&mut st.seen, m.message_id.clone(), 64);
             }
-            // Being read right now: nothing.
-            if focused && open == Some(m.conversation_id.as_str()) {
+            // Being read right now, or "Не беспокоить": nothing.
+            if (focused && open == Some(m.conversation_id.as_str())) || self.quiet() {
                 return;
             }
             let mut actions = Vec::new();
@@ -530,10 +548,11 @@ impl Alerts {
             Some(c) => {
                 st.ringing = Some(c.call_id.clone());
                 let mut actions = Vec::new();
-                if Self::sounds_on(&st.prefs) {
+                let quiet = self.quiet();
+                if Self::sounds_on(&st.prefs) && !quiet {
                     actions.push(Action::Loop(Some(Sound::IncomingRing)));
                 }
-                if !focused && st.prefs.notifications {
+                if !focused && st.prefs.notifications && !quiet {
                     let target = Target::Call(c.conversation_id.clone());
                     let tag = Self::tag(&mut st, target.clone());
                     actions.push(Action::Notify(
@@ -886,6 +905,26 @@ mod tests {
             panic!()
         };
         assert_eq!(n.title, "Алиса");
+    }
+
+    #[test]
+    fn do_not_disturb_silences_messages_and_the_ringtone() {
+        let (a, rec) = alerts();
+        a.set_quiet(true);
+        a.message_at(&msg("c1", "m1"), None, false, Instant::now());
+        a.incoming_call_with(Some(&call("k1")), false);
+        assert!(
+            names(
+                &rec.take()
+                    .into_iter()
+                    .flat_map(|(_, x)| x)
+                    .collect::<Vec<_>>()
+            )
+            .is_empty()
+        );
+        a.set_quiet(false);
+        a.message_at(&msg("c1", "m2"), None, false, Instant::now());
+        assert!(!rec.take().is_empty());
     }
 
     #[test]

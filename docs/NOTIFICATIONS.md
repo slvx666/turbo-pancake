@@ -39,6 +39,33 @@ conversation is on screen (not the call view).
   conversation of the call).
 * Settings (`settings/<profile>.conf`): `notifications`, `sounds`, `sound_volume` (0–100,
   default 70). Files without these keys load the defaults.
+* **Muted chats (2.x):** a chat muted for 1 h / 8 h / 1 day / for ever makes no sound and
+  no notification, except a message that mentions this user (`@username`) or everyone
+  (`@все`, `@all`) — the shared parser `turbo_pancake_protocol::mentions` decides.
+* **"Не беспокоить" (2.x, FEATURES_PLAN 5.2 / 6.3):** while the user's status is "Не
+  беспокоить", or during the daily quiet hours (Settings → Уведомления, e.g. 23:00–08:00,
+  may cross midnight; checked once a minute), messages make no sound and no notification,
+  and an incoming call does not ring or notify — the in-app call card still shows it
+  (`Alerts::set_quiet`, settings keys `quiet_hours`, `quiet_from`, `quiet_to` in minutes).
+
+## Actions in Windows notifications (2.x, FEATURES_PLAN 6.1)
+
+Notifications are Windows toasts (`apps/desktop/src/toast.rs`, WinRT
+`ToastNotificationManager`) under the app's own AppUserModelID `turbo-pancake.desktop`,
+registered per user under `HKCU\Software\Classes\AppUserModelId` (display name only; no
+Start-menu shortcut needed):
+
+* a message toast has a reply field with **"Отправить"** (sends the text to that chat and
+  marks it read) and **"Прочитано"**;
+* an incoming call toast (`scenario="incomingCall"`, stays on screen) has **"Принять"**
+  and **"Отклонить"**;
+* a click on the toast body restores the window and opens the conversation.
+
+Clicks arrive in-process (`ToastNotification.Activated`, on a system thread, forwarded to
+the UI thread) while the app runs — toasts are only shown by the running app, which keeps
+running in the tray. Toasts carry no sound (the app plays its own cues). When toasts are
+unavailable (notifications switched off for the app, an old shell) the tray balloon is
+used as before.
 
 ## Silent mode
 
@@ -75,11 +102,9 @@ wait.
   outside calls).
 * One sound at a time per process (`PlaySound`): while the incoming ringtone loops, other
   cues are dropped; the outgoing ringback is interrupted by a cue and resumes after it.
-* Notifications are tray-icon notifications (`Shell_NotifyIconW`, `NIF_INFO` with the
-  app's large icon, `NIIF_NOSOUND`, `NIIF_RESPECT_QUIET_TIME`), which Windows 10/11 show as
-  toasts and keep in the notification center. There are no action buttons (no
-  "Принять"/"Отклонить" on the call toast) and no reply box; a click on an entry left in the
-  notification center after the toast was dismissed may not reach the app. Without a tray
-  icon (smoke runs, a shell without a notification area) there are no notifications.
+* A click on a toast left in the notification center reaches the app only while it runs
+  (no COM activator is registered; starting the app from the notification center is not
+  supported). The tray-balloon fallback has no actions. Without a tray icon (smoke runs,
+  a shell without a notification area) the fallback shows nothing.
 * Our own process is excluded from screen-share system-audio capture, so cues never reach
   viewers; they stay in-process for that reason (no helper process).

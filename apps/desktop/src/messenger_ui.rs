@@ -22,7 +22,9 @@ use crate::{
     BlockedRow, ConversationRow, EmojiCell, EmojiSection, FriendPick, GroupMemberRow,
     IncomingWindow, MainWindow, MediaItem, MessageRow, ReactionChip, SessionRow, StickerItem,
 };
-use turbo_pancake_desktop::{emoji, emoji_render, float_window, stickers};
+use turbo_pancake_desktop::{emoji, emoji_render, float_window, rich, stickers};
+
+mod x2;
 
 /// Scripted use for trials without input (`--login`, `--chat-with`, `--send`).
 #[derive(Clone, Debug, Default)]
@@ -93,6 +95,12 @@ struct UiState {
     picks: Vec<(String, String, bool)>,
     /// The incoming call shown in the card: (call id, conversation id).
     card: Option<(String, String)>,
+    /// The files waiting in the attachment preview after the first one (album).
+    pending_more: Vec<PathBuf>,
+    /// History export waiting for the cache: (conversation, html, target file).
+    export: Option<(String, bool, PathBuf)>,
+    /// 2.x full interface.
+    x: x2::X2State,
 }
 
 thread_local! {
@@ -211,6 +219,17 @@ pub fn start(
         },
         move |u| {
             if let Update::AttachmentReady { id, path } = &u {
+                // The viewer and the voice player get their files; the feed gets
+                // thumbnails.
+                if x2::take_wanted(id) {
+                    let (id, path) = (id.clone(), path.clone());
+                    let _ = weak.upgrade_in_event_loop(move |w| x2::wanted_ready(&w, id, path));
+                } else {
+                    queue_thumbnail(weak.clone(), id.clone(), path.clone());
+                }
+                return;
+            }
+            if let Update::ThumbnailReady { id, path } = &u {
                 queue_thumbnail(weak.clone(), id.clone(), path.clone());
                 return;
             }
@@ -623,27 +642,37 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
     });
     let weak = window.as_weak();
     window.on_choose_file(move || {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Отправить файл")
-            .pick_file()
+        // Several files make an album (up to 10, FEATURES_PLAN 4.5).
+        if let Some(mut paths) = rfd::FileDialog::new()
+            .set_title("Отправить фото или файлы")
+            .pick_files()
             && let Some(w) = weak.upgrade()
+            && !paths.is_empty()
         {
-            w.invoke_send_file(path.to_string_lossy().into_owned().into());
+            let first = paths.remove(0);
+            let albums = STATE.with_borrow(|s| s.server.as_ref().is_some_and(|i| i.has("albums")));
+            if !albums {
+                paths.clear();
+            }
+            paths.truncate(turbo_pancake_protocol::MAX_ALBUM - 1);
+            w.invoke_send_file(first.to_string_lossy().into_owned().into());
+            if w.get_attachment_open() {
+                STATE.with_borrow_mut(|s| s.pending_more = paths.clone());
+                w.global::<crate::X2>()
+                    .set_pending_count(1 + paths.len() as i32);
+            }
         }
     });
     let weak = window.as_weak();
     window.on_paste_image(move || paste_image(&weak));
-    let s = service.clone();
     window.on_preview_attachment(move |id| {
         let request = STATE.with_borrow_mut(|state| {
             !state.previews.contains_key(id.as_str())
                 && state.preview_requested.insert(id.to_string())
         });
+        // The server's small thumbnail where it has one (FEATURES_PLAN 4.6).
         if request && let Some(attachment) = find_attachment(id.as_str()) {
-            s.send(Command::FetchAttachment {
-                attachment,
-                save_as: None,
-            });
+            x2::request_thumbnail(&attachment);
         }
     });
     let s = service.clone();
@@ -830,6 +859,25 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
         }
     });
     wire_phase1(window, service);
+    x2::wire(window, service);
+    // Colour pictures for the quick reactions (the software renderer draws text emoji
+    // in one colour), made the first time the bar shows: the emoji renderer stays
+    // unloaded at start-up (idle memory budget).
+    let weak = window.as_weak();
+    window
+        .global::<crate::X2>()
+        .on_need_quick_reactions(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let x = w.global::<crate::X2>();
+            if x.get_quick_reactions().iter().any(|c| c.has_image) {
+                return;
+            }
+            let quick: Vec<EmojiCell> = ["👍", "❤️", "😂", "😮", "🔥"]
+                .into_iter()
+                .map(emoji_cell)
+                .collect();
+            x.set_quick_reactions(ModelRc::new(VecModel::from(quick)));
+        });
 }
 
 fn current() -> Option<String> {
@@ -841,14 +889,17 @@ fn find_message(key: &str) -> Option<MessageView> {
 }
 
 fn find_attachment(id: &str) -> Option<v1::Attachment> {
-    STATE.with_borrow(|s| {
-        s.messages.iter().find_map(|m| {
-            m.attachment
-                .as_ref()
-                .filter(|a| a.attachment_id == id)
-                .cloned()
+    STATE
+        .with_borrow(|s| {
+            s.messages.iter().find_map(|m| {
+                m.attachments
+                    .iter()
+                    .chain(m.attachment.iter())
+                    .find(|a| a.attachment_id == id)
+                    .cloned()
+            })
         })
-    })
+        .or_else(|| x2::find_listed_attachment(id))
 }
 
 fn file_size(size: u64) -> String {
@@ -929,6 +980,7 @@ fn queue_thumbnail(window: slint::Weak<MainWindow>, id: String, path: PathBuf) {
                                     }
                                 }
                             }
+                            x2::thumbnail_shown(&w, &job.id);
                         } else {
                             w.set_chat_notice("Не удалось показать превью изображения".into());
                         }
@@ -984,7 +1036,19 @@ fn show_conversations(w: &MainWindow) -> Vec<ConversationRow> {
                 muted: r.muted,
                 mentions: r.mentions,
                 pinned: r.pinned,
+                ..Default::default()
             };
+            let mut row = row;
+            if let Some(c) = list.iter().find(|c| c.id == row.id.as_str()) {
+                let pic = x2::avatar(&c.avatar, r.group);
+                row.has_picture = pic.is_some();
+                row.picture = pic.unwrap_or_default();
+                row.saved = c.saved;
+                row.dnd = c.peer_presence == v1::UserPresence::Dnd as i32;
+                if c.saved {
+                    row.title = "Избранное".into();
+                }
+            }
             if visible {
                 shown.push(row.clone());
             }
@@ -1089,11 +1153,16 @@ fn to_row(r: chat::MessageRowData) -> MessageRow {
         reactions: slint::ModelRc::new(slint::VecModel::from(
             r.reactions
                 .into_iter()
-                .map(|(emoji, count, mine, names)| ReactionChip {
-                    emoji: emoji.into(),
-                    count,
-                    mine,
-                    names: names.into(),
+                .map(|(emoji, count, mine, names)| {
+                    let picture = emoji_picture(&emoji, 32, 1);
+                    ReactionChip {
+                        has_image: picture.is_some(),
+                        image: picture.unwrap_or_default(),
+                        emoji: emoji.into(),
+                        count,
+                        mine,
+                        names: names.into(),
+                    }
                 })
                 .collect::<Vec<_>>(),
         )),
@@ -1102,6 +1171,7 @@ fn to_row(r: chat::MessageRowData) -> MessageRow {
         mention: r.mention,
         read_by: r.read_by.into(),
         more_files: r.more_files,
+        ..Default::default()
     }
 }
 
@@ -1274,6 +1344,7 @@ fn open(w: &MainWindow, service: &Service, id: &str) {
         );
     }
     show_header(w);
+    x2::opened(w, id);
     service.send(Command::Open {
         conversation_id: Some(id.to_owned()),
     });
@@ -1346,10 +1417,20 @@ fn show_header(w: &MainWindow) {
         w.set_chat_can_send(c.can_send);
         w.set_chat_blocked_by_me(c.blocked_by_me);
         let online = c.online && STATE.with_borrow(|s| s.server_online);
-        w.set_chat_status_line(chat::status_line(&c, online, local_offset_s(), now_ms()).into());
+        // "печатает…" in the header too (FEATURES_PLAN 2.2).
+        let typing = chat::typing_text(&c.typing, c.kind == v1::ConversationKind::Group);
+        w.set_chat_status_line(
+            if typing.is_empty() {
+                chat::status_line(&c, online, local_offset_s(), now_ms())
+            } else {
+                typing
+            }
+            .into(),
+        );
         w.set_chat_typing_line(chat::typing_line(&c).into());
         w.set_chat_muted(c.muted);
     }
+    x2::header(w);
     update_calls(w);
     show_panel(w);
 }
@@ -1652,6 +1733,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             w.set_user_username(user.username.as_str().into());
             w.set_user_initials(chat::initials(&user.display_name).into());
             w.set_user_avatar(chat::avatar_index(&user.user_id));
+            x2::signed_in(w, &user);
             if log {
                 println!("TURBO_PANCAKE_CHAT signed_in user={}", user.username);
             }
@@ -1677,6 +1759,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             if let Some(path) = clipboard {
                 let _ = std::fs::remove_dir_all(path);
             }
+            x2::signed_out(w);
             w.set_signed_in(false);
             w.set_auth_busy(false);
             if reason != "signed out" {
@@ -1708,6 +1791,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                 );
             }
             show_header(w);
+            x2::conversations(w);
             let open = STATE.with_borrow_mut(|s| {
                 let title = s.script.open_group.as_ref()?;
                 let id = s
@@ -1746,7 +1830,9 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                     rows.iter().filter(|r| r.failed).count(),
                 );
             }
-            let model: Vec<MessageRow> = rows.into_iter().map(to_row).collect();
+            let mut model: Vec<MessageRow> = rows.into_iter().map(to_row).collect();
+            let shown = STATE.with_borrow(|s| s.messages.clone());
+            x2::decorate(w, &mut model, &shown);
             let divider = model.iter().position(|r| r.new_divider);
             let first = !model.is_empty()
                 && STATE.with_borrow_mut(|s| std::mem::take(&mut s.jump_new_pending));
@@ -1756,6 +1842,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                 scroll_to(w, i.saturating_sub(1), None);
             }
             show_panel(w);
+            x2::after_messages(w);
         }
         Update::Opened { conversation_id } => {
             w.set_new_group_open(false);
@@ -1846,6 +1933,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             w.set_server_members_manage(info.has("member_manage"));
             w.set_server_extras(info.has("reactions"));
             w.set_stickers_available(info.has("stickers") && !stickers::STICKERS.is_empty());
+            x2::server(w, &info);
             if log {
                 println!(
                     "TURBO_PANCAKE_CHAT server={} features={}",
@@ -1856,17 +1944,45 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             STATE.with_borrow_mut(|s| s.server = Some(info));
         }
         Update::Incoming(m) => alert_message(w, m),
-        // 2.x answers without a screen yet (the full interface comes next).
-        Update::Pins { .. }
-        | Update::SearchResults { .. }
-        | Update::Media { .. }
-        | Update::LinkPreview { .. }
-        | Update::ThumbnailReady { .. }
-        | Update::AvatarReady { .. }
-        | Update::Friends(_)
-        | Update::Privacy { .. } => {}
+        // 2.x full interface.
+        Update::Pins {
+            conversation_id,
+            pins,
+        } => x2::pins(w, conversation_id, pins),
+        Update::SearchResults {
+            query,
+            hits,
+            next_cursor,
+            offline,
+        } => x2::search_results(w, query, hits, next_cursor, offline),
+        Update::Media {
+            conversation_id,
+            kind,
+            messages,
+            ..
+        } => x2::media(w, conversation_id, kind, messages),
+        Update::LinkPreview { url, preview } => x2::link_preview(w, url, preview),
+        Update::ThumbnailReady { .. } => {}
+        Update::AvatarReady { hash, path, .. } => x2::avatar_ready(w, hash, path),
+        Update::Friends(list) => x2::friends(w, list),
+        Update::Privacy { last_seen_hidden } => {
+            w.global::<crate::X2>()
+                .set_last_seen_hidden(last_seen_hidden);
+        }
+        Update::Export {
+            conversation_id,
+            messages,
+        } => x2::export_ready(w, conversation_id, messages),
         Update::Error(e) => {
             let text: SharedString = chat::error_text(&e).into();
+            let x = w.global::<crate::X2>();
+            if x.get_search_busy() {
+                x.set_search_busy(false);
+            }
+            if current().is_none() && x.get_friends_tab() == 2 && !x.get_friends_notice().is_empty()
+            {
+                x.set_friends_notice(text.clone());
+            }
             if STATE.with_borrow(|s| s.signed_in) && w.get_app_settings_open() {
                 w.set_account_notice(text);
             } else if STATE.with_borrow(|s| s.signed_in) {
@@ -1889,6 +2005,23 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
 /// A live message from someone else: sound / notification per the alert policy. The
 /// conversation counts as read on screen only while the chat (not the call view) shows it.
 fn alert_message(w: &MainWindow, m: IncomingMessage) {
+    // A muted chat stays quiet unless the message mentions this user or everyone
+    // (FEATURES_PLAN 2.3, 2.6).
+    let (muted, me) = STATE.with_borrow(|s| {
+        (
+            s.conversations
+                .iter()
+                .find(|c| c.id == m.conversation_id)
+                .is_some_and(|c| c.muted),
+            s.x.me.username.to_lowercase(),
+        )
+    });
+    if muted {
+        let mentions = turbo_pancake_protocol::mentions(&m.body);
+        if !mentions.all && !mentions.usernames.contains(&me) {
+            return;
+        }
+    }
     let group = STATE.with_borrow(|s| {
         s.conversations
             .iter()
@@ -1908,7 +2041,7 @@ fn alert_message(w: &MainWindow, m: IncomingMessage) {
         conversation_id: m.conversation_id,
         message_id: m.message_id,
         title,
-        text: m.body,
+        text: rich::plain(&m.body),
     };
     alerts::with(|a| a.message(&alert, open.as_deref()));
 }
@@ -1923,7 +2056,9 @@ fn open_from_service(w: &MainWindow, id: &str) {
     w.set_voice_selected(false);
     w.set_current_conversation(id.into());
     w.set_compose_mode("".into());
+    w.set_messages(ModelRc::new(VecModel::<MessageRow>::default()));
     show_header(w);
+    x2::opened(w, id);
     if let Some(path) = STATE.with_borrow_mut(|s| s.script.send_file.take()) {
         STATE.with_borrow_mut(|s| s.script_file_direct = true);
         w.invoke_send_file(path.to_string_lossy().into_owned().into());
@@ -2352,6 +2487,8 @@ fn show_panel(w: &MainWindow) {
             .map(|r| (r.name.to_string(), r.speaking))
             .collect()
     };
+    // The server's lists first (they may ask for thumbnails: outside the state borrow).
+    let listed = current().and_then(|c| x2::panel_lists(&c));
     let (members, common, items) = STATE.with_borrow(|s| {
         let Some(cur) = s.current.as_ref() else {
             return (Vec::new(), String::new(), panel_items(&[]));
@@ -2385,7 +2522,22 @@ fn show_panel(w: &MainWindow) {
             .into_iter()
             .map(|(m, header)| {
                 let stored = c.members.iter().find(|x| x.user_id == m.user_id);
+                let pic = stored.and_then(|x| s.x.picture(&x.avatar, false));
+                let dnd = stored.is_some_and(|x| x.presence == v1::UserPresence::Dnd as i32);
                 GroupMemberRow {
+                    has_picture: pic.is_some(),
+                    picture: pic.unwrap_or_default(),
+                    dnd,
+                    status: stored
+                        .map(|x| {
+                            if m.online && dnd && x.status_text.is_empty() {
+                                "не беспокоить".to_owned()
+                            } else {
+                                x.status_text.clone()
+                            }
+                        })
+                        .unwrap_or_default()
+                        .into(),
                     id: m.user_id.clone().into(),
                     name: m.name.clone().into(),
                     creator: stored.is_some_and(|x| x.role == v1::MemberRole::Creator as i32),
@@ -2413,7 +2565,11 @@ fn show_panel(w: &MainWindow) {
                 .collect::<Vec<_>>()
                 .join(" · ")
         };
-        (rows, common, panel_items(&s.messages))
+        (
+            rows,
+            common,
+            listed.unwrap_or_else(|| panel_items(&s.messages)),
+        )
     });
     update_model(w.get_group_members(), members, |m| w.set_group_members(m));
     w.set_chat_common_groups(common.into());
@@ -2837,14 +2993,28 @@ fn wire_phase1(window: &MainWindow, service: &Rc<Service>) {
     window.on_attachment_send(move |caption| {
         let Some(w) = weak.upgrade() else { return };
         w.set_attachment_open(false);
-        if let Some(path) = STATE.with_borrow_mut(|st| st.pending_file.take()) {
-            send_file(&w, &s, path, caption.to_string());
+        w.global::<crate::X2>().set_pending_count(0);
+        let (first, more, profile) = STATE.with_borrow_mut(|st| {
+            (
+                st.pending_file.take(),
+                std::mem::take(&mut st.pending_more),
+                st.script.profile.clone(),
+            )
+        });
+        if let Some(path) = first {
+            let compress = w.global::<crate::X2>().get_compress_photos();
+            let mut paths = vec![path];
+            paths.extend(more);
+            send_prepared(&w, &s, paths, caption.to_string(), compress, profile);
         }
         w.set_attachment_picture(slint::Image::default());
     });
     let weak = window.as_weak();
     window.on_attachment_cancel(move || {
-        STATE.with_borrow_mut(|st| st.pending_file = None);
+        STATE.with_borrow_mut(|st| {
+            st.pending_file = None;
+            st.pending_more.clear();
+        });
         if let Some(w) = weak.upgrade() {
             w.set_attachment_open(false);
             w.set_attachment_picture(slint::Image::default());
@@ -2864,6 +3034,61 @@ fn wire_phase1(window: &MainWindow, service: &Rc<Service>) {
             Some(id) => w.invoke_open_conversation(id.into()),
             None => w.set_find_error(format!("Нет личного чата с {name}").into()),
         }
+    });
+}
+
+/// Sends the files of the attachment preview: photos made lighter first (off the UI
+/// thread), several files as one album.
+fn send_prepared(
+    w: &MainWindow,
+    service: &Rc<Service>,
+    paths: Vec<PathBuf>,
+    caption: String,
+    compress: bool,
+    profile: String,
+) {
+    let Some(conversation_id) = current() else {
+        return;
+    };
+    if paths.len() == 1 && !compress {
+        let path = paths.into_iter().next().unwrap_or_default();
+        send_file(w, service, path, caption);
+        return;
+    }
+    let reply_to_id = STATE.with_borrow(|s| s.compose.reply_to().to_owned());
+    set_compose(w, Compose::New);
+    w.set_compose_text("".into());
+    w.set_chat_notice("".into());
+    let weak = w.as_weak();
+    std::thread::spawn(move || {
+        let paths = x2::prepare_photos(paths, compress, &profile);
+        let _ = weak.upgrade_in_event_loop(move |w| {
+            let Some(service) = SERVICE.with_borrow(|s| s.upgrade()) else {
+                return;
+            };
+            if paths.len() == 1 {
+                let path = paths.into_iter().next().unwrap_or_default();
+                if std::fs::metadata(&path)
+                    .is_ok_and(|m| m.len() <= turbo_pancake_protocol::MAX_ATTACHMENT_BYTES as u64)
+                {
+                    service.send(Command::SendFile {
+                        conversation_id,
+                        path,
+                        body: caption,
+                        reply_to_id,
+                    });
+                } else {
+                    w.set_chat_notice("Выберите обычный файл размером до 25 МиБ".into());
+                }
+            } else {
+                service.send(Command::SendFiles {
+                    conversation_id,
+                    paths,
+                    body: caption,
+                    reply_to_id,
+                });
+            }
+        });
     });
 }
 

@@ -3,19 +3,25 @@
 
 pub mod alerts;
 pub mod app_settings;
+pub mod autostart;
 pub mod banner;
 pub mod chat;
 pub mod credentials;
 pub mod emoji;
 pub mod emoji_render;
+pub mod export;
 pub mod float_window;
 pub mod instance;
 pub mod opaque;
+pub mod pictures;
+pub mod quiet;
+pub mod rich;
 pub mod screen;
 pub mod session;
 pub mod sounds;
 pub mod stickers;
 pub mod taskbar;
+pub mod toast;
 pub mod tray;
 pub mod ui_scale;
 pub mod updater;

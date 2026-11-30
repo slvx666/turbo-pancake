@@ -116,6 +116,7 @@ mod update_ui;
 
 #[derive(Default)]
 struct Args {
+    background: bool,
     simulate_audio: bool,
     snapshot: Option<String>,
     snapshot_after_ms: Option<u64>,
@@ -218,6 +219,8 @@ fn parse_args() -> Args {
                 });
             }
             "--no-activate" => out.no_activate = true,
+            // Autostart with Windows (FEATURES_PLAN 6.2): start hidden in the tray.
+            "--background" => out.background = true,
             "--window-size" => {
                 out.window_size = args.next().and_then(|v| {
                     let (w, h) = v.split_once('x')?;
@@ -819,6 +822,26 @@ pub(crate) fn recent_emoji() -> Vec<String> {
 
 pub(crate) fn remember_emoji(emoji: &str) {
     audio_setting(|s| s.remember_emoji(emoji));
+}
+
+/// A copy of the profile's settings (2.x interface).
+pub(crate) fn app_settings_snapshot() -> Option<AppSettings> {
+    AUDIO_SETTINGS.with_borrow(|s| s.as_ref().map(|s| s.borrow().clone()))
+}
+
+/// Changes and saves a setting (2.x interface).
+pub(crate) fn app_setting(change: impl FnOnce(&mut AppSettings)) {
+    audio_setting(change);
+}
+
+thread_local! {
+    static ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Shows the main window for a click on a Windows notification (the user's own click
+/// lets the app take the focus; trials pass --no-activate).
+pub(crate) fn bring_to_front(w: &MainWindow) {
+    restore_main(w, ACTIVATE.with(|a| a.get()));
 }
 
 /// The settings' list of interface sounds with their switches.
@@ -1942,8 +1965,13 @@ fn main() -> Result<(), slint::PlatformError> {
             },
         );
     }
-    // Runs on while the window is hidden to the tray; ends by an explicit exit.
-    window.show()?;
+    ACTIVATE.with(|a| a.set(!args.no_activate));
+    // Runs on while the window is hidden to the tray; ends by an explicit exit. Started
+    // with Windows (`--background`) it stays in the tray until opened.
+    let hidden = args.background && tray.as_ref().is_some_and(|t| t.icon_shown());
+    if !hidden {
+        window.show()?;
+    }
     // A stored place on a monitor that is gone, or none: 1280×800 in the middle of the
     // screen the window opened on (FEATURES_PLAN 1.13).
     if args.window_pos.is_none() && args.window_size.is_none() {

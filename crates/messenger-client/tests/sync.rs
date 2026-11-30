@@ -109,6 +109,8 @@ struct Client {
     friends: Option<Vec<v1::User>>,
     privacy: Option<bool>,
     saved_notices: Vec<String>,
+    /// `ExportHistory` answers: conversation → message bodies.
+    exports: HashMap<String, Vec<String>>,
 }
 
 fn cache_dir(name: &str) -> PathBuf {
@@ -167,6 +169,7 @@ impl Client {
             friends: None,
             privacy: None,
             saved_notices: Vec::new(),
+            exports: HashMap::new(),
         }
     }
 
@@ -236,6 +239,15 @@ impl Client {
             }
             Update::Friends(list) => self.friends = Some(list),
             Update::Privacy { last_seen_hidden } => self.privacy = Some(last_seen_hidden),
+            Update::Export {
+                conversation_id,
+                messages,
+            } => {
+                self.exports.insert(
+                    conversation_id,
+                    messages.into_iter().map(|m| m.body).collect(),
+                );
+            }
         }
     }
 
@@ -1597,6 +1609,17 @@ async fn phase2_messaging_through_the_service() {
                         .is_some_and(|f| f.display_name == "ALICE")
                     && !m.message_id.is_empty()
             })
+        })
+        .await;
+    // Phase 6: the history export reads the whole cached conversation, oldest first.
+    alice.cmd(Command::ExportHistory {
+        conversation_id: conv.clone(),
+    });
+    alice
+        .until("history export", |c| {
+            c.exports
+                .get(&conv)
+                .is_some_and(|b| b.iter().any(|t| t == "@bob глянь сюда"))
         })
         .await;
     assert!(alice.errors.is_empty(), "{:?}", alice.errors);

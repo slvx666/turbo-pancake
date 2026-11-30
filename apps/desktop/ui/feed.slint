@@ -6,6 +6,118 @@
 
 import { Theme, Icons, Icon, IconButton, Avatar } from "theme.slint";
 import { MessageRow } from "models.slint";
+import { X2 } from "x2.slint";
+
+// One quick reaction on the hover bar.
+component QuickReaction inherits Rectangle {
+    in property <string> emoji;
+    // A colour picture of the emoji where the system draws one (Rust, x2_ui).
+    in property <image> picture;
+    in property <bool> has-picture;
+    callback clicked;
+    width: 28px;
+    height: 28px;
+    border-radius: 14px;
+    background: touch.has-hover ? Theme.selected : transparent;
+    accessible-role: button;
+    accessible-label: "Реакция " + root.emoji;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if !root.has-picture: Text {
+        text: root.emoji;
+        font-size: touch.has-hover ? 18px : 16px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.has-picture: Image {
+        width: touch.has-hover ? 22px : 19px;
+        height: self.width;
+        source: root.picture;
+        image-fit: contain;
+    }
+}
+
+// A voice message inside the bubble: play, the waveform with the progress, length, speed.
+component VoicePlayer inherits HorizontalLayout {
+    in property <MessageRow> msg;
+    in property <color> tint;
+    property <bool> current: X2.playing-key == root.msg.key;
+    property <bool> playing: root.current && !X2.play-paused;
+    spacing: 10px;
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: 36px;
+        height: 36px;
+        border-radius: 18px;
+        background: play-touch.has-hover ? Theme.accent-hover : Theme.accent;
+        accessible-role: button;
+        accessible-label: root.playing ? "Пауза" : "Слушать голосовое сообщение";
+        accessible-action-default => { X2.voice-toggle(root.msg.key); }
+        play-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { X2.voice-toggle(root.msg.key); }
+        }
+        Icon {
+            x: root.playing ? (parent.width - self.width) / 2 : (parent.width - self.width) / 2 + 1px;
+            icon: root.playing ? Icons.pause : Icons.play;
+            filled: true;
+            size: 16px;
+            tint: Theme.text-on-accent;
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        spacing: 3px;
+        wave := Rectangle {
+            width: max(120px, root.msg.wave.length * 3px);
+            height: 24px;
+            accessible-role: none;
+            wave-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { X2.voice-seek(root.msg.key, self.mouse-x / max(1px, self.width)); }
+            }
+            for v[i] in root.msg.wave: Rectangle {
+                x: i * (wave.width / max(1, root.msg.wave.length));
+                y: (parent.height - self.height) / 2;
+                width: max(1.5px, wave.width / max(1, root.msg.wave.length) - 1px);
+                height: max(2px, parent.height * v);
+                border-radius: 1px;
+                background: root.current && i < root.msg.wave.length * X2.play-progress ? Theme.accent-text : root.tint.with-alpha(0.55);
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: root.current ? X2.duration(X2.play-ms) + " / " + X2.duration(root.msg.voice-ms) : X2.duration(root.msg.voice-ms);
+                color: root.tint;
+                font-size: 11px;
+            }
+            if root.current: Rectangle {
+                width: speed.preferred-width + 10px;
+                height: 16px;
+                border-radius: 8px;
+                background: speed-touch.has-hover ? Theme.selected : Theme.service-pill;
+                accessible-role: button;
+                accessible-label: "Скорость";
+                speed-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { X2.voice-speed(); }
+                }
+                speed := Text {
+                    text: X2.play-speed == 150 ? "1.5×" : X2.play-speed == 200 ? "2×" : "1×";
+                    color: Theme.text-strong;
+                    font-size: 10px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
 
 component LinkText inherits Text {
     callback clicked;
@@ -124,6 +236,8 @@ export component MessageBubble inherits Rectangle {
     callback pin(bool);
     callback hide;
     callback forward-saved;
+    // "+" on the hover bar: pick any emoji as a reaction.
+    callback react-more;
     in property <bool> extras;
     // Briefly marked after a jump to it.
     in property <bool> highlighted;
@@ -141,9 +255,41 @@ export component MessageBubble inherits Rectangle {
             root.preview(root.msg.attachment-id);
         }
     }
-    background: root.highlighted ? Theme.accent-soft : transparent;
+    background: root.highlighted || root.msg.selected ? Theme.accent-soft : transparent;
     animate background { duration: 500ms; }
+    property <bool> selecting: X2.selected-count > 0;
+    property <bool> can-act: !root.msg.deleted && !root.msg.failed && !root.busy && !root.msg.service;
+    // Multi-select: a check circle at the left edge of every message (FEATURES_PLAN 2.3).
+    if root.selecting && !root.msg.service: Rectangle {
+        x: 14px;
+        y: root.height - self.height - (root.msg.reactions.length > 0 ? 34px : 10px);
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: root.msg.selected ? Theme.accent : transparent;
+        border-width: root.msg.selected ? 0px : 2px;
+        border-color: Theme.border-strong;
+        accessible-role: checkbox;
+        accessible-checked: root.msg.selected;
+        accessible-label: "Выбрать сообщение";
+        if root.msg.selected: Icon {
+            icon: Icons.check;
+            size: 14px;
+            stroke: 2.2px;
+            tint: Theme.text-on-accent;
+        }
+    }
     hover := TouchArea {
+        // Shift+click starts or extends a multi-select; while selecting a click toggles.
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left && !root.msg.service && root.msg.key != "" {
+                if e.modifiers.shift {
+                    X2.select-toggle(root.msg.key, root.selecting);
+                } else if root.selecting {
+                    X2.select-toggle(root.msg.key, false);
+                }
+            }
+        }
     VerticalLayout {
         padding-top: root.msg.grouped ? 2px : 6px;
         padding-bottom: root.msg.series-last ? 2px : 0px;
@@ -238,9 +384,10 @@ export component MessageBubble inherits Rectangle {
         }
         if !root.msg.service: HorizontalLayout {
             alignment: root.msg.mine ? end : start;
-            padding-left: 12px;
+            padding-left: root.selecting ? 44px : 12px;
             padding-right: 16px;
             spacing: 8px;
+
             // Others in a group: the avatar sits next to the last bubble of a series.
             if root.others-avatar: VerticalLayout {
                 alignment: end;
@@ -249,7 +396,13 @@ export component MessageBubble inherits Rectangle {
                     size: 32px;
                     initials: root.msg.initials;
                     color-index: root.msg.avatar;
+                    picture: root.msg.picture;
+                    has-picture: root.msg.has-picture;
                     ring-color: Theme.bg-content;
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { X2.show-profile(root.msg.author-id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                    }
                 }
             }
             if root.msg.mine: ReplySlot {
@@ -354,7 +507,16 @@ export component MessageBubble inherits Rectangle {
                 ContextMenuArea {
                     touch := TouchArea {
                         // Double click answers, like Telegram Desktop.
-                        double-clicked => { if root.can-write && !root.msg.deleted && !root.msg.failed { root.reply(); } }
+                        double-clicked => { if root.can-write && !root.msg.deleted && !root.msg.failed && !root.selecting { root.reply(); } }
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                if e.modifiers.shift {
+                                    X2.select-toggle(root.msg.key, root.selecting);
+                                } else if root.selecting {
+                                    X2.select-toggle(root.msg.key, false);
+                                }
+                            }
+                        }
                     }
                     Menu {
                         if !root.msg.deleted && !root.msg.failed && root.can-write: MenuItem {
@@ -386,28 +548,76 @@ export component MessageBubble inherits Rectangle {
                             activated => { root.discard(); }
                         }
                         if root.extras && root.msg.read-by != "": MenuItem {
-                            title: root.msg.read-by;
+                            title: "✓✓ " + root.msg.read-by;
                             enabled: false;
                         }
-                        if root.extras && !root.msg.deleted && !root.msg.failed && !root.busy: MenuItem {
-                            title: "Реакция 👍";
-                            activated => { root.react("👍", false); }
+                        if root.extras && root.can-act: Menu {
+                            title: "Реакции";
+                            MenuItem { title: "👍"; activated => { root.react("👍", false); } }
+                            MenuItem { title: "❤️"; activated => { root.react("❤️", false); } }
+                            MenuItem { title: "😂"; activated => { root.react("😂", false); } }
+                            MenuItem { title: "😮"; activated => { root.react("😮", false); } }
+                            MenuItem { title: "😢"; activated => { root.react("😢", false); } }
+                            MenuItem { title: "🔥"; activated => { root.react("🔥", false); } }
+                            MenuItem { title: "Другая…"; activated => { root.react-more(); } }
                         }
-                        if root.extras && !root.msg.deleted && !root.msg.failed && !root.busy: MenuItem {
+                        if X2.can-forward && root.can-act: MenuItem {
+                            title: "Переслать";
+                            activated => { X2.forward-start(root.msg.key); }
+                        }
+                        if X2.can-pins && root.can-act: MenuItem {
                             title: root.msg.pinned ? "Открепить" : "Закрепить";
                             activated => { root.pin(!root.msg.pinned); }
                         }
-                        if root.extras && !root.msg.deleted && !root.msg.failed && !root.busy: MenuItem {
-                            title: "Переслать в «Избранное»";
-                            activated => { root.forward-saved(); }
+                        if root.can-act: MenuItem {
+                            title: "Выбрать";
+                            activated => { X2.select-toggle(root.msg.key, false); }
                         }
-                        if root.extras && !root.msg.failed && !root.busy: MenuItem {
+                        if X2.can-hide && !root.msg.failed && !root.busy: MenuItem {
                             title: "Удалить у меня";
                             activated => { root.hide(); }
                         }
                         if root.msg.mine && !root.msg.deleted && !root.msg.failed && !root.busy: MenuItem {
                             title: "Удалить у всех";
                             activated => { root.delete(); }
+                        }
+                    }
+                }
+                // Quick reactions beside the bubble on hover (FEATURES_PLAN 2.1).
+                if hover.has-hover && root.extras && root.can-act && !root.selecting: Rectangle {
+                    init => { X2.need-quick-reactions(); }
+                    x: root.msg.mine ? -self.width - 34px : parent.width + 34px;
+                    y: max(0px, parent.height - self.height - 2px);
+                    width: quick.preferred-width + 8px;
+                    height: 32px;
+                    border-radius: 16px;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    quick := HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        alignment: center;
+                        for q in X2.quick-reactions: QuickReaction {
+                            y: 2px;
+                            emoji: q.text;
+                            picture: q.image;
+                            has-picture: q.has-image;
+                            clicked => { root.react(q.text, false); }
+                        }
+                        Rectangle {
+                            y: 2px;
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 14px;
+                            background: more-touch.has-hover ? Theme.selected : transparent;
+                            accessible-role: button;
+                            accessible-label: "Другая реакция";
+                            more-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.react-more(); }
+                            }
+                            Icon { icon: Icons.plus; size: 16px; tint: Theme.text-muted; }
                         }
                     }
                 }
@@ -424,6 +634,10 @@ export component MessageBubble inherits Rectangle {
                         font-size: 13px;
                         font-weight: 700;
                         overflow: elide;
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { X2.show-profile(root.msg.author-id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                        }
                     }
                     if root.msg.forwarded != "" && !root.msg.deleted: Text {
                         text: root.msg.forwarded;
@@ -482,18 +696,66 @@ export component MessageBubble inherits Rectangle {
                             font-italic: true;
                         }
                     }
-                    if root.msg.attachment-id != "" && !root.msg.deleted: Rectangle {
+                    // A voice message: player instead of the file row.
+                    if root.msg.voice && !root.msg.deleted: VoicePlayer {
+                        msg: root.msg;
+                        tint: root.meta-tint;
+                    }
+                    // An album: two columns of thumbnails, a click opens the viewer.
+                    if root.msg.album.length > 1 && !root.msg.deleted: album-box := Rectangle {
+                        property <length> cell: (min(320px, root.max-bubble - 20px) - 2px) / 2;
+                        width: min(320px, root.max-bubble - 20px);
+                        height: ceil(root.msg.album.length / 2) * (self.cell * 0.8 + 2px) - 2px;
+                        for c[i] in root.msg.album: Rectangle {
+                            property <bool> wide: i == root.msg.album.length - 1 && mod(root.msg.album.length, 2) == 1;
+                            x: self.wide ? 0px : mod(i, 2) * (album-box.cell + 2px);
+                            y: floor(i / 2) * (album-box.cell * 0.8 + 2px);
+                            width: self.wide ? album-box.width : album-box.cell;
+                            height: album-box.cell * 0.8;
+                            border-radius: 6px;
+                            clip: true;
+                            background: root.msg.mine ? #00000014 : Theme.hover;
+                            accessible-role: button;
+                            accessible-label: "Открыть фото";
+                            accessible-action-default => { X2.open-viewer(c.id); }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { if !root.selecting { X2.open-viewer(c.id); } }
+                            }
+                            if c.ready: Image {
+                                width: 100%;
+                                height: 100%;
+                                source: c.image;
+                                image-fit: cover;
+                            }
+                            if !c.ready: Icon {
+                                icon: Icons.image;
+                                size: 22px;
+                                tint: Theme.text-faint;
+                            }
+                        }
+                    }
+                    if root.msg.attachment-id != "" && !root.msg.deleted && !root.msg.voice && root.msg.album.length <= 1: Rectangle {
                         width: min(320px, root.max-bubble - 20px);
                         height: root.msg.attachment-image-ready ? 200px : 48px;
                         border-radius: 8px;
                         clip: true;
                         background: root.msg.attachment-image-ready ? transparent : (root.msg.mine ? #00000014 : Theme.hover);
                         accessible-role: button;
-                        accessible-label: "Скачать " + root.msg.attachment-name;
-                        accessible-action-default => { root.download(root.msg.attachment-id); }
+                        accessible-label: (root.msg.attachment-is-image ? "Открыть " : "Скачать ") + root.msg.attachment-name;
+                        accessible-action-default => {
+                            if root.msg.attachment-is-image { X2.open-viewer(root.msg.attachment-id); } else { root.download(root.msg.attachment-id); }
+                        }
                         TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.download(root.msg.attachment-id); }
+                            clicked => {
+                                if root.selecting {
+                                } else if root.msg.attachment-is-image {
+                                    X2.open-viewer(root.msg.attachment-id);
+                                } else {
+                                    root.download(root.msg.attachment-id);
+                                }
+                            }
                         }
                         if root.msg.attachment-image-ready: Image {
                             width: 100%;
@@ -536,18 +798,70 @@ export component MessageBubble inherits Rectangle {
                             }
                         }
                     }
-                    if root.msg.more-files > 0 && !root.msg.deleted: Text {
+                    if root.msg.more-files > 0 && !root.msg.deleted && root.msg.album.length <= 1: Text {
                         text: "и ещё файлов: " + root.msg.more-files;
                         color: Theme.text-muted;
                         font-size: 12px;
                     }
-                    if !root.msg.deleted && root.msg.body != "": Text {
+                    if !root.msg.deleted && root.msg.body != "" && !root.msg.rich: Text {
                         text: root.msg.body;
                         wrap: word-wrap;
                         color: root.busy ? Theme.text-muted : Theme.text-strong;
                         font-size: 14px;
                     }
-                    if root.msg.link != "": HorizontalLayout {
+                    // Formatting, mentions, links and spoilers (markup prepared in Rust).
+                    if !root.msg.deleted && root.msg.body != "" && root.msg.rich: StyledText {
+                        text: root.msg.styled;
+                        default-color: root.busy ? Theme.text-muted : Theme.text-strong;
+                        default-font-size: 14px;
+                        link-color: Theme.accent-text;
+                        link-clicked(url) => { X2.styled-link(root.msg.key, url); }
+                    }
+                    // Link preview card (FEATURES_PLAN 4.7).
+                    if root.msg.link-title != "" && !root.msg.deleted: Rectangle {
+                        border-radius: 6px;
+                        background: root.msg.mine ? #00000014 : Theme.hover;
+                        clip: true;
+                        accessible-role: button;
+                        accessible-label: root.msg.link-title;
+                        accessible-action-default => { root.open-link(root.msg.link); }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-link(root.msg.link); }
+                        }
+                        HorizontalLayout {
+                            Rectangle { width: 3px; background: Theme.accent; }
+                            VerticalLayout {
+                                padding: 6px;
+                                padding-left: 8px;
+                                spacing: 2px;
+                                if root.msg.link-site != "": Text {
+                                    text: root.msg.link-site;
+                                    color: Theme.accent-text;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.msg.link-title;
+                                    color: Theme.text-strong;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                    max-height: 36px;
+                                }
+                                if root.msg.link-desc != "": Text {
+                                    text: root.msg.link-desc;
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    max-height: 32px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                    if root.msg.link != "" && root.msg.link-title == "" && !root.msg.rich: HorizontalLayout {
                         spacing: 5px;
                         alignment: start;
                         Icon {
@@ -600,7 +914,28 @@ export component MessageBubble inherits Rectangle {
             spacing: 4px;
             for r in root.msg.reactions: Rectangle {
                 height: 22px;
-                width: chip-text.preferred-width + 16px;
+                width: r.has-image ? 44px + (r.count > 9 ? 8px : 0px) : chip-width.preferred-width + 16px;
+                chip-width := Text {
+                    visible: false;
+                    text: r.emoji + " " + r.count;
+                    font-size: 12px;
+                }
+                // Who reacted, on hover (FEATURES_PLAN 2.1).
+                if chip-touch.has-hover && r.names != "": Rectangle {
+                    x: 0px;
+                    y: -self.height - 4px;
+                    width: who.preferred-width + 16px;
+                    height: 24px;
+                    border-radius: 6px;
+                    background: Theme.bg-floating;
+                    who := Text {
+                        text: r.names;
+                        color: #f1f2f4;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
                 border-radius: 11px;
                 background: r.mine ? Theme.accent.with-alpha(0.18) : Theme.service-pill;
                 border-width: 1px;
@@ -608,16 +943,33 @@ export component MessageBubble inherits Rectangle {
                 accessible-role: button;
                 accessible-label: r.emoji + " " + r.count + ": " + r.names;
                 accessible-action-default => { root.react(r.emoji, r.mine); }
-                TouchArea {
+                chip-touch := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { root.react(r.emoji, r.mine); }
                 }
-                chip-text := Text {
+                if !r.has-image: chip-text := Text {
                     text: r.emoji + " " + r.count;
                     color: Theme.text-strong;
                     font-size: 12px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
+                }
+                if r.has-image: HorizontalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    Image {
+                        y: (parent.height - self.height) / 2;
+                        width: 15px;
+                        height: 15px;
+                        source: r.image;
+                        image-fit: contain;
+                    }
+                    Text {
+                        text: r.count;
+                        color: Theme.text-strong;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }

@@ -86,6 +86,22 @@ enum Scene {
     Narrow,
     // 2.x phases 2, 4, 5: the minimal interface of the new functions.
     Messaging2x,
+    // 2.x full interface (phases 2, 4, 5, 6).
+    Friends,
+    Feed2x,
+    Select2x,
+    Mention2x,
+    Forward2x,
+    Viewer2x,
+    Crop2x,
+    Card2x,
+    Search2x,
+    ChatSearch2x,
+    Recording2x,
+    Pins2x,
+    StatusMenu,
+    SettingsProfile,
+    SettingsAdvanced,
 }
 
 impl Scene {
@@ -113,6 +129,21 @@ impl Scene {
             Scene::NewGroup => "new-group",
             Scene::Narrow => "narrow-column",
             Scene::Messaging2x => "messaging-2x",
+            Scene::Friends => "friends",
+            Scene::Feed2x => "feed-2x",
+            Scene::Select2x => "multi-select",
+            Scene::Mention2x => "mention-popup",
+            Scene::Forward2x => "forward-dialog",
+            Scene::Viewer2x => "photo-viewer",
+            Scene::Crop2x => "avatar-crop",
+            Scene::Card2x => "profile-card",
+            Scene::Search2x => "search-all",
+            Scene::ChatSearch2x => "search-chat",
+            Scene::Recording2x => "voice-recording",
+            Scene::Pins2x => "pins",
+            Scene::StatusMenu => "status-menu",
+            Scene::SettingsProfile => "settings-profile",
+            Scene::SettingsAdvanced => "settings-advanced",
         }
     }
 }
@@ -455,11 +486,16 @@ fn rows(list: &[MessageView]) -> ModelRc<MessageRow> {
                 reactions: ModelRc::new(VecModel::from(
                     r.reactions
                         .into_iter()
-                        .map(|(emoji, count, mine, names)| ReactionChip {
-                            emoji: emoji.into(),
-                            count,
-                            mine,
-                            names: names.into(),
+                        .map(|(emoji, count, mine, names)| {
+                            let picture = emoji_image(&emoji);
+                            ReactionChip {
+                                has_image: picture.is_some(),
+                                image: picture.unwrap_or_default(),
+                                emoji: emoji.into(),
+                                count,
+                                mine,
+                                names: names.into(),
+                            }
                         })
                         .collect::<Vec<_>>(),
                 )),
@@ -468,6 +504,7 @@ fn rows(list: &[MessageView]) -> ModelRc<MessageRow> {
                 mention: r.mention,
                 read_by: r.read_by.into(),
                 more_files: r.more_files,
+                ..Default::default()
             };
             if let Some(img) = emoji {
                 row.has_emoji_image = true;
@@ -617,6 +654,13 @@ fn group_members() -> ModelRc<GroupMemberRow> {
             speaking: m.user_id == "u-bob",
             is_self: m.user_id == "u-me",
             header: header.into(),
+            status: if m.user_id == "u-gleb" {
+                "делаю звук".into()
+            } else {
+                "".into()
+            },
+            dnd: m.user_id == "u-gleb",
+            ..Default::default()
         })
         .collect();
     ModelRc::new(VecModel::from(rows))
@@ -867,6 +911,42 @@ fn fill(ui: &MainWindow, scene: Scene) {
             }
             ui.set_conversations(ModelRc::new(VecModel::from(rows_list)));
         }
+        Scene::Friends | Scene::StatusMenu => fill_friends(ui),
+        Scene::Feed2x
+        | Scene::Select2x
+        | Scene::Mention2x
+        | Scene::Forward2x
+        | Scene::Viewer2x
+        | Scene::Card2x
+        | Scene::ChatSearch2x
+        | Scene::Recording2x
+        | Scene::Pins2x
+        | Scene::Search2x => fill_feed_2x(ui, scene),
+        Scene::Crop2x | Scene::SettingsProfile | Scene::SettingsAdvanced => {
+            let x = ui.global::<X2>();
+            x.set_can_avatars(true);
+            x.set_can_statuses(true);
+            x.set_self_about("Делаю интерфейс и звук".into());
+            x.set_self_presence(1);
+            x.set_self_status_text("доделываю макет".into());
+            x.set_self_picture(round_picture(chat::avatar_index("u-me"), false));
+            x.set_self_has_picture(true);
+            x.set_autostart(true);
+            x.set_quiet_hours(true);
+            ui.set_app_settings_open(true);
+            ui.set_user_username("alice".into());
+            ui.set_settings_section(match scene {
+                Scene::SettingsAdvanced => 6,
+                _ => 8,
+            });
+            if scene == Scene::Crop2x {
+                x.set_crop_image(fake_screen(900, 600));
+                x.set_crop_left(0.2);
+                x.set_crop_top(0.05);
+                x.set_crop_side(0.85);
+                x.set_crop_open(true);
+            }
+        }
         Scene::Emoji | Scene::Attachment | Scene::NewGroup | Scene::Narrow => {
             ui.set_current_conversation("c-bob".into());
             ui.set_chat_title("Борис".into());
@@ -1022,6 +1102,7 @@ fn fill(ui: &MainWindow, scene: Scene) {
                     current: false,
                 },
             ])));
+            ui.global::<X2>().set_quiet_hours(true);
             ui.set_settings_section(match scene {
                 Scene::SettingsLook => 5,
                 Scene::SettingsAlerts => 4,
@@ -1075,6 +1156,8 @@ fn render(
         Scene::Emoji => "emoji",
         Scene::MicMenu => "mic",
         Scene::MemberMenu => "member",
+        Scene::StatusMenu => "status",
+        Scene::Pins2x => "pins",
         _ => "",
     };
     if !popup.is_empty() {
@@ -1243,6 +1326,456 @@ fn scroll_bench() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A round avatar picture made the way the app makes them (a coloured gradient instead
+/// of somebody's photo: no real pictures in the repository).
+fn round_picture(seed: i32, group: bool) -> Image {
+    let size = 128u32;
+    let mut img = image::RgbaImage::new(size, size);
+    let hue = (seed.unsigned_abs() % 6) as u8;
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let a = (x * 255 / size) as u8;
+        let b = (y * 255 / size) as u8;
+        *p = match hue {
+            0 => image::Rgba([200, 120 + a / 4, 60 + b / 3, 255]),
+            1 => image::Rgba([70 + a / 4, 120, 190 + b / 5, 255]),
+            2 => image::Rgba([90, 160 + a / 5, 110 + b / 4, 255]),
+            3 => image::Rgba([170 + b / 4, 100, 190, 255]),
+            4 => image::Rgba([210, 170 + a / 6, 80, 255]),
+            _ => image::Rgba([90 + b / 4, 190, 180, 255]),
+        };
+    }
+    let mut png_bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut png_bytes, image::ImageFormat::Png)
+        .expect("png");
+    let (w, h, px) =
+        turbo_pancake_desktop::pictures::avatar(png_bytes.get_ref(), 128, group).expect("avatar");
+    Image::from_rgba8(SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+        &px, w, h,
+    ))
+}
+
+/// A colour emoji picture as the app draws it.
+fn emoji_image(text: &str) -> Option<Image> {
+    turbo_pancake_desktop::emoji_render::render(text, 32, 1).map(|(w, h, px)| {
+        Image::from_rgba8_premultiplied(SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+            &px, w, h,
+        ))
+    })
+}
+
+/// The Friends page (FEATURES_PLAN 2.2, mockup «4. Друзья»).
+fn fill_friends(ui: &MainWindow) {
+    ui.set_current_conversation("".into());
+    let x = ui.global::<X2>();
+    x.set_can_friends(true);
+    x.set_can_saved(true);
+    x.set_can_search(true);
+    x.set_missed_total(1);
+    x.set_self_presence(0);
+    x.set_self_status_text("в отпуске до понедельника".into());
+    let friend =
+        |id: &str, name: &str, line: &str, online: bool, dnd: bool, voice: bool, pic: bool| {
+            FriendRow {
+                id: id.into(),
+                name: name.into(),
+                username: id.trim_start_matches("u-").into(),
+                initials: chat::initials(name).into(),
+                avatar: chat::avatar_index(id),
+                picture: if pic {
+                    round_picture(chat::avatar_index(id), false)
+                } else {
+                    Image::default()
+                },
+                has_picture: pic,
+                online,
+                dnd,
+                line: line.into(),
+                in_voice: voice,
+            }
+        };
+    x.set_friends(ModelRc::new(VecModel::from(vec![
+        friend(
+            "u-bob",
+            "Борис",
+            "в голосе: Команда проекта",
+            true,
+            false,
+            true,
+            true,
+        ),
+        friend(
+            "u-vera",
+            "Вера Смирнова",
+            "Не беспокоить · «доделываю макет»",
+            true,
+            true,
+            false,
+            false,
+        ),
+        friend("u-gleb", "Глеб", "в сети", true, false, false, true),
+    ])));
+    x.set_voice_rooms(ModelRc::new(VecModel::from(vec![VoiceRoom {
+        conversation_id: "c-team".into(),
+        title: "Команда проекта".into(),
+        people: ModelRc::new(VecModel::from(vec![
+            slint::SharedString::from("Борис"),
+            "Глеб".into(),
+            "Дина".into(),
+        ])),
+        count: 3,
+        joined: false,
+    }])));
+    x.set_missed_calls(ModelRc::new(VecModel::from(vec![MissedCall {
+        conversation_id: "c-gleb".into(),
+        name: "Глеб".into(),
+        initials: "Г".into(),
+        avatar: chat::avatar_index("u-gleb"),
+        picture: round_picture(chat::avatar_index("u-gleb"), false),
+        has_picture: true,
+        when: "вчера в 21:30".into(),
+    }])));
+    // Pictures in the list, "Избранное" on top.
+    let model = conversations();
+    let mut list: Vec<ConversationRow> = (0..slint::Model::row_count(&model))
+        .filter_map(|i| slint::Model::row_data(&model, i))
+        .collect();
+    for r in list.iter_mut() {
+        if r.id == "c-bob" || r.id == "c-gleb" {
+            r.picture = round_picture(r.avatar, false);
+            r.has_picture = true;
+        }
+        if r.id == "c-vera" {
+            r.dnd = true;
+        }
+    }
+    list.insert(
+        0,
+        ConversationRow {
+            id: "c-saved".into(),
+            title: "Избранное".into(),
+            last_text: "Ссылка на макеты".into(),
+            saved: true,
+            pinned: true,
+            ..Default::default()
+        },
+    );
+    ui.set_conversations(ModelRc::new(VecModel::from(list)));
+}
+
+/// The feed with the 2.x parts: formatting, mentions, links with a preview card, a voice
+/// message, an album, reactions; and the overlays over it.
+fn fill_feed_2x(ui: &MainWindow, scene: Scene) {
+    let x = ui.global::<X2>();
+    let quick: Vec<EmojiCell> = ["👍", "❤️", "😂", "😮", "🔥"]
+        .into_iter()
+        .map(|e| {
+            let picture = emoji_image(e);
+            EmojiCell {
+                text: e.into(),
+                has_image: picture.is_some(),
+                image: picture.unwrap_or_default(),
+            }
+        })
+        .collect();
+    x.set_quick_reactions(ModelRc::new(VecModel::from(quick)));
+    for f in [
+        X2::set_can_search,
+        X2::set_can_pins,
+        X2::set_can_forward,
+        X2::set_can_voice,
+        X2::set_can_avatars,
+        X2::set_can_hide,
+        X2::set_can_chat_settings,
+        X2::set_can_mentions,
+        X2::set_can_saved,
+    ] {
+        f(&x, true);
+    }
+    let group = scene == Scene::Mention2x;
+    if group {
+        ui.set_current_conversation("c-team".into());
+        ui.set_chat_title("Команда проекта".into());
+        ui.set_chat_group(true);
+        ui.set_chat_initials("КП".into());
+        ui.set_chat_avatar(chat::avatar_index("c-team"));
+        ui.set_group_members(group_members());
+        ui.set_messages(rows(&group_messages()));
+        ui.set_compose_text("Глеб, глянь @гл".into());
+        let m = |u: &str, n: &str| MentionItem {
+            username: u.into(),
+            name: n.into(),
+            initials: chat::initials(n).into(),
+            avatar: chat::avatar_index(u),
+            ..Default::default()
+        };
+        x.set_mentions(ModelRc::new(VecModel::from(vec![
+            m("gleb", "Глеб"),
+            m("glasha", "Глафира"),
+        ])));
+        ui.set_server_extras(true);
+        return;
+    }
+    ui.set_current_conversation("c-bob".into());
+    ui.set_chat_title("Борис".into());
+    ui.set_chat_username("bob".into());
+    ui.set_chat_initials("Б".into());
+    ui.set_chat_avatar(chat::avatar_index("u-bob"));
+    ui.set_chat_online(true);
+    ui.set_server_extras(true);
+    ui.set_right_panel_open(true);
+    ui.set_chat_common_groups("Команда проекта".into());
+    x.set_chat_picture(round_picture(chat::avatar_index("u-bob"), false));
+    x.set_chat_has_picture(true);
+    x.set_chat_about("Делаю звук и сборки. Пишите вечером.".into());
+    let me = ("u-me", "Алиса");
+    let bob = ("u-bob", "Борис");
+    let t = NOW_MS - 30 * MIN;
+    let mut list = vec![
+        message(
+            "f1",
+            bob,
+            t,
+            "**Важно:** релиз в __пятницу__, ~~в четверг~~ не успеваем. Команда `cargo test` зелёная, @alice глянь ||спойлер: будет торт||",
+            MessageState::Received,
+        ),
+        message(
+            "f2",
+            me,
+            t + MIN,
+            "Отлично! Вот макет: https://example.com/mockup",
+            MessageState::Read,
+        ),
+        message("f3", bob, t + 2 * MIN, "", MessageState::Received),
+        message("f4", me, t + 3 * MIN, "Фото со встречи", MessageState::Read),
+    ];
+    list.insert(
+        0,
+        message(
+            "f5",
+            bob,
+            t - 2 * MIN,
+            "```\nfn main() {\n    println!(\"ok\");\n}\n```",
+            MessageState::Received,
+        ),
+    );
+    list[3].attachment = Some(turbo_pancake_protocol::v1::Attachment {
+        attachment_id: "voice-1".into(),
+        file_name: "voice.ogg".into(),
+        voice: true,
+        duration_ms: 14_000,
+        waveform: (0..60u32).map(|i| ((i * 37 % 200) + 40) as u8).collect(),
+        ..Default::default()
+    });
+    let pic = |id: &str| turbo_pancake_protocol::v1::Attachment {
+        attachment_id: id.into(),
+        file_name: format!("{id}.jpg"),
+        image: true,
+        content_type: "image/jpeg".into(),
+        ..Default::default()
+    };
+    list[4].attachments = vec![pic("p1"), pic("p2"), pic("p3")];
+    list[4].attachment = Some(pic("p1"));
+    list[1].reactions = vec![turbo_pancake_messenger_client::ReactionView {
+        emoji: "🔥".into(),
+        count: 2,
+        mine: true,
+        names: vec!["Алиса".into(), "Вера".into()],
+    }];
+    list[1].mentions_me = true;
+    list[2].pinned = true;
+    let model = rows(&list);
+    let shown: Vec<MessageRow> = (0..slint::Model::row_count(&model))
+        .filter_map(|i| slint::Model::row_data(&model, i))
+        .map(|mut r| {
+            let m = list
+                .iter()
+                .find(|m| m.key == r.key.as_str())
+                .cloned()
+                .unwrap_or_default();
+            if turbo_pancake_desktop::rich::needs_markup(&m.body) {
+                let markup = turbo_pancake_desktop::rich::markup(
+                    &m.body,
+                    "alice",
+                    false,
+                    turbo_pancake_desktop::rich::Colors {
+                        mention: "#6fb3e0",
+                        mention_me: "#f2ac5c",
+                    },
+                );
+                r.rich = true;
+                r.styled = slint::StyledText::from_markdown(&markup).expect("markup");
+            }
+            if let Some(a) = m.attachment.as_ref().filter(|a| a.voice) {
+                r.voice = true;
+                r.voice_ms = a.duration_ms as i32;
+                r.wave = ModelRc::new(VecModel::from(
+                    a.waveform
+                        .iter()
+                        .map(|&b| f32::from(b) / 255.0)
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            if m.attachments.len() > 1 {
+                r.album = ModelRc::new(VecModel::from(
+                    m.attachments
+                        .iter()
+                        .map(|a| AlbumCell {
+                            id: a.attachment_id.clone().into(),
+                            image: fake_screen(240, 180),
+                            ready: true,
+                        })
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            if r.key == "f2" {
+                r.link_title = "Макет итогового интерфейса".into();
+                r.link_desc =
+                    "Компоновка Discord, переписка как в Telegram: пузыри, ✓✓, ответ внутри."
+                        .into();
+                r.link_site = "example.com".into();
+            }
+            if r.key == "f1" {
+                r.picture = round_picture(chat::avatar_index("u-bob"), false);
+                r.has_picture = true;
+                r.author_id = "u-bob".into();
+            }
+            if scene == Scene::Select2x && (r.key == "f2" || r.key == "f4") {
+                r.selected = true;
+            }
+            r
+        })
+        .collect();
+    ui.set_messages(ModelRc::new(VecModel::from(shown)));
+    ui.set_chat_media(ModelRc::new(VecModel::from(
+        (0..4)
+            .map(|i| MediaItem {
+                key: format!("p{i}").into(),
+                title: "фото.jpg".into(),
+                detail: "".into(),
+                image: fake_screen(160, 120),
+                has_image: true,
+            })
+            .collect::<Vec<_>>(),
+    )));
+    x.set_playing_key("f3".into());
+    x.set_play_progress(0.35);
+    x.set_play_ms(4_900);
+    x.set_play_speed(150);
+    ui.set_chat_status_line("печатает…".into());
+    ui.set_chat_typing_line("Борис печатает…".into());
+    match scene {
+        Scene::Select2x => {
+            x.set_selected_count(2);
+            x.set_selected_mine(true);
+        }
+        Scene::Forward2x => {
+            let target = |id: &str, title: &str, group: bool, picked: bool| ForwardTarget {
+                id: id.into(),
+                title: title.into(),
+                initials: chat::initials(title).into(),
+                avatar: chat::avatar_index(id),
+                group,
+                picked,
+                ..Default::default()
+            };
+            x.set_forward_what("Борис: Важно: релиз в пятницу…".into());
+            x.set_forward_targets(ModelRc::new(VecModel::from(vec![
+                ForwardTarget {
+                    id: "saved".into(),
+                    title: "Избранное".into(),
+                    initials: "★".into(),
+                    picked: true,
+                    ..Default::default()
+                },
+                target("c-team", "Команда проекта", true, true),
+                target("c-vera", "Вера Смирнова", false, false),
+                target("c-gleb", "Глеб", false, false),
+            ])));
+            x.set_forward_open(true);
+        }
+        Scene::Viewer2x => {
+            x.set_viewer_image(fake_screen(1600, 1000));
+            x.set_viewer_ready(true);
+            x.set_viewer_title("p2.jpg".into());
+            x.set_viewer_info("2 из 3 · Алиса · сегодня в 11:33".into());
+            x.set_viewer_open(true);
+        }
+        Scene::Card2x => {
+            x.set_card_name("Борис".into());
+            x.set_card_username("bob".into());
+            x.set_card_status("в сети · делаю звук".into());
+            x.set_card_about("Делаю звук и сборки. Пишите вечером.".into());
+            x.set_card_initials("Б".into());
+            x.set_card_avatar(chat::avatar_index("u-bob"));
+            x.set_card_picture(round_picture(chat::avatar_index("u-bob"), false));
+            x.set_card_has_picture(true);
+            x.set_card_presence(1);
+            x.set_card_x(380.0);
+            x.set_card_y(120.0);
+            x.set_card_open(true);
+        }
+        Scene::ChatSearch2x => {
+            x.set_chat_search_open(true);
+            x.set_chat_search_status("1 из 3".into());
+            ui.set_flash_key("f2".into());
+        }
+        Scene::Recording2x => {
+            x.set_recording(true);
+            x.set_rec_ms(7_400);
+            x.set_rec_level(0.6);
+            x.set_rec_locked(true);
+            ui.set_compose_text("".into());
+        }
+        Scene::Pins2x => {
+            x.set_pins(ModelRc::new(VecModel::from(vec![
+                PinItem {
+                    message_id: "f2".into(),
+                    author: "Алиса".into(),
+                    text: "Отлично! Вот макет: https://example.com/mockup".into(),
+                    when: "сегодня в 11:31".into(),
+                },
+                PinItem {
+                    message_id: "x".into(),
+                    author: "Вера Смирнова".into(),
+                    text: "Релиз в пятницу".into(),
+                    when: "вчера в 18:02".into(),
+                },
+            ])));
+        }
+        Scene::Search2x => {
+            x.set_search_open(true);
+            x.set_search_text("макет".into());
+            x.set_search_offline(true);
+            let hit = |chat: &str, author: &str, text: &str, when: &str| SearchItem {
+                conversation_id: "c-bob".into(),
+                message_id: "f2".into(),
+                sequence: 1,
+                chat: chat.into(),
+                author: author.into(),
+                text: text.into(),
+                when: when.into(),
+            };
+            x.set_search_hits(ModelRc::new(VecModel::from(vec![
+                hit(
+                    "Борис",
+                    "Алиса",
+                    "Отлично! Вот макет: https://example.com/mockup",
+                    "сегодня в 11:31",
+                ),
+                hit(
+                    "Команда проекта",
+                    "Вера Смирнова",
+                    "Макет главного окна утвердили, делаем ленту",
+                    "вчера в 18:02",
+                ),
+                hit("Избранное", "Алиса", "Ссылка на макеты", "12.11.2026 22:17"),
+            ])));
+        }
+        _ => {}
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--scroll-bench") {
         slint::platform::set_platform(Box::new(Offscreen)).map_err(|e| format!("{e:?}"))?;
@@ -1282,6 +1815,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Scene::NewGroup, None),
         (Scene::Narrow, None),
         (Scene::Messaging2x, None),
+        (Scene::Friends, None),
+        // The pointer over Борис' message shows the quick reactions.
+        (Scene::Feed2x, Some((560.0, 300.0))),
+        (Scene::Select2x, None),
+        (Scene::Mention2x, None),
+        (Scene::Forward2x, None),
+        (Scene::Viewer2x, None),
+        (Scene::Crop2x, None),
+        (Scene::Card2x, None),
+        (Scene::Search2x, None),
+        (Scene::ChatSearch2x, None),
+        (Scene::Recording2x, None),
+        (Scene::Pins2x, None),
+        (Scene::StatusMenu, None),
+        (Scene::SettingsProfile, None),
+        (Scene::SettingsAdvanced, None),
     ];
     for (scene, pointer) in scenes {
         for dark in [true, false] {
@@ -1303,6 +1852,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &out,
             &format!("compact-chat-{theme}.png"),
             Scene::Chat,
+            dark,
+            (760, 760),
+            1.0,
+            None,
+        )?;
+        render(
+            &out,
+            &format!("compact-friends-{theme}.png"),
+            Scene::Friends,
+            dark,
+            (760, 760),
+            1.0,
+            None,
+        )?;
+        render(
+            &out,
+            &format!("compact-feed-2x-{theme}.png"),
+            Scene::Feed2x,
             dark,
             (760, 760),
             1.0,

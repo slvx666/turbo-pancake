@@ -26,6 +26,17 @@ export struct ReactionChip {
     mine: bool,
     // "Борис, Вера" (who reacted).
     names: string,
+    // A colour picture of the emoji where the system draws one.
+    image: image,
+    has-image: bool,
+}
+
+// One picture of an album (2.x phase 4): the thumbnail or, until it is loaded, the
+// blurred tiny preview.
+export struct AlbumCell {
+    id: string,
+    image: image,
+    ready: bool,
 }
 
 export struct MessageRow {
@@ -87,6 +98,22 @@ export struct MessageRow {
     mention: bool,
     read-by: string,
     more-files: int,
+    // 2.x full interface: formatted text (StyledText markup prepared in Rust), the row
+    // picked in multi-select, a voice message (length, waveform 0..1), an album, the link
+    // preview card, the author's id and picture.
+    rich: bool,
+    styled: styled-text,
+    selected: bool,
+    voice: bool,
+    voice-ms: int,
+    wave: [float],
+    album: [AlbumCell],
+    link-title: string,
+    link-desc: string,
+    link-site: string,
+    author-id: string,
+    picture: image,
+    has-picture: bool,
 }
 
 // The sticker panel.
@@ -130,6 +157,11 @@ export struct GroupMemberRow {
     is-self: bool,
     // "В ГОЛОСЕ — 2" on the first member of a block, else "".
     header: string,
+    picture: image,
+    has-picture: bool,
+    // "не беспокоить", the status line, or "".
+    status: string,
+    dnd: bool,
 }
 
 // The right panel's "Медиа / Файлы / Ссылки" (from the loaded part of the chat).

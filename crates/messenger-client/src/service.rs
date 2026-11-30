@@ -282,6 +282,12 @@ pub enum Command {
     RemoveFriend {
         user_id: String,
     },
+    // ---- 2.x phase 6 ----
+    /// Every cached message of a conversation, for the history export (answered by
+    /// `Export`; works offline).
+    ExportHistory {
+        conversation_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -391,6 +397,11 @@ pub enum Update {
     /// "Last seen" privacy of this user (after `SetLastSeenHidden` and every connect).
     Privacy {
         last_seen_hidden: bool,
+    },
+    /// The cached history of a conversation, oldest first (`ExportHistory`).
+    Export {
+        conversation_id: String,
+        messages: Vec<MessageView>,
     },
 }
 
@@ -895,6 +906,7 @@ impl Worker {
             | Command::SetStatus { .. }
             | Command::SetAbout { .. }
             | Command::SetLastSeenHidden { .. }
+            | Command::ExportHistory { .. }
             | Command::Typing { .. }) => self.queries(cmd).await,
             other => {
                 let flush = self.ws.is_some();
@@ -1214,6 +1226,7 @@ impl Worker {
             | Command::SetStatus { .. }
             | Command::SetAbout { .. }
             | Command::SetLastSeenHidden { .. }
+            | Command::ExportHistory { .. }
             | Command::Typing { .. } => unreachable!("handled by worker"),
         }
         Ok((None, ch))
@@ -1278,6 +1291,14 @@ impl Worker {
             Command::Typing { conversation_id } => {
                 engine.typing(&conversation_id).await.map(|_| None)
             }
+            Command::ExportHistory { conversation_id } => engine
+                .message_views(&conversation_id, 1_000_000)
+                .map(|messages| {
+                    Some(Update::Export {
+                        conversation_id,
+                        messages,
+                    })
+                }),
             Command::FetchThumbnail { attachment_id } => {
                 let path = self
                     .files_dir(&me_id, "thumbnails")

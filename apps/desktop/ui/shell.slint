@@ -3,8 +3,9 @@
 // attachment preview, the "new group" picker. Data is prepared in Rust; these only draw.
 
 import { Slider, ScrollView, ListView } from "std-widgets.slint";
-import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, SectionHeader, Avatar, Field, Card } from "theme.slint";
+import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, SectionHeader, Avatar, Field, Card, Toggle } from "theme.slint";
 import { GroupMemberRow, MediaItem, EmojiCell, EmojiSection, StickerItem, FriendPick } from "models.slint";
+import { X2, MuteChoices } from "x2.slint";
 
 // A plain row button of a menu / panel.
 export component PanelAction inherits Rectangle {
@@ -215,6 +216,16 @@ export component RightPanel inherits Rectangle {
     property <int> tab;
     property <[MediaItem]> listed: root.tab == 1 ? root.files : root.links;
     background: Theme.bg-sidebar;
+    mute-menu := PopupWindow {
+        x: 16px;
+        y: root.height - 200px;
+        width: 200px;
+        close-policy: close-on-click-outside;
+        MuteChoices {
+            muted: root.muted;
+            picked(m) => { mute-menu.close(); X2.mute-chat("", m); }
+        }
+    }
     Rectangle {
         x: 0px;
         width: 1px;
@@ -244,6 +255,8 @@ export component RightPanel inherits Rectangle {
                         size: 80px;
                         initials: root.initials;
                         color-index: root.avatar;
+                        picture: X2.chat-picture;
+                        has-picture: X2.chat-has-picture;
                     }
                 }
             }
@@ -276,6 +289,14 @@ export component RightPanel inherits Rectangle {
                     padding: 12px;
                     padding-top: 10px;
                     spacing: 4px;
+                    if X2.chat-about != "": SectionHeader { text: "О СЕБЕ"; }
+                    if X2.chat-about != "": Text {
+                        text: X2.chat-about;
+                        color: Theme.text-normal;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    if X2.chat-about != "": Rectangle { height: 6px; }
                     SectionHeader { text: root.common-groups == "" ? "ОБЩИХ ГРУПП НЕТ" : "ОБЩИЕ ГРУППЫ"; }
                     if root.common-groups != "": Text {
                         text: root.common-groups;
@@ -348,7 +369,7 @@ export component RightPanel inherits Rectangle {
                         }
                     }
                     if root.media.length == 0: Text {
-                        text: "Фото из загруженной части чата появятся здесь.";
+                        text: "Фото из этого чата появятся здесь.";
                         color: Theme.text-faint;
                         font-size: 12px;
                         wrap: word-wrap;
@@ -400,7 +421,7 @@ export component RightPanel inherits Rectangle {
                 }
             }
             if root.tab != 0 && root.listed.length == 0: Text {
-                text: root.tab == 1 ? "Файлов в загруженной части чата нет." : "Ссылок в загруженной части чата нет.";
+                text: root.tab == 1 ? "Файлов в этом чате нет." : "Ссылок в этом чате нет.";
                 color: Theme.text-faint;
                 font-size: 12px;
                 wrap: word-wrap;
@@ -413,9 +434,9 @@ export component RightPanel inherits Rectangle {
             spacing: 4px;
             Rectangle { height: 1px; background: Theme.separator; }
             if root.mute-available: PanelAction {
-                text: root.muted ? "Включить звук" : "Без звука";
-                icon: root.muted ? Icons.bell : Icons.bell-off;
-                clicked => { root.toggle-mute(); }
+                text: root.muted ? "Без звука · включить" : "Без звука ›";
+                icon: root.muted ? Icons.bell-off : Icons.bell;
+                clicked => { mute-menu.show(); }
             }
             PanelAction {
                 text: root.blocked-by-me ? "Разблокировать" : "Заблокировать";
@@ -440,6 +461,12 @@ export component RightPanel inherits Rectangle {
                 group: true;
                 initials: root.initials;
                 color-index: root.avatar;
+                picture: X2.chat-picture;
+                has-picture: X2.chat-has-picture;
+                TouchArea {
+                    mouse-cursor: X2.can-avatars ? pointer : default;
+                    clicked => { if X2.can-avatars { X2.pick-avatar(true); } }
+                }
             }
             if !root.renaming: Text {
                 text: root.title;
@@ -488,7 +515,10 @@ export component RightPanel inherits Rectangle {
                 }
                 member-row := Rectangle {
                     height: 44px;
-                    touch := TouchArea { }
+                    touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { X2.show-profile(m.id, self.absolute-position.x - 310px, self.absolute-position.y); }
+                    }
                     Rectangle {
                         x: 8px;
                         width: parent.width - 16px;
@@ -509,8 +539,10 @@ export component RightPanel inherits Rectangle {
                                     size: 30px;
                                     initials: m.initials;
                                     color-index: m.avatar;
+                                    picture: m.picture;
+                                    has-picture: m.has-picture;
                                     ring-color: Theme.bg-sidebar;
-                                    presence: m.online ? 1 : 0;
+                                    presence: m.online ? (m.dnd ? 3 : 1) : 0;
                                 }
                             }
                             VerticalLayout {
@@ -522,10 +554,11 @@ export component RightPanel inherits Rectangle {
                                     font-size: 13px;
                                     overflow: elide;
                                 }
-                                if m.creator: Text {
-                                    text: "создатель группы";
+                                if m.creator || m.status != "": Text {
+                                    text: m.status != "" ? m.status : "создатель группы";
                                     color: Theme.text-faint;
                                     font-size: 11px;
+                                    overflow: elide;
                                 }
                             }
                             if m.in-voice: Icon {
@@ -839,7 +872,8 @@ export component AttachmentPreview inherits Rectangle {
                 padding: 18px;
                 spacing: 12px;
                 Text {
-                    text: root.is-image ? "Отправить фото" : "Отправить файл";
+                    text: X2.pending-count > 1 ? "Отправить файлы: " + X2.pending-count + (X2.pending-count <= 10 ? " (альбом)" : "")
+                        : root.is-image ? "Отправить фото" : "Отправить файл";
                     color: Theme.text-strong;
                     font-size: 17px;
                     font-weight: 700;
@@ -885,10 +919,25 @@ export component AttachmentPreview inherits Rectangle {
                             overflow: elide;
                         }
                         Text {
-                            text: root.size;
+                            text: X2.pending-count > 1 ? root.size + " · и ещё " + (X2.pending-count - 1) : root.size;
                             color: Theme.text-muted;
                             font-size: 12px;
                         }
+                    }
+                }
+                // Photos are made lighter before sending (FEATURES_PLAN 4.5).
+                if root.is-image: HorizontalLayout {
+                    spacing: 10px;
+                    Toggle {
+                        checked: X2.compress-photos;
+                        label: "Сжать фото";
+                        toggled(on) => { X2.compress-photos = on; X2.compress-changed(on); }
+                    }
+                    Text {
+                        text: "Сжать фото (до 2560 px, быстрее отправляется)";
+                        color: Theme.text-normal;
+                        font-size: 13px;
+                        vertical-alignment: center;
                     }
                 }
                 caption-field := Field {

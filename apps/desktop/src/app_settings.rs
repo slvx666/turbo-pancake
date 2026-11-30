@@ -132,6 +132,14 @@ pub struct AppSettings {
     pub recent_emoji: Vec<String>,
     /// UI sounds the user switched off, by `sounds::Cue` key.
     pub muted_cues: Vec<String>,
+    /// "Не беспокоить" by schedule (FEATURES_PLAN 6.3), minutes after local midnight.
+    pub quiet_hours: bool,
+    pub quiet_from: u32,
+    pub quiet_to: u32,
+    /// Photos are made lighter before sending (FEATURES_PLAN 4.5).
+    pub compress_photos: bool,
+    /// Voice message playback speed, percent (100, 150, 200).
+    pub voice_speed: u32,
 }
 
 impl Default for AppSettings {
@@ -162,6 +170,11 @@ impl Default for AppSettings {
             share_volume: 100,
             recent_emoji: Vec::new(),
             muted_cues: Vec::new(),
+            quiet_hours: false,
+            quiet_from: 23 * 60,
+            quiet_to: 8 * 60,
+            compress_photos: true,
+            voice_speed: 100,
         }
     }
 }
@@ -277,6 +290,26 @@ impl AppSettings {
                 }
                 "recent_emoji" => s.recent_emoji = token_list(raw, RECENT_EMOJI_MAX),
                 "muted_cues" => s.muted_cues = token_list(raw, 32),
+                "quiet_hours" => s.quiet_hours = value.unwrap_or(s.quiet_hours),
+                "quiet_from" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.quiet_from = v % 1440;
+                    }
+                }
+                "quiet_to" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.quiet_to = v % 1440;
+                    }
+                }
+                "compress_photos" => s.compress_photos = value.unwrap_or(s.compress_photos),
+                "voice_speed" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.voice_speed = match v {
+                            150 | 200 => v,
+                            _ => 100,
+                        };
+                    }
+                }
                 "sound_volume" => {
                     if let Ok(v) = raw.parse::<u32>() {
                         s.sound_volume = v.min(100) as u8;
@@ -325,6 +358,18 @@ impl AppSettings {
             self.share_volume,
             self.recent_emoji.join(","),
             self.muted_cues.join(","),
+        ) + &format!(
+            "quiet_hours={}
+quiet_from={}
+quiet_to={}
+compress_photos={}
+voice_speed={}
+",
+            self.quiet_hours,
+            self.quiet_from,
+            self.quiet_to,
+            self.compress_photos,
+            self.voice_speed,
         )
     }
 
@@ -404,6 +449,11 @@ mod tests {
             share_volume: 60,
             recent_emoji: vec!["👍".into(), "😂".into()],
             muted_cues: vec!["message".into()],
+            quiet_hours: true,
+            quiet_from: 22 * 60 + 30,
+            quiet_to: 7 * 60,
+            compress_photos: false,
+            voice_speed: 150,
         };
         assert_eq!(AppSettings::parse(&s.to_text()), s);
         assert_eq!(AppSettings::parse(""), AppSettings::default());

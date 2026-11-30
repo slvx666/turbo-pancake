@@ -8,6 +8,7 @@ import { MemberRow, ShareRow, MessageRow, StickerItem, GroupMemberRow, MediaItem
 import { MessageBubble } from "feed.slint";
 import { CallStrip } from "call_strip.slint";
 import { DeviceMenu, RightPanel, EmojiPanel } from "shell.slint";
+import { X2, ChatSearchBar, PinsList, MentionPopup, SelectionBar, RecordBar, MuteChoices, StatusMenu } from "x2.slint";
 
 export struct ConversationRow {
     id: string,
@@ -34,6 +35,11 @@ export struct ConversationRow {
     muted: bool,
     mentions: int,
     pinned: bool,
+    // 2.x: the picture, "Избранное", the peer's "не беспокоить".
+    picture: image,
+    has-picture: bool,
+    saved: bool,
+    dnd: bool,
 }
 
 
@@ -48,6 +54,32 @@ component ConversationItem inherits Rectangle {
     accessible-role: button;
     accessible-label: root.item.title + (root.item.unread > 0 ? ", непрочитанных: " + root.item.unread : "");
     accessible-action-default => { root.clicked(); }
+    // Right click (FEATURES_PLAN 2.1): read, mute, pin, profile, clear / delete / leave.
+    ContextMenuArea {
+        enabled: root.icon == "" && root.item.id != "";
+        Menu {
+            if root.item.unread > 0: MenuItem { title: "Отметить прочитанным"; activated => { X2.mark-read(root.item.id); } }
+            if X2.can-chat-settings && !root.item.saved && root.item.muted: MenuItem { title: "Включить звук"; activated => { X2.mute-chat(root.item.id, 0); } }
+            if X2.can-chat-settings && !root.item.saved && !root.item.muted: Menu {
+                title: "Без звука";
+                MenuItem { title: "На 1 час"; activated => { X2.mute-chat(root.item.id, 60); } }
+                MenuItem { title: "На 8 часов"; activated => { X2.mute-chat(root.item.id, 480); } }
+                MenuItem { title: "На 1 день"; activated => { X2.mute-chat(root.item.id, 1440); } }
+                MenuItem { title: "Навсегда"; activated => { X2.mute-chat(root.item.id, -1); } }
+            }
+            if X2.can-chat-settings: MenuItem {
+                title: root.item.pinned ? "Открепить" : "Закрепить";
+                activated => { X2.pin-chat(root.item.id, !root.item.pinned); }
+            }
+            if !root.item.saved: MenuItem {
+                title: root.item.group ? "Информация о группе" : "Профиль";
+                activated => { X2.chat-profile(root.item.id); }
+            }
+            MenuItem { title: "Очистить историю…"; activated => { X2.list-confirm(root.item.id, "clear"); } }
+            if !root.item.group: MenuItem { title: "Удалить чат…"; activated => { X2.list-confirm(root.item.id, "delete"); } }
+            if root.item.group: MenuItem { title: "Покинуть группу…"; activated => { X2.list-confirm(root.item.id, "leave"); } }
+        }
+    }
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
@@ -73,14 +105,28 @@ component ConversationItem inherits Rectangle {
             padding-left: 8px;
             padding-right: 8px;
             spacing: 10px;
-            if root.icon == "": Avatar {
+            if root.icon == "" && !root.item.saved: Avatar {
                 y: (parent.height - self.height) / 2;
                 size: 34px;
                 initials: root.item.initials;
                 color-index: root.item.avatar;
                 group: root.item.group;
+                picture: root.item.picture;
+                has-picture: root.item.has-picture;
                 ring-color: root.selected ? (Theme.dark ? #2f3036 : #dcdee2) : touch.has-hover ? (Theme.dark ? #26272c : #e4e5e8) : Theme.bg-sidebar;
-                presence: root.presence && root.item.peer-id != "" && !root.item.group ? (root.item.online ? 1 : 2) : 0;
+                presence: root.presence && root.item.peer-id != "" && !root.item.group ? (root.item.online ? (root.item.dnd ? 3 : 1) : 2) : 0;
+            }
+            if root.icon == "" && root.item.saved: Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 34px;
+                height: 34px;
+                border-radius: 17px;
+                background: Theme.accent;
+                Icon {
+                    icon: Icons.bookmark;
+                    size: 17px;
+                    tint: Theme.text-on-accent;
+                }
             }
             if root.icon != "": Rectangle {
                 y: (parent.height - self.height) / 2;
@@ -207,6 +253,55 @@ component DeviceChevron inherits Rectangle {
     }
 }
 
+// "Друзья", "Избранное", "Искать в сообщениях" rows at the top of the column.
+component NavRow inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> selected;
+    in property <int> badge;
+    callback clicked;
+    height: 42px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Rectangle {
+        x: 8px;
+        y: 1px;
+        width: parent.width - 16px;
+        height: parent.height - 2px;
+        border-radius: 8px;
+        background: root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 10px;
+            spacing: 12px;
+            Icon {
+                y: (parent.height - self.height) / 2;
+                icon: root.icon;
+                size: 19px;
+                tint: root.selected ? Theme.text-strong : Theme.text-muted;
+            }
+            Text {
+                text: root.text;
+                color: root.selected ? Theme.text-strong : Theme.text-normal;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            if root.badge > 0: Pill {
+                y: (parent.height - self.height) / 2;
+                text: root.badge;
+                bg: Theme.danger;
+            }
+        }
+    }
+}
+
 // Left column: search, new group, the voice room, conversations, voice and user panels.
 export component Sidebar inherits Rectangle {
     in-out property <bool> new-group-open;
@@ -274,12 +369,27 @@ export component Sidebar inherits Rectangle {
     changed show-popup => {
         if root.show-popup == "mic" { mic-menu.show(); }
         if root.show-popup == "out" { out-menu.show(); }
+        if root.show-popup == "status" { status-menu.show(); }
     }
     // Ctrl+K.
     public function focus-search() {
         find.focus();
     }
+    // What is typed in «Найти или начать беседу» (offers the search in messages).
+    property <string> query;
+    callback open-profile-settings;
     background: Theme.bg-sidebar;
+    status-menu := PopupWindow {
+        x: 8px;
+        y: root.height - 62px - status-box.preferred-height;
+        width: 280px;
+        height: status-box.preferred-height;
+        close-policy: close-on-click-outside;
+        status-box := StatusMenu {
+            done => { status-menu.close(); }
+            open-profile-settings => { root.open-profile-settings(); }
+        }
+    }
     mic-menu := PopupWindow {
         x: 8px;
         y: root.height - 62px - mic-dm.preferred-height;
@@ -357,11 +467,13 @@ export component Sidebar inherits Rectangle {
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
                     size: 40px;
-                    initials: c.initials;
+                    initials: c.saved ? "★" : c.initials;
                     color-index: c.avatar;
                     group: c.group;
+                    picture: c.picture;
+                    has-picture: c.has-picture;
                     ring-color: Theme.bg-sidebar;
-                    presence: c.peer-id != "" && !c.group ? (c.online ? 1 : 2) : 0;
+                    presence: c.peer-id != "" && !c.group ? (c.online ? (c.dnd ? 3 : 1) : 2) : 0;
                 }
                 if c.unread > 0: Pill {
                     x: parent.width - self.width - 8px;
@@ -451,10 +563,14 @@ export component Sidebar inherits Rectangle {
                     enabled: root.signed-in;
                     placeholder: "Найти или начать беседу";
                     field-background: Theme.bg-base;
-                    edited(t) => { root.search-changed(t); }
+                    edited(t) => {
+                        root.query = t;
+                        root.search-changed(t);
+                    }
                     accepted(t) => {
                         root.find-user(t);
                         self.text = "";
+                        root.query = "";
                         root.search-changed("");
                     }
                 }
@@ -487,6 +603,31 @@ export component Sidebar inherits Rectangle {
             padding-top: 8px;
             spacing: 2px;
             vertical-stretch: 1;
+            // Home and "Saved messages" (FEATURES_PLAN 2.1, 2.2, 2.10).
+            if root.signed-in: NavRow {
+                text: "Друзья";
+                icon: Icons.users;
+                selected: root.current == "" && !root.voice-selected && !X2.search-open;
+                badge: X2.missed-total;
+                clicked => { X2.open-friends(); }
+            }
+            if root.signed-in && X2.can-saved: NavRow {
+                text: "Избранное";
+                icon: Icons.bookmark;
+                selected: X2.chat-saved && root.current != "" && !root.voice-selected;
+                clicked => { X2.open-saved(); }
+            }
+            // Search in every chat for what is typed above (FEATURES_PLAN 4.1).
+            if root.signed-in && X2.can-search && root.query != "": NavRow {
+                text: "Искать «" + root.query + "» в сообщениях";
+                icon: Icons.search;
+                selected: X2.search-open;
+                clicked => {
+                    X2.search-text = root.query;
+                    X2.search-open = true;
+                    X2.run-search();
+                }
+            }
             if !root.signed-in && root.show-dev-room: ConversationItem {
                 item: {
                     title: "Тестовая комната",
@@ -707,13 +848,24 @@ export component Sidebar inherits Rectangle {
                     size: 34px;
                     initials: root.user-initials;
                     color-index: root.user-avatar;
+                    picture: X2.self-picture;
+                    has-picture: X2.self-has-picture;
                     ring-color: Theme.bg-base;
-                    presence: root.signed-in ? (root.connection-status == "В сети" ? 1 : 2) : 0;
+                    presence: !root.signed-in ? 0 : root.connection-status != "В сети" ? 2
+                        : X2.self-presence == 1 ? 3 : X2.self-presence == 2 ? 2 : 1;
+                    TouchArea {
+                        mouse-cursor: root.signed-in ? pointer : default;
+                        clicked => { if root.signed-in { status-menu.show(); } }
+                    }
                 }
                 VerticalLayout {
                     alignment: center;
                     padding-left: 8px;
                     horizontal-stretch: 1;
+                    TouchArea {
+                        mouse-cursor: root.signed-in ? pointer : default;
+                        clicked => { if root.signed-in { status-menu.show(); } }
+                    }
                     Text {
                         text: root.user-name;
                         color: Theme.text-strong;
@@ -722,7 +874,9 @@ export component Sidebar inherits Rectangle {
                         overflow: elide;
                     }
                     Text {
-                        text: root.connection-status;
+                        text: root.connection-status != "В сети" ? root.connection-status
+                            : X2.self-status-text != "" ? X2.self-status-text
+                            : X2.self-presence == 1 ? "Не беспокоить" : X2.self-presence == 2 ? "Невидимка" : "В сети";
                         color: Theme.text-muted;
                         font-size: 11px;
                         overflow: elide;
@@ -1443,6 +1597,7 @@ export component ChatPanel inherits Rectangle {
             root.open-emoji();
             emoji-popup.show();
         }
+        if root.show-popup == "pins" { pins-popup.show(); }
     }
     callback leave-group();
     // A picture in the right panel: show it in the chat.
@@ -1538,7 +1693,26 @@ export component ChatPanel inherits Rectangle {
     }
     // Scrolled away from the newest messages (shows the "jump" button).
     property <bool> away: list.content-y > list.visible-height - list.content-height + 120px;
+    // "+" on a message's reaction bar: the emoji panel picks a reaction for this message.
+    property <string> react-key;
     background: Theme.bg-content;
+    pins-popup := PopupWindow {
+        x: root.width - 380px - (root.right-panel-open && root.width > 720px ? (root.compact ? 260px : 300px) : 0px);
+        y: 50px;
+        width: 360px;
+        close-policy: close-on-click-outside;
+        PinsList { done => { pins-popup.close(); } }
+    }
+    mute-popup := PopupWindow {
+        x: root.width - 460px;
+        y: 50px;
+        width: 200px;
+        close-policy: close-on-click-outside;
+        MuteChoices {
+            muted: root.chat-muted;
+            picked(m) => { mute-popup.close(); X2.mute-chat("", m); }
+        }
+    }
     emoji-popup := PopupWindow {
         x: root.width - 380px - (root.right-panel-open && root.width > 720px ? (root.compact ? 260px : 300px) : 0px);
         y: root.height - 470px;
@@ -1552,7 +1726,15 @@ export component ChatPanel inherits Rectangle {
             stickers-available: root.stickers-available;
             stickers: root.stickers;
             emoji-search(t) => { root.emoji-search(t); }
-            picked(t) => { root.emoji-picked(t); }
+            picked(t) => {
+                if root.react-key != "" {
+                    root.react(root.react-key, t, false);
+                    root.react-key = "";
+                    emoji-popup.close();
+                } else {
+                    root.emoji-picked(t);
+                }
+            }
             sticker-search(t) => { root.sticker-search(t); }
             sticker-picked(id) => {
                 root.send-sticker(id);
@@ -1573,6 +1755,27 @@ export component ChatPanel inherits Rectangle {
             VerticalLayout {
                 padding: 6px;
                 spacing: 2px;
+                if root.extras && !X2.chat-saved: MenuRow {
+                    text: root.chat-muted ? "Без звука · включить" : "Без звука ›";
+                    icon: root.chat-muted ? Icons.bell-off : Icons.bell;
+                    clicked => { chat-menu.close(); mute-popup.show(); }
+                }
+                if X2.can-search: MenuRow {
+                    text: "Поиск в чате";
+                    icon: Icons.search;
+                    clicked => { chat-menu.close(); X2.chat-search-open = true; }
+                }
+                MenuRow {
+                    text: "Экспорт истории (HTML)";
+                    icon: Icons.export;
+                    clicked => { chat-menu.close(); X2.export-chat(true); }
+                }
+                MenuRow {
+                    text: "Экспорт истории (TXT)";
+                    icon: Icons.export;
+                    clicked => { chat-menu.close(); X2.export-chat(false); }
+                }
+                Rectangle { height: 1px; background: Theme.separator; }
                 if root.can-clear: MenuRow {
                     text: "Очистить историю";
                     icon: Icons.trash;
@@ -1584,7 +1787,7 @@ export component ChatPanel inherits Rectangle {
                     danger: true;
                     clicked => { chat-menu.close(); root.confirm = "delete"; }
                 }
-                if !root.group: MenuRow {
+                if !root.group && !X2.chat-saved: MenuRow {
                     text: root.blocked-by-me ? "Разблокировать" : "Заблокировать";
                     icon: Icons.ban;
                     danger: !root.blocked-by-me;
@@ -1648,12 +1851,22 @@ export component ChatPanel inherits Rectangle {
                     initials: root.initials;
                     color-index: root.avatar;
                     group: root.group;
+                    picture: X2.chat-picture;
+                    has-picture: X2.chat-has-picture;
                     ring-color: Theme.bg-content;
-                    presence: root.group ? 0 : (root.online ? 1 : 2);
+                    presence: root.group || X2.chat-saved ? 0 : (root.online ? (X2.chat-dnd ? 3 : 1) : 2);
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { X2.chat-profile(""); }
+                    }
                 }
                 VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 1;
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { X2.chat-profile(""); }
+                    }
                     Text {
                         text: root.title;
                         color: Theme.text-strong;
@@ -1662,14 +1875,14 @@ export component ChatPanel inherits Rectangle {
                         overflow: elide;
                     }
                     Text {
-                        text: root.status-line != "" ? root.status-line : root.group ? root.members-label(root.group-members.length) : "@" + root.username + (root.online ? " · в сети" : " · не в сети");
-                        color: !root.group && root.online ? Theme.success-text : Theme.text-muted;
+                        text: X2.chat-saved ? "сообщения для себя" : root.status-line != "" ? root.status-line : root.group ? root.members-label(root.group-members.length) : "@" + root.username + (root.online ? " · в сети" : " · не в сети");
+                        color: root.typing-line != "" && !root.group ? Theme.success-text : !root.group && root.online && !X2.chat-saved ? Theme.success-text : Theme.text-muted;
                         font-size: 12px;
                         overflow: elide;
                     }
                 }
                 // Quiet icons with hints (FEATURES_PLAN 2.1); dangerous actions are in "⋮".
-                VerticalLayout {
+                if !X2.chat-saved: VerticalLayout {
                     alignment: center;
                     IconButton {
                         icon: Icons.phone;
@@ -1680,7 +1893,19 @@ export component ChatPanel inherits Rectangle {
                         clicked => { root.call(); }
                     }
                 }
-                if root.group ? (root.can-manage || root.members-manage) : root.can-send: VerticalLayout {
+                if X2.can-pins: VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: Icons.pin;
+                        tooltip: "Закреплённые";
+                        tooltip-below: true;
+                        clicked => {
+                            X2.load-pins();
+                            pins-popup.show();
+                        }
+                    }
+                }
+                if !X2.chat-saved && (root.group ? (root.can-manage || root.members-manage) : root.can-send): VerticalLayout {
                     alignment: center;
                     IconButton {
                         icon: Icons.user-plus;
@@ -1702,6 +1927,19 @@ export component ChatPanel inherits Rectangle {
                         }
                     }
                 }
+                if X2.can-search: VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: Icons.search;
+                        tooltip: "Поиск по чату";
+                        tooltip-below: true;
+                        active: X2.chat-search-open;
+                        clicked => {
+                            X2.chat-search-open = !X2.chat-search-open;
+                            if !X2.chat-search-open { X2.chat-search-close(); }
+                        }
+                    }
+                }
                 VerticalLayout {
                     alignment: center;
                     more := IconButton {
@@ -1717,6 +1955,9 @@ export component ChatPanel inherits Rectangle {
                 height: 1px;
                 background: Theme.separator;
             }
+        }
+        if X2.chat-search-open: search-bar := ChatSearchBar {
+            init => { self.focus-field(); }
         }
         HorizontalLayout {
             vertical-stretch: 1;
@@ -1759,6 +2000,11 @@ export component ChatPanel inherits Rectangle {
                                 pin(p) => { root.pin-message(m.key, p); }
                                 hide => { root.hide-message(m.key); }
                                 forward-saved => { root.forward-saved(m.key); }
+                                react-more => {
+                                    root.react-key = m.key;
+                                    root.open-emoji();
+                                    emoji-popup.show();
+                                }
                                 animate: root.animate;
                                 sticker-frame(id, tick) => { return root.sticker-frame(id, tick); }
                             }
@@ -1857,7 +2103,11 @@ export component ChatPanel inherits Rectangle {
                         font-size: 12px;
                         overflow: elide;
                     }
-                    if !root.can-send: Rectangle {
+                    // Multi-select: actions instead of the composer.
+                    if X2.selected-count > 0: SelectionBar { }
+                    // @ suggestions above the composer.
+                    if root.can-send && X2.mentions.length > 0 && X2.selected-count == 0: MentionPopup { }
+                    if !root.can-send && X2.selected-count == 0: Rectangle {
                         border-radius: 10px;
                         background: Theme.bg-input;
                         HorizontalLayout {
@@ -1879,7 +2129,7 @@ export component ChatPanel inherits Rectangle {
                             }
                         }
                     }
-                    if root.can-send && root.compose-mode != "": Rectangle {
+                    if root.can-send && root.compose-mode != "" && X2.selected-count == 0: Rectangle {
                         height: 34px;
                         border-top-left-radius: 10px;
                         border-top-right-radius: 10px;
@@ -1914,7 +2164,7 @@ export component ChatPanel inherits Rectangle {
                             }
                         }
                     }
-                    if root.can-send: Rectangle {
+                    if root.can-send && X2.selected-count == 0: Rectangle {
                         border-radius: 10px;
                         border-top-left-radius: root.compose-mode != "" ? 0px : 10px;
                         border-top-right-radius: root.compose-mode != "" ? 0px : 10px;
@@ -1952,6 +2202,13 @@ export component ChatPanel inherits Rectangle {
                                     accessible-role: none;
                                 }
                                 input := TextInput {
+                                    // Rust asks to put the cursor at a byte offset (mention
+                                    // picked, Ctrl+B / Ctrl+I).
+                                    property <int> cursor-tick: X2.cursor-tick;
+                                    changed cursor-tick => {
+                                        self.set-selection-offsets(X2.cursor-request, X2.cursor-request);
+                                        self.focus();
+                                    }
                                     x: 0px;
                                     y: 12px;
                                     width: flick.width;
@@ -1965,6 +2222,34 @@ export component ChatPanel inherits Rectangle {
                                     // Enter sends, Shift+Enter starts a new line, Esc cancels a reply/edit.
                                     key-pressed(event) => {
                                         if event.modifiers.control && event.text == "v" && root.paste-image() {
+                                            return accept;
+                                        }
+                                        // @ suggestions: ↑ ↓ pick, Enter / Tab insert, Esc closes.
+                                        if X2.mentions.length > 0 {
+                                            if event.text == Key.UpArrow {
+                                                X2.mention-index = max(0, X2.mention-index - 1);
+                                                return accept;
+                                            }
+                                            if event.text == Key.DownArrow {
+                                                X2.mention-index = min(min(4, X2.mentions.length - 1), X2.mention-index + 1);
+                                                return accept;
+                                            }
+                                            if event.text == Key.Return || event.text == Key.Tab {
+                                                X2.mention-pick(X2.mention-index);
+                                                return accept;
+                                            }
+                                            if event.text == Key.Escape {
+                                                X2.mentions = [];
+                                                return accept;
+                                            }
+                                        }
+                                        // Ctrl+B bold, Ctrl+I italic (FEATURES_PLAN 2.9).
+                                        if event.modifiers.control && (event.text == "b" || event.text == "B" || event.text == "и" || event.text == "И") {
+                                            X2.format-wrap(self.text, self.anchor-position-byte-offset, self.cursor-position-byte-offset, "**");
+                                            return accept;
+                                        }
+                                        if event.modifiers.control && (event.text == "i" || event.text == "I" || event.text == "ш" || event.text == "Ш") {
+                                            X2.format-wrap(self.text, self.anchor-position-byte-offset, self.cursor-position-byte-offset, "__");
                                             return accept;
                                         }
                                         if event.text == Key.Return && !event.modifiers.shift {
@@ -1985,6 +2270,7 @@ export component ChatPanel inherits Rectangle {
                                     edited => {
                                         root.draft-changed(self.text);
                                         if self.text != "" { root.typing(); }
+                                        X2.composer-edited(self.text, self.cursor-position-byte-offset);
                                     }
                                     // Keep the cursor's line visible inside the 160 px box.
                                     cursor-position-changed(p) => {
@@ -2011,7 +2297,45 @@ export component ChatPanel inherits Rectangle {
                                     }
                                 }
                             }
-                            VerticalLayout {
+                            // 🎤 while the field is empty (hold to record), ➤ once there is text.
+                            if root.compose-text == "" && X2.can-voice && root.compose-mode != "edit": VerticalLayout {
+                                alignment: end;
+                                padding-bottom: 7px;
+                                mic := Rectangle {
+                                    width: 32px;
+                                    height: 32px;
+                                    border-radius: 6px;
+                                    background: mic-touch.pressed ? Theme.danger-soft : mic-touch.has-hover ? Theme.hover : transparent;
+                                    accessible-role: button;
+                                    accessible-label: "Голосовое сообщение: удерживайте";
+                                    mic-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        pointer-event(e) => {
+                                            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                                                X2.rec-start();
+                                            }
+                                            if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && X2.recording && !X2.rec-locked {
+                                                X2.rec-finish(true);
+                                            }
+                                        }
+                                        moved => {
+                                            if self.pressed && X2.recording && !X2.rec-locked {
+                                                if self.mouse-x - self.pressed-x < -80px {
+                                                    X2.rec-finish(false);
+                                                } else if self.mouse-y - self.pressed-y < -60px {
+                                                    X2.rec-lock();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Icon {
+                                        icon: Icons.mic;
+                                        size: 20px;
+                                        tint: mic-touch.pressed ? Theme.danger-text : mic-touch.has-hover ? Theme.text-strong : Theme.text-muted;
+                                    }
+                                }
+                            }
+                            if root.compose-text != "" || !X2.can-voice || root.compose-mode == "edit": VerticalLayout {
                                 alignment: end;
                                 padding-bottom: 7px;
                                 IconButton {
@@ -2022,6 +2346,13 @@ export component ChatPanel inherits Rectangle {
                                     clicked => { root.send(root.compose-text); }
                                 }
                             }
+                        }
+                        // Recording: the bar covers the field, the held 🎤 stays under the pointer.
+                        if X2.recording: RecordBar {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width - 44px;
+                            height: parent.height;
                         }
                     }
                 }
@@ -2053,7 +2384,7 @@ export component ChatPanel inherits Rectangle {
                 add-member(u) => { root.add-member(u); }
                 rename-group(t) => { root.rename-group(t); }
                 remove-member(id) => { root.remove-member(id); }
-                open-media(id) => { root.jump-to-attachment(id); }
+                open-media(id) => { X2.open-viewer(id); }
                 open-file(id) => { root.download-attachment(id); }
                 open-link(l) => { root.open-link(l); }
             }
