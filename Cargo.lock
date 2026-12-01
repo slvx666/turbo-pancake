@@ -6882,7 +6882,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-app-server"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -6920,7 +6920,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-bench"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -6941,7 +6941,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-desktop"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "futures-util",
@@ -6972,7 +6972,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-installer"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "turbo-pancake-setup",
  "turbo-pancake-update",
@@ -6981,7 +6981,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-launcher"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "turbo-pancake-setup",
  "turbo-pancake-update",
@@ -6991,7 +6991,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-media-audio"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "cpal",
  "nnnoiseless",
@@ -7007,7 +7007,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-media-probe"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -7016,7 +7016,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-media-sfu"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "socket2",
  "str0m",
@@ -7025,7 +7025,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-media-transport"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "prost",
  "socket2",
@@ -7037,7 +7037,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-media-video"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "thiserror 2.0.21",
  "windows",
@@ -7046,7 +7046,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-messenger-client"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -7070,7 +7070,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-pg-sqlx"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "sqlx-core",
  "sqlx-postgres",
@@ -7078,14 +7078,14 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-pg-test"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "turbo-pancake-protocol"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -7095,7 +7095,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-screen-probe"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7106,7 +7106,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-setup"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "thiserror 2.0.21",
  "turbo-pancake-update",
@@ -7115,7 +7115,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-tls"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -7127,7 +7127,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-update"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -7143,7 +7143,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-update-tool"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -7153,7 +7153,7 @@ dependencies = [
 
 [[package]]
 name = "turbo-pancake-win-icon"
-version = "1.0.0"
+version = "2.0.0"
 
 [[package]]
 name = "typed-index-collections"
