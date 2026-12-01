@@ -20,6 +20,7 @@ const DSP_OFF: DspConfig = DspConfig {
     noise_suppression: false,
     echo_cancellation: false,
     auto_gain: false,
+    voice_isolation: false,
 };
 
 fn sim() -> (SimIo, Arc<SimState>) {

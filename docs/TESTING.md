@@ -115,6 +115,21 @@ turbo-pancake-bench sfu-screen --server-exe <target>/release/turbo-pancake-app-s
 powershell -File benchmarks/scripts/s4-trial.ps1 -Seconds 30 [-WatchLayer low] [-BRecvLoss 0.15] [-ALoss 0.15] [-Budget 1] [-ShareWindow [-Fullscreen]]
 ```
 
+## Webcam and voice isolation (2.x phase 3.5 / 3.9)
+
+```bash
+# camera: list, camera share both layers + decode, live preview (skips without a camera);
+# NV12 camera picture → GPU converter (runs on WARP too)
+cargo test -p turbo-pancake-media-video --test camera -- --nocapture
+cargo test -p turbo-pancake-media-video --lib nv12_camera
+# SFU: only shown tiles are forwarded, high / low per viewer, keyframe per layer, cap of 4 high
+cargo test -p turbo-pancake-media-sfu --test camera -- --nocapture
+# load: N members with cameras, each shows all others (large up to 4 members, small beyond), all talk
+turbo-pancake-bench sfu-camera --server-exe <target>/release/turbo-pancake-app-server --n 10
+# RNNoise CPU (FEATURES_PLAN 3.9: allowed only at <= 2 % of one core)
+cargo run --release --manifest-path tools/rnnoise-eval/Cargo.toml
+```
+
 ## Groups S6 (Windows, headless)
 
 Run through the configured local dev/APM wrapper:

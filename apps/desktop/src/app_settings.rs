@@ -72,7 +72,12 @@ impl InputProfile {
     }
 
     /// (noise suppression, echo cancellation, auto gain) of the preset; `None` for the
-    /// custom profile (the user's switches apply).
+    /// custom profile (the user's switches apply). RNNoise: [`InputProfile::isolation`].
+    /// "Изоляция голоса" also runs RNNoise (FEATURES_PLAN 3.9).
+    pub fn isolation(self) -> bool {
+        self == Self::VoiceIsolation
+    }
+
     pub fn processing(self) -> Option<(bool, bool, bool)> {
         match self {
             Self::VoiceIsolation => Some((true, true, true)),

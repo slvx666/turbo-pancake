@@ -1023,6 +1023,7 @@ fn processing(s: &AppSettings) -> DspConfig {
         noise_suppression: ns,
         echo_cancellation: aec,
         auto_gain: agc,
+        voice_isolation: s.input_profile.isolation(),
     }
 }
 
@@ -1644,6 +1645,7 @@ fn start_session(
             noise_suppression: ns,
             echo_cancellation: aec,
             auto_gain: agc,
+            voice_isolation: false,
         }));
         audio_setting(move |s| {
             s.noise_suppression = ns;
@@ -1657,6 +1659,7 @@ fn start_session(
             noise_suppression: w.get_ns(),
             echo_cancellation: w.get_aec(),
             auto_gain: agc,
+            voice_isolation: false,
         }));
         audio_setting(move |s| s.auto_gain = agc);
     });

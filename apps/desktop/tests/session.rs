@@ -71,6 +71,7 @@ impl Client {
             noise_suppression: false,
             echo_cancellation: false,
             auto_gain: false,
+            voice_isolation: false,
         };
         cfg.send_loss = o.send_loss;
         cfg.transport = o.transport;

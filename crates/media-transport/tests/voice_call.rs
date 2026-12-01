@@ -44,6 +44,7 @@ fn client(role: Role, mic_on: bool, send_loss: f32) -> Client {
             noise_suppression: false,
             echo_cancellation: false,
             auto_gain: false,
+            voice_isolation: false,
         },
         ..EngineConfig::default()
     };

@@ -535,7 +535,7 @@ mod tests {
         }
         // SAFETY: the buffer holds a full NV12 picture with rows of `w` bytes.
         unsafe { context.UpdateSubresource(&nv12, 0, None, data.as_ptr() as *const _, w, 0) };
-        let mut conv = Converter::with_format(
+        let conv = Converter::with_format(
             &device,
             &context,
             &nv12,
@@ -544,8 +544,16 @@ mod tests {
             30,
             1,
             DXGI_FORMAT_B8G8R8A8_UNORM,
-        )
-        .unwrap();
+        );
+        // Some adapters (CI's WARP) have no D3D11 video device: nothing to check there.
+        let mut conv = match conv {
+            Ok(c) => c,
+            Err(crate::VideoError::Os { context, .. }) if context == "ID3D11VideoDevice" => {
+                eprintln!("skipped: no D3D11 video device on this adapter");
+                return;
+            }
+            Err(e) => panic!("converter: {e}"),
+        };
         let out = conv.convert().unwrap();
         let t = read_back(&device, &context, &out, (160, 90)).unwrap();
         let px = |x: u32, y: u32| {

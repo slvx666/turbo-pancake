@@ -1,6 +1,6 @@
 # S8 step 6: Windows regression suite. One command runs, in order:
 #   checks  - cargo fmt --check, Clippy -D warnings, the headless test baseline
-#             (real PostgreSQL; the real system-audio test is filtered out: it plays
+#             (real PostgreSQL; the real system-audio tests are filtered out: they play
 #             sound on the default output device)
 #   build   - release server, client and bench
 #   load    - short forms of the S8 load scenarios (messenger, group-load, sfu,
@@ -171,7 +171,7 @@ $built = $true
 if ($Only -contains 'checks') {
     $null = Run-Cargo 'checks' 'fmt' @('fmt', '--all', '--', '--check') 10 $null
     $null = Run-Cargo 'checks' 'clippy' @('clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings') 60 $null
-    $null = Run-Cargo 'checks' 'tests' @('test', '--workspace', '--locked', '--no-fail-fast', '--', '--skip', 'own_sound_is_excluded') 90 {
+    $null = Run-Cargo 'checks' 'tests' @('test', '--workspace', '--locked', '--no-fail-fast', '--', '--skip', 'own_sound_is_excluded', '--skip', 'only_the_chosen_process_is_captured') 90 {
         param($log)
         $p = 0; $f = 0; $i = 0; $fl = 0; $n = 0
         foreach ($m in (Select-String -Path $log -Pattern '(\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered')) {
