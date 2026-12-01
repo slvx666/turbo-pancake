@@ -1935,8 +1935,10 @@ async fn phase3_voice_state_echo_and_now_playing_through_the_service() {
     alice.until("call ready", |c| c.ready.is_some()).await;
     let p = alice.ready.clone().unwrap();
     let call_id = p.call.as_ref().unwrap().call_id.clone();
-    bob.until("call listed", |c| c.calls.iter().any(|x| x.call_id == call_id))
-        .await;
+    bob.until("call listed", |c| {
+        c.calls.iter().any(|x| x.call_id == call_id)
+    })
+    .await;
     alice.cmd(Command::SetVoiceState {
         call_id: call_id.clone(),
         participation_id: p.participation_id.clone(),
@@ -1945,10 +1947,9 @@ async fn phase3_voice_state_echo_and_now_playing_through_the_service() {
         sharing: true,
     });
     bob.until("alice muted and sharing", |c| {
-        c.calls.iter().any(|x| {
-            x.call_id == call_id
-                && x.participants.iter().any(|p| p.muted && p.sharing)
-        })
+        c.calls
+            .iter()
+            .any(|x| x.call_id == call_id && x.participants.iter().any(|p| p.muted && p.sharing))
     })
     .await;
     alice.cmd(Command::LeaveCall {
@@ -1963,7 +1964,9 @@ async fn phase3_voice_state_echo_and_now_playing_through_the_service() {
     let echo = alice.echo.clone().unwrap();
     assert!(echo.call.as_ref().unwrap().echo);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    alice.until("echo not in the calls", |c| c.calls.is_empty()).await;
+    alice
+        .until("echo not in the calls", |c| c.calls.is_empty())
+        .await;
     bob.until("bob sees no call", |c| c.calls.is_empty()).await;
 
     // "Now playing" reaches the friend (a direct-chat partner).
