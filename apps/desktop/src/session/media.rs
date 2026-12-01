@@ -68,6 +68,11 @@ impl Core {
                 // A new session receives no previews until asked again.
                 self.previewed.clear();
                 self.sync_previews();
+                if self.camera.is_some() {
+                    self.announce_camera();
+                }
+                self.camera_told = Default::default();
+                self.sync_cameras();
             }
             // The SFU is ICE-lite with its candidates in the answer: nothing to trickle.
             CallEvent::Signal(_) => {}
@@ -75,6 +80,15 @@ impl Core {
             CallEvent::PreviewKeyframeRequested => {
                 if let Some(s) = &self.share {
                     s.share.request_preview_keyframe();
+                }
+            }
+            CallEvent::CameraKeyframeRequested { low } => {
+                if let Some(c) = &self.camera {
+                    if low {
+                        c.share.request_preview_keyframe();
+                    } else {
+                        c.share.request_keyframe();
+                    }
                 }
             }
             CallEvent::State(state) => {
@@ -223,11 +237,37 @@ impl Core {
             (self.preview_ssrcs.clone(), self.preview_route.clone());
         let (share_audio_tx, share_audio_rx) = sync_channel::<AudioOut>(50);
         let (watched, viewer) = (self.watched_ssrc.clone(), self.viewer_route.clone());
+        // Cameras: two more m-lines, only towards a server that routes them.
+        let (camera_io, camera_txs) = if self.camera_supported {
+            let (h_tx, h_rx) = sync_channel::<VideoOut>(8);
+            let (l_tx, l_rx) = sync_channel::<VideoOut>(8);
+            (
+                Some(turbo_pancake_media_transport::call::CameraIo {
+                    high: h_rx,
+                    low: l_rx,
+                }),
+                Some((h_tx, l_tx)),
+            )
+        } else {
+            (None, None)
+        };
+        let (camera_ssrcs, camera_route) =
+            (self.camera_ssrcs.clone(), self.camera_decoder_route.clone());
         let video = VideoIo {
             audio_out: share_audio_rx,
             outgoing: video_rx,
             preview: preview_rx,
+            camera: camera_io,
             on_video: Box::new(move |p: VideoIn| {
+                if p.camera {
+                    if camera_ssrcs.lock().unwrap().contains(&p.ssrc)
+                        && let Some(tx) = camera_route.lock().unwrap().as_ref()
+                    {
+                        // Full: the decoder is behind; drop like a lost packet.
+                        let _ = tx.try_send(p);
+                    }
+                    return;
+                }
                 if p.preview {
                     if preview_ssrcs.lock().unwrap().contains(&p.ssrc)
                         && let Some(tx) = preview_route.lock().unwrap().as_ref()
@@ -289,6 +329,10 @@ impl Core {
         *self.share_route.lock().unwrap() = Some(video_tx);
         *self.share_preview_route.lock().unwrap() = Some(preview_tx);
         *self.share_audio_route.lock().unwrap() = Some(share_audio_tx);
+        if let Some((h, l)) = camera_txs {
+            *self.camera_route.lock().unwrap() = Some(h);
+            *self.camera_low_route.lock().unwrap() = Some(l);
+        }
         self.media = Some(Media {
             driver,
             generation,
@@ -315,6 +359,14 @@ impl Core {
             for (ssrc, rtx) in self.preview_tracks.values() {
                 let _ = m.driver.expect_preview_source(*ssrc, *rtx);
             }
+            for ((hs, hr), (ls, lr)) in self.camera_tracks.values() {
+                if *hs != 0 {
+                    let _ = m.driver.expect_camera_source(*hs, *hr, false);
+                }
+                if *ls != 0 {
+                    let _ = m.driver.expect_camera_source(*ls, *lr, true);
+                }
+            }
             if let Some(s) = &self.share {
                 let kbps = s
                     .adapter
@@ -336,6 +388,8 @@ impl Core {
         *self.share_route.lock().unwrap() = None;
         *self.share_preview_route.lock().unwrap() = None;
         *self.share_audio_route.lock().unwrap() = None;
+        *self.camera_route.lock().unwrap() = None;
+        *self.camera_low_route.lock().unwrap() = None;
         self.layer = None;
         if let (Some(s), Some(a)) = (self.watched_audio.take(), &self.audio) {
             let _ = a.engine.remove_peer(PeerId::from(s));

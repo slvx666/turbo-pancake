@@ -1945,11 +1945,15 @@ async fn phase3_voice_state_echo_and_now_playing_through_the_service() {
         muted: true,
         deafened: false,
         sharing: true,
+        camera: true,
     });
     bob.until("alice muted and sharing", |c| {
-        c.calls
-            .iter()
-            .any(|x| x.call_id == call_id && x.participants.iter().any(|p| p.muted && p.sharing))
+        c.calls.iter().any(|x| {
+            x.call_id == call_id
+                && x.participants
+                    .iter()
+                    .any(|p| p.muted && p.sharing && p.camera)
+        })
     })
     .await;
     alice.cmd(Command::LeaveCall {

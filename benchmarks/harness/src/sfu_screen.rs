@@ -588,6 +588,7 @@ async fn member(
         outgoing: media.video,
         preview: media.preview,
         audio_out: sa_rx,
+        camera: None,
         on_video: Box::new(move |p| {
             if p.preview {
                 rxc.rx_preview.fetch_add(1, Ordering::Relaxed);

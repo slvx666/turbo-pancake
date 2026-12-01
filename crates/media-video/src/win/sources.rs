@@ -171,8 +171,8 @@ impl ThumbnailGrabber {
         let mut capture = match source {
             ShareSource::Monitor(i) => MonitorCapture::start(&self.device, &self.context, i)?,
             ShareSource::Window(h) => MonitorCapture::start_window(&self.device, &self.context, h)?,
-            ShareSource::Synthetic => {
-                return Err(VideoError::InvalidConfig("no thumbnail of a test picture"));
+            ShareSource::Camera(_) | ShareSource::Synthetic => {
+                return Err(VideoError::InvalidConfig("no thumbnail of this source"));
             }
         };
         let deadline = Instant::now() + Duration::from_millis(250);
@@ -204,7 +204,7 @@ impl ThumbnailGrabber {
 }
 
 /// Copies a small BGRA texture to the CPU as RGBA.
-fn read_back(
+pub(crate) fn read_back(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     tex: &ID3D11Texture2D,
@@ -253,5 +253,80 @@ fn read_back(
             height: h,
             rgba,
         })
+    }
+}
+
+/// A live small picture of a camera (2.x phase 3.5: the preview in the settings and the
+/// user's own tile while the camera is on): its own thread opens the camera, scales on
+/// the GPU and reads back ≈ `max_side` px at `fps`. Pictures go to `deliver` (must not
+/// block); an error ends the thread and is passed as `Err` once. Stops when dropped.
+pub struct CameraPreview {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CameraPreview {
+    pub fn start(
+        index: usize,
+        max_side: u32,
+        fps: u32,
+        mut deliver: impl FnMut(Result<Thumbnail, VideoError>) + Send + 'static,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let halt = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("tp-camera-preview".into())
+            .spawn(move || {
+                let mut run = || -> Result<(), VideoError> {
+                    startup()?;
+                    let (device, context, _) = create_device()?;
+                    let side = max_side.max(16);
+                    let mut cam = super::camera::CameraCapture::start(
+                        &device,
+                        &context,
+                        index,
+                        (side * 2, side * 2 * 9 / 16, fps.max(1)),
+                    )?;
+                    let src = cam.size();
+                    let (w, h) = fit(src, (side, side));
+                    let mut scaler = Converter::with_format(
+                        &device,
+                        &context,
+                        cam.texture(),
+                        src,
+                        (w, h),
+                        fps.max(1),
+                        1,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                    )?;
+                    let interval = Duration::from_millis(1000 / u64::from(fps.clamp(1, 60)));
+                    let mut last = Instant::now() - interval;
+                    while !halt.load(Ordering::Relaxed) {
+                        cam.wait(Duration::from_millis(50));
+                        if cam.take_latest()?.is_none() || last.elapsed() < interval {
+                            continue;
+                        }
+                        last = Instant::now();
+                        let small = scaler.convert()?;
+                        deliver(Ok(read_back(&device, &context, &small, (w, h))?));
+                    }
+                    Ok(())
+                };
+                if let Err(e) = run() {
+                    deliver(Err(e));
+                }
+            })
+            .ok();
+        Self { stop, thread }
+    }
+}
+
+impl Drop for CameraPreview {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }

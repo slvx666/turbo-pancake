@@ -333,6 +333,36 @@ server has media.
   (`end_reason = 'restart'`) at the time they were last known alive and writes their
   history lines, so a restart in the middle of a call loses nothing.
 
+### Webcam (2.x, FEATURES_PLAN 3.5, ADR 0023)
+
+Feature `camera` (servers with media). No migration: camera state lives in the SFU and
+the call's voice state. Additions pinned by `phase_3_5_camera_fields_are_additive_and_pinned`.
+
+* A client that sees `camera` offers two more H.264 m-lines (the session then has **four
+  video m-lines**: share high, share preview, camera high, camera low). It never offers
+  them to an older server: that SFU would take the extra lines for its preview line.
+* Our camera is the share pipeline with a camera source (Media Foundation → NV12 on the
+  GPU → hardware H.264): high layer ≤ 1280×720 at the camera's rate (≤ 30), ≈ 1.5 Mbit/s;
+  low layer ≈ 320 px, 15 fps, ≈ 150 kbit/s.
+* The server announces every member's camera streams to sessions with four video
+  m-lines: `TrackPublished{kind: TRACK_KIND_CAMERA(4) | TRACK_KIND_CAMERA_LOW(5), ssrc,
+  rtx_ssrc}` (and `TrackUnpublished`).
+
+| Client request | Effect | Errors |
+|---|---|---|
+| `CameraState{room_id, active, width, height, fps, low}` (client envelope 21) | Camera on / changed / off; sides 1–1920, fps 1–60 when active. The room is told (`PeerCamera`). Sent again after every new media offer. | `BAD_REQUEST`, `NOT_IN_ROOM`, `INTERNAL` |
+| `SubscribeCameras{room_id, high, low}` (client envelope 22) | The camera tiles this member shows: `high` large (at most `MAX_HIGH_CAMERAS` = 4 get the high layer, the rest the low one), `low` small; ≤ 50 distinct ids in total, none in both. **Cameras in neither list are not sent at all** (an invisible tile costs neither the server's uplink nor the viewer's decoder). Replaces the previous lists. | `BAD_REQUEST`, `NOT_IN_ROOM`, `INTERNAL` |
+| `PUT /v1/calls/{id}/state` with `CallVoiceState.camera` (field 5) | The camera flag shown to the others (`CallParticipant.camera`, field 7). | as in phase 3 |
+
+| Event | Meaning |
+|---|---|
+| `PeerCamera{room_id, peer_id, active, width, height, fps, low}` (server envelope 38) | A member's camera is on / changed / off. Sent for every camera that is on when the media session is accepted, then on changes; only to sessions with four video m-lines. |
+
+A viewer's keyframe request (PLI) on a camera stream reaches its owner for that layer
+(coalesced per layer, ≤ 1 per 100 ms). Camera RTP is counted in the SFU statistics as
+`camera_in` / `camera_out` (not in `video_*`), subscriptions as
+`camera_high_subscriptions` / `camera_low_subscriptions`.
+
 ### Rooms and relay
 
 Account calls (S6, ADR 0015): `GET /v1/calls -> CallList`,

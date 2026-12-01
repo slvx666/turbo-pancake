@@ -9,6 +9,7 @@ mod login_burst;
 mod mem;
 mod messenger;
 mod sfu;
+mod sfu_camera;
 mod sfu_screen;
 
 use std::collections::VecDeque;
@@ -166,6 +167,26 @@ enum Cmd {
         #[arg(long, env = "TURBO_PANCAKE_BENCH_DATABASE_URL", hide_env_values = true)]
         database_url: Option<String>,
     },
+    /// 2.x phase 3.5 camera load: N members with cameras, each shows all the others
+    /// (large up to `--high-up-to` members, small beyond); everybody talks.
+    SfuCamera {
+        #[arg(long)]
+        server_exe: PathBuf,
+        #[arg(long, default_value_t = 10)]
+        n: usize,
+        #[arg(long, default_value_t = 10)]
+        seconds: u64,
+        #[arg(long, default_value_t = 1500)]
+        high_kbps: u32,
+        #[arg(long, default_value_t = 30)]
+        high_fps: u32,
+        #[arg(long, default_value_t = 150)]
+        low_kbps: u32,
+        #[arg(long, default_value_t = 15)]
+        low_fps: u32,
+        #[arg(long, default_value_t = 4)]
+        high_up_to: usize,
+    },
     /// S4 screen share load: `publishers` (N share, 2 watch + preview all), `fanout`
     /// (1 shares, N watch high), `grid` (N share, each previews all others).
     SfuScreen {
@@ -312,6 +333,27 @@ fn main() -> anyhow::Result<()> {
                 concurrency,
                 database_url,
             }),
+        ))?,
+        Cmd::SfuCamera {
+            server_exe,
+            n,
+            seconds,
+            high_kbps,
+            high_fps,
+            low_kbps,
+            low_fps,
+            high_up_to,
+        } => tokio::runtime::Runtime::new()?.block_on(sfu_camera::sfu_camera(
+            &server_exe,
+            sfu_camera::Params {
+                n,
+                seconds,
+                high_kbps,
+                high_fps,
+                low_kbps,
+                low_fps,
+                high_up_to,
+            },
         ))?,
         Cmd::SfuScreen {
             server_exe,

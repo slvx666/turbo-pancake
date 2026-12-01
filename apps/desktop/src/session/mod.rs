@@ -44,7 +44,13 @@
 //! on one thread ([`PreviewDecoder`]); the rest is not received at all. The watched share
 //! asks for a layer (`WatchLayer`); the server says which one flows and why
 //! (`ScreenSubscription`).
+//!
+//! Cameras (2.x phase 3.5, [`camera`]): with a server that routes them the media session
+//! offers two more video m-lines; our camera runs the share pipeline with a camera source,
+//! and the others' cameras are received and decoded only for the tiles the UI reports as
+//! visible (`SetCameraView`).
 
+mod camera;
 mod events;
 mod media;
 mod share;
@@ -83,6 +89,8 @@ use turbo_pancake_protocol::{self as proto, v1};
 use v1::{client_envelope::Body as C, server_envelope::Body as S};
 
 use share::RestartBudget;
+
+pub use camera::{CameraView, SELF_CAMERA};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -222,6 +230,20 @@ pub enum Command {
         visible: bool,
         first: usize,
     },
+    /// The server routes cameras (feature "camera"): the next media session offers the
+    /// camera m-lines. Off for older servers (their SFU would misread them).
+    SetCameraSupport(bool),
+    /// Turn our camera on (camera index in `media_video::cameras`) or switch camera.
+    StartCamera(usize),
+    StopCamera,
+    /// The camera tiles the UI shows: `high` large, `low` small (peer ids). Others are
+    /// not received.
+    SetCameraView {
+        high: Vec<String>,
+        low: Vec<String>,
+    },
+    /// Decode our own camera's picture for our tile.
+    SetCameraSelfView(bool),
     Quit,
 }
 
@@ -339,6 +361,13 @@ pub struct Snapshot {
     pub mic_test: bool,
     /// Push-to-talk: `None` = off, `Some(true)` while the key is held.
     pub ptt: Option<bool>,
+    /// Our camera while it is on.
+    pub camera: Option<ShareStats>,
+    /// The media session can carry cameras (the server routes them).
+    pub camera_supported: bool,
+    /// The others' cameras that are on, in member order.
+    pub cameras: Vec<CameraView>,
+    pub camera_decoder: Option<PreviewStats>,
 }
 
 impl Snapshot {
@@ -365,6 +394,7 @@ pub struct Session {
     picture: PictureSlot,
     present: Arc<PresentTarget>,
     previews: PreviewSlots,
+    cameras: PreviewSlots,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -387,6 +417,8 @@ impl Session {
         let core_present = present.clone();
         let previews = PreviewSlots::default();
         let core_previews = previews.clone();
+        let cameras = PreviewSlots::default();
+        let core_cameras = cameras.clone();
         let thread = std::thread::Builder::new()
             .name("tp-session".into())
             .spawn(move || {
@@ -394,6 +426,7 @@ impl Session {
                 core.picture = core_picture;
                 core.present = core_present;
                 core.preview_slots = core_previews;
+                core.camera_slots = core_cameras;
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -410,8 +443,15 @@ impl Session {
             picture,
             present,
             previews,
+            cameras,
             thread: Some(thread),
         })
+    }
+
+    /// The newest camera pictures, by stream (`CameraView::ssrc`; ours at
+    /// [`SELF_CAMERA`]).
+    pub fn cameras(&self) -> PreviewSlots {
+        self.cameras.clone()
     }
 
     /// The newest preview pictures, by preview SSRC (`ShareView::preview_ssrc`).
@@ -611,7 +651,28 @@ struct Core {
     keyframes: Arc<Mutex<Option<KeyframeRequester>>>,
     present: Arc<PresentTarget>,
     picture: PictureSlot,
+    // ---- cameras (2.x phase 3.5) ----
+    camera_supported: bool,
+    camera: Option<camera::OwnCamera>,
+    camera_route: Arc<Mutex<Option<SyncSender<VideoOut>>>>,
+    camera_low_route: Arc<Mutex<Option<SyncSender<VideoOut>>>>,
+    /// Others' camera streams: peer → ((high SSRC, RTX), (low SSRC, RTX)); 0 = none.
+    camera_tracks: HashMap<String, CameraTracks>,
+    cameras_on: HashMap<String, camera::CameraState>,
+    /// What the UI shows (high, low) and what the server was told.
+    camera_view: (Vec<String>, Vec<String>),
+    camera_told: (Vec<String>, Vec<String>),
+    /// Peer → (decoded SSRC, high layer).
+    camera_shown: HashMap<String, (u32, bool)>,
+    camera_self_view: bool,
+    camera_decoder: Option<PreviewDecoder>,
+    camera_ssrcs: Arc<Mutex<HashSet<u32>>>,
+    camera_decoder_route: Arc<Mutex<Option<SyncSender<VideoIn>>>>,
+    camera_slots: PreviewSlots,
 }
+
+/// A member's camera streams on our session: (high SSRC, RTX), (low SSRC, RTX); 0 = none.
+type CameraTracks = ((u32, Option<u32>), (u32, Option<u32>));
 
 type Ws = tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -700,6 +761,20 @@ impl Core {
             keyframes: Arc::default(),
             present: Arc::default(),
             picture: PictureSlot::default(),
+            camera_supported: false,
+            camera: None,
+            camera_route: Arc::default(),
+            camera_low_route: Arc::default(),
+            camera_tracks: HashMap::new(),
+            cameras_on: HashMap::new(),
+            camera_view: (Vec::new(), Vec::new()),
+            camera_told: (Vec::new(), Vec::new()),
+            camera_shown: HashMap::new(),
+            camera_self_view: true,
+            camera_decoder: None,
+            camera_ssrcs: Arc::default(),
+            camera_decoder_route: Arc::default(),
+            camera_slots: PreviewSlots::default(),
         }
     }
 
@@ -761,6 +836,7 @@ impl Core {
             }
         }
         self.stop_share();
+        self.stop_camera();
         self.flush_leaves().await;
         self.unwatch();
         self.stop_audio();
@@ -949,6 +1025,10 @@ impl Core {
         self.screen_tracks.clear();
         self.screen_audio_tracks.clear();
         self.shares.clear();
+        self.camera_tracks.clear();
+        self.cameras_on.clear();
+        self.camera_told = Default::default();
+        self.sync_cameras();
         // Peer ids are per connection (accounts arrive in S5): the volumes and the
         // watched share cannot follow. Our own share keeps running and is announced again.
         self.unwatch();
@@ -1173,6 +1253,23 @@ impl Core {
                 self.preview_first = first;
                 self.sync_previews();
             }
+            Command::SetCameraSupport(on) => {
+                // Takes effect with the next media session.
+                self.camera_supported = on;
+                if !on {
+                    self.stop_camera();
+                }
+            }
+            Command::StartCamera(index) => self.start_camera(index),
+            Command::StopCamera => self.stop_camera(),
+            Command::SetCameraView { high, low } => {
+                self.camera_view = (high, low);
+                self.sync_cameras();
+            }
+            Command::SetCameraSelfView(on) => {
+                self.camera_self_view = on;
+                self.sync_cameras();
+            }
             Command::Quit => {
                 self.leave_room();
                 self.want_room = None;
@@ -1231,7 +1328,12 @@ impl Core {
         }
         self.end_media();
         self.stop_share();
+        self.stop_camera();
         self.unwatch();
+        self.camera_tracks.clear();
+        self.cameras_on.clear();
+        self.camera_told = Default::default();
+        self.sync_cameras();
         self.screen_tracks.clear();
         self.screen_audio_tracks.clear();
         self.preview_tracks.clear();
@@ -1273,6 +1375,7 @@ impl Core {
         }
         self.adapt_share();
         self.adapt_voice();
+        self.publish_cameras();
         // The size, rate or bitrate the server knows is behind (adaptation, fitting).
         if let Some(s) = &self.share {
             let st = s.share.stats();

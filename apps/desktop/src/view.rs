@@ -25,6 +25,8 @@ pub struct MemberView {
     pub volume_pct: f32,
     /// Stream health in one short line ("нет звука" until their stream plays).
     pub info: String,
+    /// Their camera's stream while we receive it (key of its pictures).
+    pub camera_ssrc: Option<u32>,
 }
 
 /// One active share of another member.
@@ -130,6 +132,7 @@ fn member_view(m: &Member) -> MemberView {
         speaking: m.speaking(),
         volume_pct: m.volume * 100.0,
         info,
+        camera_ssrc: None,
     }
 }
 
@@ -370,7 +373,19 @@ pub fn render(s: &Snapshot) -> CallView {
         speaking,
         deafened: s.deafened,
         dsp_available,
-        members: s.members.iter().map(member_view).collect(),
+        members: s
+            .members
+            .iter()
+            .map(|m| {
+                let mut v = member_view(m);
+                v.camera_ssrc = s
+                    .cameras
+                    .iter()
+                    .find(|c| c.peer_id == m.peer_id)
+                    .and_then(|c| c.ssrc);
+                v
+            })
+            .collect(),
         sharing: s.sharing.is_some(),
         share_info,
         shares,

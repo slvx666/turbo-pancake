@@ -552,6 +552,8 @@ message CallParticipant {
   // Shares a screen or a window.
   bool sharing = 5;
   int64 joined_at_ms = 6;
+  // 2.x phase 3.5 (feature "camera"): the camera is on.
+  bool camera = 7;
 }
 message ConversationCall {
   string call_id = 1;
@@ -582,6 +584,8 @@ message CallVoiceState {
   bool muted = 2;
   bool deafened = 3;
   bool sharing = 4;
+  // 2.x phase 3.5 (feature "camera").
+  bool camera = 5;
 }
 // POST /v1/calls/echo (Empty) -> CallParticipation (feature "echo_test"): a private
 // connection test. Join its media like a call; the server plays the caller's voice back

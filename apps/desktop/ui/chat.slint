@@ -835,6 +835,18 @@ export component Sidebar inherits Rectangle {
                         clicked => { root.share-screen(); }
                     }
                 }
+                if X3.can-camera: VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        size: 30px;
+                        icon-size: 18px;
+                        icon: X3.camera-on ? Icons.camera : Icons.camera-off;
+                        active: X3.camera-on;
+                        enabled: X3.cameras.length > 0;
+                        tooltip: X3.cameras.length == 0 ? "Камера не найдена" : X3.camera-on ? "Выключить камеру" : "Включить камеру";
+                        clicked => { X3.camera-toggle(); }
+                    }
+                }
                 VerticalLayout {
                     alignment: center;
                     IconButton {

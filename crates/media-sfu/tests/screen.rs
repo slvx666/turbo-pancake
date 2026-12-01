@@ -88,6 +88,7 @@ fn member_with(sfu: &Sfu, name: &str, send_loss: f32, recv_loss: f32) -> Member 
         outgoing: video_out,
         preview: preview_out,
         on_video: Box::new(move |p| sink_rx.lock().unwrap().push(p)),
+        camera: None,
     };
     let (driver, calls) = CallDriver::start_media(
         config,
@@ -165,7 +166,10 @@ fn screen_track_of(viewer: &Member, peer: &str) -> (u32, Option<u32>, u32) {
             match t.kind {
                 TrackKind::Screen => video = Some((t.ssrc, t.rtx)),
                 TrackKind::ScreenAudio => audio = Some(t.ssrc),
-                TrackKind::Audio | TrackKind::ScreenPreview => {}
+                TrackKind::Audio
+                | TrackKind::ScreenPreview
+                | TrackKind::Camera
+                | TrackKind::CameraLow => {}
             }
         }
     }
@@ -461,6 +465,8 @@ fn tracks_of(viewer: &Member, peer: &str) -> std::collections::HashMap<&'static 
                 TrackKind::Screen => "screen",
                 TrackKind::ScreenAudio => "screen_audio",
                 TrackKind::ScreenPreview => "preview",
+                TrackKind::Camera => "camera",
+                TrackKind::CameraLow => "camera_low",
             };
             out.insert(k, t);
         }

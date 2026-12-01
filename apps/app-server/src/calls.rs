@@ -34,6 +34,7 @@ struct Voice {
     muted: bool,
     deafened: bool,
     sharing: bool,
+    camera: bool,
 }
 
 fn now_ms() -> i64 {
@@ -97,6 +98,7 @@ impl Call {
                 muted: p.voice.muted,
                 deafened: p.voice.deafened,
                 sharing: p.voice.sharing,
+                camera: p.voice.camera,
                 joined_at_ms: p.joined_ms,
             })
             .collect();
@@ -690,6 +692,7 @@ pub async fn voice_state(
         muted: req.muted,
         deafened: req.deafened,
         sharing: req.sharing,
+        camera: req.camera,
     };
     state
         .calls

@@ -26,6 +26,7 @@ use turbo_pancake_desktop::{emoji, emoji_render, float_window, rich, stickers};
 
 mod x2;
 pub(crate) mod x3;
+pub(crate) mod x35;
 
 /// Scripted use for trials without input (`--login`, `--chat-with`, `--send`).
 #[derive(Clone, Debug, Default)]
@@ -348,6 +349,7 @@ fn device_name() -> String {
 
 fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>) {
     x3::wire(window, service, media.clone());
+    x35::wire(window, media.clone());
     let s = service.clone();
     window.on_create_group(move |title, users| {
         s.send(Command::CreateGroup {
@@ -1767,6 +1769,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
         }
         Update::SignedOut { reason } => {
             x3::signed_out(w);
+            x35::signed_out(w);
             let clipboard =
                 STATE.with_borrow(|s| cache_dir(&s.script.profile).map(|p| p.join("clipboard")));
             STATE.with_borrow_mut(|s| {
@@ -1954,6 +1957,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             w.set_stickers_available(info.has("stickers") && !stickers::STICKERS.is_empty());
             x2::server(w, &info);
             x3::server(w, &info);
+            x35::server(w, &info);
             if log {
                 println!(
                     "TURBO_PANCAKE_CHAT server={} features={}",

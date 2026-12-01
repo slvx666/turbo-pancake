@@ -36,6 +36,13 @@
 //! waits for a keyframe of the new layer and continues the outgoing sequence numbers, so
 //! the viewer's decoder sees one stream that changes size. Both layers carry the sharer's
 //! capture clock as RTP timestamps.
+//!
+//! Cameras (2.x phase 3.5): a session may offer a third and a fourth video m-line on which
+//! the member sends its webcam's high (≤ 720p30) and low (≈ 320 px, 15 fps) layer. A viewer
+//! lists which cameras it shows large ([`Sfu::cameras`] `high`) and which small (`low`);
+//! everything else is not forwarded at all, so a camera tile scrolled out of view costs
+//! neither the server's uplink nor the viewer's decoder. At most [`MAX_HIGH_CAMERAS`]
+//! high cameras per viewer; the rest of the high list gets the low layer.
 
 pub mod layer;
 pub mod remote;
@@ -80,6 +87,23 @@ pub enum TrackKind {
     ScreenAudio,
     /// The share's low layer on the preview (second video) m-line.
     ScreenPreview,
+    /// A webcam's high layer on the camera (third video) m-line.
+    Camera,
+    /// A webcam's low layer on the camera preview (fourth video) m-line.
+    CameraLow,
+}
+
+/// High-layer cameras one viewer may receive at once.
+pub const MAX_HIGH_CAMERAS: usize = 4;
+
+/// A member's camera as told to others.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CameraOn {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// A low layer is sent.
+    pub low: bool,
 }
 
 /// One member's stream as it appears on another member's session.
@@ -125,6 +149,9 @@ pub trait PeerSink: Send + 'static {
     fn track(&mut self, peer: &str, track: Track, published: bool);
     /// Another member started, changed (`Some`) or stopped (`None`) sharing its screen.
     fn screen(&mut self, peer: &str, share: Option<ShareInfo>);
+    /// Another member turned its camera on or changed it (`Some`), or off (`None`). Only
+    /// sessions that can carry cameras hear about them.
+    fn camera(&mut self, _peer: &str, _camera: Option<CameraOn>) {}
     /// The layer of this member's watched share (after a subscribe and on every change).
     fn subscription(&mut self, _sub: &Subscription) {}
     /// The worst packet loss (0–1) on the way from the server to any *other* member of
@@ -177,6 +204,12 @@ pub struct SfuStats {
     pub viewers_low: usize,
     /// Preview streams subscribed (to members that share).
     pub preview_subscriptions: usize,
+    /// Camera RTP received / forwarded (both layers; not in `video_*`).
+    pub camera_in: u64,
+    pub camera_out: u64,
+    /// Camera streams forwarded now: high / low layer (to members whose camera is on).
+    pub camera_high_subscriptions: usize,
+    pub camera_low_subscriptions: usize,
     /// High-layer budget in use (announced bitrates), kbit/s.
     pub high_egress_kbps: u64,
     /// Outgoing per-member streams over all sessions (one per listener and source).
@@ -204,6 +237,8 @@ enum Cmd {
     Share(PeerId, Option<ShareInfo>),
     Subscribe(PeerId, Option<PeerId>, LayerChoice),
     Previews(PeerId, Vec<PeerId>),
+    Camera(PeerId, Option<CameraOn>),
+    Cameras(PeerId, Vec<PeerId>, Vec<PeerId>),
     Stop,
 }
 
@@ -332,6 +367,17 @@ impl Sfu {
         self.send(Cmd::Previews(peer.to_owned(), sources))
     }
 
+    /// The member turned its camera on / changed it (`Some`) or off (`None`).
+    pub fn camera(&self, peer: &str, camera: Option<CameraOn>) -> bool {
+        self.send(Cmd::Camera(peer.to_owned(), camera))
+    }
+
+    /// The cameras the member shows: `high` large (up to [`MAX_HIGH_CAMERAS`]), `low`
+    /// small. Replaces the previous lists; cameras in neither are not forwarded.
+    pub fn cameras(&self, peer: &str, high: Vec<PeerId>, low: Vec<PeerId>) -> bool {
+        self.send(Cmd::Cameras(peer.to_owned(), high, low))
+    }
+
     /// A datagram from a tunnel member. Dropped (like a lost packet) when the queue is full.
     pub fn datagram(&self, peer: &str, data: Vec<u8>) -> bool {
         self.send(Cmd::Datagram(peer.to_owned(), data))
@@ -410,6 +456,25 @@ struct Member {
     preview_mid: Option<Mid>,
     /// The offer had a second video m-line (known before str0m reports the m-lines).
     offers_preview: bool,
+    /// Third and fourth video m-line (camera high / low), when offered.
+    camera_mid: Option<Mid>,
+    camera_low_mid: Option<Mid>,
+    offers_camera: bool,
+    /// Video m-lines reported so far (their order decides their role).
+    video_mlines: Vec<Mid>,
+    /// SSRC + RTX of this member's camera layers in every other member's session.
+    camera_ssrc: u32,
+    camera_rtx: u32,
+    camera_low_ssrc: u32,
+    camera_low_rtx: u32,
+    /// SSRCs the client sends its camera layers on.
+    camera_in: Option<u32>,
+    camera_low_in: Option<u32>,
+    last_pli_camera: [Option<Instant>; 2],
+    camera: Option<CameraOn>,
+    /// Whose cameras this member shows large / small.
+    cams_high: HashSet<PeerId>,
+    cams_low: HashSet<PeerId>,
     /// H.264 payload types negotiated on this session.
     video_pts: Vec<Pt>,
     connected: bool,
@@ -448,7 +513,7 @@ struct Member {
 }
 
 impl Member {
-    fn ssrcs(&self) -> [u32; 6] {
+    fn ssrcs(&self) -> [u32; 10] {
         [
             self.ssrc,
             self.video_ssrc,
@@ -456,6 +521,33 @@ impl Member {
             self.screen_audio_ssrc,
             self.preview_ssrc,
             self.preview_rtx,
+            self.camera_ssrc,
+            self.camera_rtx,
+            self.camera_low_ssrc,
+            self.camera_low_rtx,
+        ]
+    }
+
+    /// The camera as told to others (the low flag only if it can be forwarded).
+    fn camera_info(&self) -> Option<CameraOn> {
+        self.camera.map(|c| CameraOn {
+            low: c.low && self.offers_camera,
+            ..c
+        })
+    }
+
+    fn camera_tracks(&self) -> [Track; 2] {
+        [
+            Track {
+                kind: TrackKind::Camera,
+                ssrc: self.camera_ssrc,
+                rtx: Some(self.camera_rtx),
+            },
+            Track {
+                kind: TrackKind::CameraLow,
+                ssrc: self.camera_low_ssrc,
+                rtx: Some(self.camera_low_rtx),
+            },
         ]
     }
 
@@ -630,7 +722,7 @@ impl Worker {
                 match self.accept(&room, &offer, &link) {
                     Ok((rtc, answer, local)) => {
                         sink.answer(Ok(answer));
-                        let mut ssrcs = [0u32; 6];
+                        let mut ssrcs = [0u32; 10];
                         for i in 0..ssrcs.len() {
                             ssrcs[i] = self.new_ssrc_besides(&ssrcs[..i]);
                         }
@@ -641,8 +733,25 @@ impl Worker {
                             screen_audio_ssrc,
                             preview_ssrc,
                             preview_rtx,
+                            camera_ssrc,
+                            camera_rtx,
+                            camera_low_ssrc,
+                            camera_low_rtx,
                         ] = ssrcs;
                         let offers_preview = count_video_mlines(&offer) >= 2;
+                        let offers_camera = count_video_mlines(&offer) >= 4;
+                        let my_cameras = [
+                            Track {
+                                kind: TrackKind::Camera,
+                                ssrc: camera_ssrc,
+                                rtx: Some(camera_rtx),
+                            },
+                            Track {
+                                kind: TrackKind::CameraLow,
+                                ssrc: camera_low_ssrc,
+                                rtx: Some(camera_low_rtx),
+                            },
+                        ];
                         let mine = [
                             audio_track(ssrc),
                             screen_track(video_ssrc, video_rtx),
@@ -671,6 +780,18 @@ impl Worker {
                             if m.offers_preview {
                                 m.sink.track(&peer, my_preview, true);
                             }
+                            // Cameras only between sessions that both carry them.
+                            if offers_camera && m.offers_camera {
+                                for t in m.camera_tracks() {
+                                    sink.track(id, t, true);
+                                }
+                                if m.camera.is_some() {
+                                    sink.camera(id, m.camera_info());
+                                }
+                                for t in my_cameras {
+                                    m.sink.track(&peer, t, true);
+                                }
+                            }
                         }
                         self.peers.insert(
                             peer,
@@ -685,6 +806,20 @@ impl Worker {
                                 video_mid: None,
                                 preview_mid: None,
                                 offers_preview,
+                                camera_mid: None,
+                                camera_low_mid: None,
+                                offers_camera,
+                                video_mlines: Vec::new(),
+                                camera_ssrc,
+                                camera_rtx,
+                                camera_low_ssrc,
+                                camera_low_rtx,
+                                camera_in: None,
+                                camera_low_in: None,
+                                last_pli_camera: [None, None],
+                                camera: None,
+                                cams_high: HashSet::new(),
+                                cams_low: HashSet::new(),
                                 video_pts: Vec::new(),
                                 connected: false,
                                 down_loss: 0.0,
@@ -714,6 +849,8 @@ impl Worker {
             Cmd::Share(peer, share) => self.set_share(&peer, share),
             Cmd::Subscribe(peer, source, layer) => self.set_watching(&peer, source, layer),
             Cmd::Previews(peer, sources) => self.set_previews(&peer, sources),
+            Cmd::Camera(peer, camera) => self.set_camera(&peer, camera),
+            Cmd::Cameras(peer, high, low) => self.set_cameras(&peer, high, low),
             Cmd::Datagram(peer, data) => {
                 self.st.tunnel_in += 1;
                 if let Some(m) = self.peers.get_mut(&peer).filter(|m| m.tunnel)
@@ -759,6 +896,8 @@ impl Worker {
                 gone.video_ssrc,
                 gone.screen_audio_ssrc,
                 gone.preview_ssrc,
+                gone.camera_ssrc,
+                gone.camera_low_ssrc,
             ] {
                 if m.out.remove(&ssrc).is_some() || ssrc == gone.video_ssrc {
                     m.rtc.direct_api().remove_stream_tx(Ssrc::from(ssrc));
@@ -779,6 +918,16 @@ impl Worker {
             if gone.share.is_some() {
                 m.sink.screen(peer, None);
             }
+            if m.offers_camera && gone.offers_camera {
+                for t in gone.camera_tracks() {
+                    m.sink.track(peer, t, false);
+                }
+                if gone.camera.is_some() {
+                    m.sink.camera(peer, None);
+                }
+            }
+            m.cams_high.remove(peer);
+            m.cams_low.remove(peer);
             if m.watch.as_ref().is_some_and(|w| w.source == peer) {
                 m.watch = None;
             }
@@ -890,6 +1039,98 @@ impl Worker {
         }
         for a in added {
             self.request_keyframe(&a, Layer::Low);
+        }
+    }
+
+    fn set_camera(&mut self, peer: &str, camera: Option<CameraOn>) {
+        let Some(m) = self.peers.get_mut(peer) else {
+            return;
+        };
+        if m.camera == camera || !m.offers_camera {
+            return;
+        }
+        let was_on = m.camera.is_some();
+        m.camera = camera;
+        let info = m.camera_info();
+        let room = m.room.clone();
+        for (_, other) in self
+            .peers
+            .iter_mut()
+            .filter(|(id, o)| id.as_str() != peer && o.room == room && o.offers_camera)
+        {
+            other.sink.camera(peer, info);
+        }
+        if camera.is_some() && !was_on {
+            self.request_camera_keyframe(peer, false);
+            self.request_camera_keyframe(peer, true);
+        }
+    }
+
+    fn set_cameras(&mut self, peer: &str, high: Vec<PeerId>, low: Vec<PeerId>) {
+        let Some(m) = self.peers.get_mut(peer) else {
+            return;
+        };
+        let mut new_high: HashSet<PeerId> = HashSet::new();
+        let mut new_low: HashSet<PeerId> = HashSet::new();
+        for s in high.into_iter().filter(|s| s != peer) {
+            if new_high.len() < MAX_HIGH_CAMERAS {
+                new_high.insert(s);
+            } else {
+                new_low.insert(s);
+            }
+        }
+        for s in low
+            .into_iter()
+            .filter(|s| s != peer && !new_high.contains(s))
+        {
+            new_low.insert(s);
+        }
+        let dropped_high: Vec<PeerId> = m.cams_high.difference(&new_high).cloned().collect();
+        let dropped_low: Vec<PeerId> = m.cams_low.difference(&new_low).cloned().collect();
+        let added_high: Vec<PeerId> = new_high.difference(&m.cams_high).cloned().collect();
+        let added_low: Vec<PeerId> = new_low.difference(&m.cams_low).cloned().collect();
+        m.cams_high = new_high;
+        m.cams_low = new_low;
+        let gone: Vec<u32> = dropped_high
+            .iter()
+            .filter_map(|d| self.peers.get(d).map(|o| o.camera_ssrc))
+            .chain(
+                dropped_low
+                    .iter()
+                    .filter_map(|d| self.peers.get(d).map(|o| o.camera_low_ssrc)),
+            )
+            .collect();
+        if let Some(m) = self.peers.get_mut(peer) {
+            for ssrc in gone {
+                if m.out.remove(&ssrc).is_some() {
+                    m.rtc.direct_api().remove_stream_tx(Ssrc::from(ssrc));
+                }
+            }
+        }
+        for a in added_high {
+            self.request_camera_keyframe(&a, false);
+        }
+        for a in added_low {
+            self.request_camera_keyframe(&a, true);
+        }
+    }
+
+    /// Asks a member's client for a keyframe of its camera's high or low layer.
+    fn request_camera_keyframe(&mut self, source: &str, low: bool) {
+        let Some(m) = self.peers.get_mut(source) else {
+            return;
+        };
+        let i = usize::from(low);
+        if m.last_pli_camera[i].is_some_and(|t| t.elapsed() < PLI_INTERVAL) {
+            return;
+        }
+        let incoming = if low { m.camera_low_in } else { m.camera_in };
+        if let Some(ssrc) = incoming
+            && let Some(rx) = m.rtc.direct_api().stream_rx(&Ssrc::from(ssrc))
+        {
+            rx.request_keyframe(KeyframeRequestKind::Pli);
+            m.last_pli_camera[i] = Some(Instant::now());
+            self.st.keyframe_requests += 1;
         }
     }
 
@@ -1016,6 +1257,19 @@ impl Worker {
 
     /// A viewer asked for a keyframe of a forwarded stream (main or preview).
     fn viewer_keyframe(&mut self, viewer: &str, ssrc: u32) {
+        let camera = self.peers.iter().find_map(|(id, m)| {
+            if m.camera_ssrc == ssrc {
+                Some((id.clone(), false))
+            } else if m.camera_low_ssrc == ssrc {
+                Some((id.clone(), true))
+            } else {
+                None
+            }
+        });
+        if let Some((source, low)) = camera {
+            self.request_camera_keyframe(&source, low);
+            return;
+        }
         let found = self.peers.iter().find_map(|(id, m)| {
             if m.video_ssrc == ssrc {
                 Some((id.clone(), true))
@@ -1207,8 +1461,14 @@ impl Worker {
                             TrackKind::Audio => s.ssrc,
                             TrackKind::ScreenAudio => s.screen_audio_ssrc,
                             TrackKind::Screen | TrackKind::ScreenPreview => s.video_ssrc,
+                            TrackKind::Camera => s.camera_ssrc,
+                            TrackKind::CameraLow => s.camera_low_ssrc,
                         },
-                        s.video_rtx,
+                        match f.kind {
+                            TrackKind::Camera => s.camera_rtx,
+                            TrackKind::CameraLow => s.camera_low_rtx,
+                            _ => s.video_rtx,
+                        },
                         s.preview_ssrc,
                         s.preview_rtx,
                         s.has_low(),
@@ -1227,6 +1487,37 @@ impl Worker {
                     continue;
                 }
                 match f.kind {
+                    TrackKind::Camera | TrackKind::CameraLow => {
+                        let low = f.kind == TrackKind::CameraLow;
+                        let wanted = if low {
+                            m.cams_low.contains(&f.from)
+                        } else {
+                            m.cams_high.contains(&f.from)
+                        };
+                        let mid = if low { m.camera_low_mid } else { m.camera_mid };
+                        let pt = if m.video_pts.contains(&f.pt) {
+                            Some(f.pt)
+                        } else {
+                            m.video_pts.first().copied()
+                        };
+                        if wanted
+                            && let (Some(mid), Some(pt)) = (mid, pt)
+                            && write_stream(
+                                m,
+                                &mut self.st,
+                                mid,
+                                pt,
+                                out_ssrc,
+                                Some(out_rtx),
+                                &f,
+                                true,
+                            )
+                        {
+                            // Counted apart from screen video.
+                            self.st.video_out -= 1;
+                            self.st.camera_out += 1;
+                        }
+                    }
                     TrackKind::Audio => {
                         if let (Some(mid), Some(pt)) = (m.mid, m.pt) {
                             write_stream(m, &mut self.st, mid, pt, out_ssrc, None, &f, false);
@@ -1353,6 +1644,17 @@ impl Worker {
                     .filter(|p| self.peers.get(*p).is_some_and(Member::has_low))
                     .count()
             })
+            .sum();
+        let camera_on = |p: &PeerId| self.peers.get(p).is_some_and(|o| o.camera.is_some());
+        self.st.camera_high_subscriptions = self
+            .peers
+            .values()
+            .map(|m| m.cams_high.iter().filter(|p| camera_on(p)).count())
+            .sum();
+        self.st.camera_low_subscriptions = self
+            .peers
+            .values()
+            .map(|m| m.cams_low.iter().filter(|p| camera_on(p)).count())
             .sum();
         if let Ok(mut s) = self.stats.lock() {
             let dropped = s.dropped_commands;
@@ -1563,12 +1865,18 @@ fn drain_member(
                         m.screen_audio_mid = Some(a.mid);
                     }
                 }
-                // The first video m-line is the main share, a second one the previews.
+                // Video m-lines in offer order: main share, previews, camera high, camera
+                // low.
                 Event::MediaAdded(a) if a.kind == MediaKind::Video => {
-                    if m.video_mid.is_none() || m.video_mid == Some(a.mid) {
-                        m.video_mid = Some(a.mid);
-                    } else {
-                        m.preview_mid = Some(a.mid);
+                    if !m.video_mlines.contains(&a.mid) {
+                        m.video_mlines.push(a.mid);
+                    }
+                    match m.video_mlines.iter().position(|x| *x == a.mid) {
+                        Some(0) => m.video_mid = Some(a.mid),
+                        Some(1) => m.preview_mid = Some(a.mid),
+                        Some(2) => m.camera_mid = Some(a.mid),
+                        Some(3) => m.camera_low_mid = Some(a.mid),
+                        _ => {}
                     }
                 }
                 Event::RtpPacket(p) => {
@@ -1582,6 +1890,35 @@ fn drain_member(
                     let video = mid.is_some() && mid == m.video_mid;
                     let preview = mid.is_some() && mid == m.preview_mid;
                     let screen_audio = mid.is_some() && mid == m.screen_audio_mid;
+                    let camera = mid.is_some() && mid == m.camera_mid;
+                    let camera_low = mid.is_some() && mid == m.camera_low_mid;
+                    if camera || camera_low {
+                        if camera {
+                            m.camera_in = Some(ssrc);
+                        } else {
+                            m.camera_low_in = Some(ssrc);
+                        }
+                        st.camera_in += 1;
+                        // Only a member that announced its camera is forwarded.
+                        if m.camera.is_none() {
+                            continue;
+                        }
+                        got.forwards.push(Forward {
+                            from: id.clone(),
+                            room: m.room.clone(),
+                            kind: if camera {
+                                TrackKind::Camera
+                            } else {
+                                TrackKind::CameraLow
+                            },
+                            pt: p.header.payload_type,
+                            marker: p.header.marker,
+                            seq: *p.seq_no,
+                            timestamp: p.header.timestamp,
+                            payload: p.payload.to_vec(),
+                        });
+                        continue;
+                    }
                     if video {
                         m.video_in = Some(ssrc);
                     }

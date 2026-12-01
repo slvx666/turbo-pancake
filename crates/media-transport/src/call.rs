@@ -34,6 +34,12 @@
 //! share ([`VideoIo::preview`]) and, received, other members' previews
 //! ([`VideoIn::preview`]). The main layer is paced ([`CallDriver::set_video_pacing`]);
 //! the preview layer is small and goes out as it comes.
+//!
+//! Camera (2.x phase 3.5, [`VideoIo::camera`]): a fifth and a sixth m-line (H.264) carry
+//! our webcam's high and low layer and, received, the cameras of the members this one
+//! subscribed to (each as its own SSRC, [`VideoIn::camera`]). They are offered only when
+//! the server can route cameras: an older SFU would take the extra video m-lines for its
+//! preview line.
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -156,6 +162,15 @@ pub struct VideoIo {
     pub audio_out: Receiver<AudioOut>,
     /// The low preview layer of our share (on the fourth m-line).
     pub preview: Receiver<VideoOut>,
+    /// Our webcam's layers (fifth and sixth m-line); `None` = the server cannot route
+    /// cameras, the m-lines are not offered.
+    pub camera: Option<CameraIo>,
+}
+
+/// Our webcam's two layers (2.x phase 3.5).
+pub struct CameraIo {
+    pub high: Receiver<VideoOut>,
+    pub low: Receiver<VideoOut>,
 }
 
 /// Call state machine (spec §6, transport part).
@@ -195,6 +210,10 @@ pub enum CallEvent {
     KeyframeRequested,
     /// The remote asked for a keyframe of our preview layer.
     PreviewKeyframeRequested,
+    /// The remote asked for a keyframe of our camera's high (`low == false`) or low layer.
+    CameraKeyframeRequested {
+        low: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -238,6 +257,11 @@ pub struct CallStats {
     pub preview_frames_sent: u64,
     pub preview_packets_sent: u64,
     pub preview_packets_received: u64,
+    /// Camera access units sent (both layers) and camera RTP received.
+    pub camera_frames_sent: u64,
+    pub camera_packets_received: u64,
+    /// Camera RTP packets sent on the high / low layer.
+    pub camera_packets_sent: [u64; 2],
 }
 
 enum Command {
@@ -248,6 +272,7 @@ enum Command {
     ExpectVideoSource(u32, Option<u32>),
     ExpectScreenAudioSource(u32),
     ExpectPreviewSource(u32, Option<u32>),
+    ExpectCameraSource(u32, Option<u32>, bool),
     SetVideoPacing(u32),
     SetTestLoss(f32, f32),
     ForgetSource(u32),
@@ -373,6 +398,10 @@ impl CallDriver {
             preview_seq: 0,
             preview_packetizer: VideoPacketizer::default(),
             preview_pending: Vec::new(),
+            camera_mids: None,
+            camera_seq: [0, 0],
+            camera_packetizers: [VideoPacketizer::default(), VideoPacketizer::default()],
+            camera_pending: Vec::new(),
         };
         let thread = std::thread::Builder::new()
             .name("tp-call".into())
@@ -431,6 +460,17 @@ impl CallDriver {
 
     pub fn forget_source(&self, ssrc: u32) -> Result<(), TransportError> {
         self.send(Command::ForgetSource(ssrc))
+    }
+
+    /// Accept a remote camera stream (and its RTX stream): its high layer on the camera
+    /// m-line, or (`low`) its low layer on the camera preview m-line.
+    pub fn expect_camera_source(
+        &self,
+        ssrc: u32,
+        rtx: Option<u32>,
+        low: bool,
+    ) -> Result<(), TransportError> {
+        self.send(Command::ExpectCameraSource(ssrc, rtx, low))
     }
 
     /// Accept a remote preview stream (and its RTX stream) on the preview m-line.
@@ -535,6 +575,11 @@ struct Worker {
     preview_seq: u64,
     preview_packetizer: VideoPacketizer,
     preview_pending: Vec<(u32, Option<u32>)>,
+    /// Fifth and sixth m-line: camera high and low layer.
+    camera_mids: Option<[Mid; 2]>,
+    camera_seq: [u64; 2],
+    camera_packetizers: [VideoPacketizer; 2],
+    camera_pending: Vec<(u32, Option<u32>, bool)>,
 }
 
 struct PacedPacket {
@@ -624,6 +669,12 @@ impl Worker {
                 Some(change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None));
             self.preview_mid =
                 Some(change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None));
+            if self.video.as_ref().is_some_and(|v| v.camera.is_some()) {
+                let high =
+                    change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+                let low = change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+                self.camera_mids = Some([high, low]);
+            }
         }
         let (offer, pending) = change
             .apply()
@@ -667,6 +718,12 @@ impl Worker {
                     }
                     Ok(())
                 }
+                Command::ExpectCameraSource(ssrc, rtx, low) => {
+                    if self.sources.insert(ssrc) {
+                        self.camera_pending.push((ssrc, rtx, low));
+                    }
+                    Ok(())
+                }
                 Command::SetTestLoss(send, recv) => {
                     self.peer.set_send_loss(send, 0x5eed);
                     self.peer.set_recv_loss(recv);
@@ -687,6 +744,7 @@ impl Worker {
                         self.sources_pending.retain(|s| *s != ssrc);
                         self.video_pending.retain(|(s, _)| *s != ssrc);
                         self.preview_pending.retain(|(s, _)| *s != ssrc);
+                        self.camera_pending.retain(|(s, _, _)| *s != ssrc);
                         self.screen_audio_pending.retain(|s| *s != ssrc);
                         self.peer
                             .rtc
@@ -753,6 +811,17 @@ impl Worker {
         {
             let mut api = self.peer.rtc.direct_api();
             for (ssrc, rtx) in self.preview_pending.drain(..) {
+                api.expect_stream_rx(Ssrc::from(ssrc), rtx.map(Ssrc::from), mid, None);
+            }
+        }
+        if !self.camera_pending.is_empty()
+            && let Some(mids) = self
+                .camera_mids
+                .filter(|m| m.iter().all(|m| self.peer.rtc.media(*m).is_some()))
+        {
+            let mut api = self.peer.rtc.direct_api();
+            for (ssrc, rtx, low) in self.camera_pending.drain(..) {
+                let mid = mids[usize::from(low)];
                 api.expect_stream_rx(Ssrc::from(ssrc), rtx.map(Ssrc::from), mid, None);
             }
         }
@@ -839,6 +908,49 @@ impl Worker {
         }
     }
 
+    /// The camera's layers: written as they come like the preview (nackable, no pacing;
+    /// a camera's 1.5 Mbit/s needs none).
+    fn send_camera(&mut self) {
+        let Some(cam) = self.video.as_ref().and_then(|v| v.camera.as_ref()) else {
+            return;
+        };
+        let layers: [Vec<VideoOut>; 2] =
+            [cam.high.try_iter().collect(), cam.low.try_iter().collect()];
+        let (Some(mids), Some(pt), true) = (
+            self.camera_mids,
+            self.video_pt,
+            self.state == CallState::Connected,
+        ) else {
+            return;
+        };
+        let now = Instant::now();
+        for (i, frames) in layers.into_iter().enumerate() {
+            for frame in frames {
+                let parts = self.camera_packetizers[i].packetize(&frame.data);
+                let count = parts.len();
+                let mut api = self.peer.rtc.direct_api();
+                let Some(tx) = api.stream_tx_by_mid(mids[i], None) else {
+                    break;
+                };
+                for (n, payload) in parts.into_iter().enumerate() {
+                    let write = RtpWrite::new(
+                        pt,
+                        SeqNo::from(self.camera_seq[i]),
+                        frame.timestamp,
+                        now,
+                        payload,
+                    )
+                    .marker(n + 1 == count)
+                    .nackable(true);
+                    tx.write_rtp(write);
+                    self.camera_seq[i] += 1;
+                    self.st.camera_packets_sent[i] += 1;
+                }
+                self.st.camera_frames_sent += 1;
+            }
+        }
+    }
+
     /// The preview layer: small frames, written as they come (nackable, no pacing).
     fn send_preview(&mut self) {
         let Some(video) = &self.video else {
@@ -881,6 +993,7 @@ impl Worker {
     fn send_video(&mut self) {
         self.send_screen_audio();
         self.send_preview();
+        self.send_camera();
         self.st.video_pacing_bps = self.config.video_pacing_bps;
         let Some(video) = &self.video else {
             return;
@@ -976,8 +1089,11 @@ impl Worker {
                 } else if m.kind == MediaKind::Audio {
                     self.mid = Some(m.mid);
                     self.try_ready();
-                } else if m.kind == MediaKind::Video && Some(m.mid) == self.preview_mid {
-                    // Our own fourth m-line (set when the offer was made).
+                } else if m.kind == MediaKind::Video
+                    && (Some(m.mid) == self.preview_mid
+                        || self.camera_mids.is_some_and(|c| c.contains(&m.mid)))
+                {
+                    // Our own fourth to sixth m-lines (set when the offer was made).
                 } else if m.kind == MediaKind::Video && self.video.is_some() {
                     self.video_mid = Some(m.mid);
                 }
@@ -988,6 +1104,10 @@ impl Worker {
             }
             Event::KeyframeRequest(r) if Some(r.mid) == self.preview_mid => {
                 self.emit(CallEvent::PreviewKeyframeRequested);
+            }
+            Event::KeyframeRequest(r) if self.camera_mids.is_some_and(|c| c.contains(&r.mid)) => {
+                let low = self.camera_mids.is_some_and(|c| c[1] == r.mid);
+                self.emit(CallEvent::CameraKeyframeRequested { low });
             }
             Event::RtpPacket(p) => {
                 self.st.packets_received += 1;
@@ -1001,6 +1121,27 @@ impl Worker {
                     .direct_api()
                     .stream_rx(&p.header.ssrc)
                     .map(|s| s.mid());
+                let camera = mid
+                    .zip(self.camera_mids)
+                    .map(|(m, c)| (m == c[0], m == c[1]));
+                if let Some((high, low)) = camera
+                    && (high || low)
+                {
+                    self.st.camera_packets_received += 1;
+                    if let Some(video) = &mut self.video {
+                        (video.on_video)(VideoIn {
+                            ssrc: *p.header.ssrc,
+                            seq: *p.seq_no,
+                            timestamp: p.header.timestamp,
+                            marker: p.header.marker,
+                            payload: p.payload.to_vec(),
+                            arrival: p.timestamp,
+                            preview: low,
+                            camera: true,
+                        });
+                    }
+                    return;
+                }
                 let preview = mid.is_some() && mid == self.preview_mid;
                 if mid.is_some() && (mid == self.video_mid || preview) {
                     if preview {
@@ -1017,6 +1158,7 @@ impl Worker {
                             payload: p.payload.to_vec(),
                             arrival: p.timestamp,
                             preview,
+                            camera: false,
                         });
                     }
                     return;

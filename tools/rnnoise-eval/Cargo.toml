@@ -1,0 +1,17 @@
+# Stand-alone evaluation of RNNoise for "Изоляция голоса" (FEATURES_PLAN 3.9): CPU per
+# 10 ms frame at 48 kHz and how much a stationary noise drops. Not a workspace member:
+# the product takes RNNoise only if the measurement passes (<= 2 % of one core). See
+# README.md.
+[workspace]
+
+[package]
+name = "turbo-pancake-rnnoise-eval"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nnnoiseless = { version = "0.5", default-features = false }
+
+[profile.release]
+opt-level = 3

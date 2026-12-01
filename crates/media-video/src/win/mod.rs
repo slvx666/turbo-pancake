@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code)]
 
+pub mod camera;
 pub mod capture;
 mod decoder;
 mod encoder;

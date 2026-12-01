@@ -380,19 +380,35 @@ fn pick(ids: &[String], index: i32) -> Option<String> {
 /// Updates the member list in place, so a slider being dragged is not rebuilt every
 /// status update; the list is replaced only when members come or go.
 fn show_members(w: &MainWindow, members: Vec<MemberView>) {
+    let model = w.get_members();
+    let old: Vec<MemberRow> = model
+        .as_any()
+        .downcast_ref::<slint::VecModel<MemberRow>>()
+        .map(|l| l.iter().collect())
+        .unwrap_or_default();
     let rows: Vec<MemberRow> = members
         .into_iter()
-        .map(|m| MemberRow {
-            initials: turbo_pancake_desktop::chat::initials(&m.name).into(),
-            avatar: turbo_pancake_desktop::chat::avatar_index(&m.peer_id),
-            peer_id: m.peer_id.into(),
-            name: m.name.into(),
-            speaking: m.speaking,
-            volume: m.volume_pct,
-            info: m.info.into(),
+        .map(|m| {
+            let ssrc = m.camera_ssrc.map_or(0, |s| s as i32);
+            // A tile keeps its camera picture while the stream stays the same (pictures
+            // arrive through `show_pictures`).
+            let kept = old
+                .iter()
+                .find(|o| o.peer_id.as_str() == m.peer_id && o.video_ssrc == ssrc && ssrc != 0);
+            MemberRow {
+                initials: turbo_pancake_desktop::chat::initials(&m.name).into(),
+                avatar: turbo_pancake_desktop::chat::avatar_index(&m.peer_id),
+                peer_id: m.peer_id.into(),
+                name: m.name.into(),
+                speaking: m.speaking,
+                volume: m.volume_pct,
+                info: m.info.into(),
+                video: kept.map(|k| k.video.clone()).unwrap_or_default(),
+                has_video: kept.is_some_and(|k| k.has_video),
+                video_ssrc: ssrc,
+            }
         })
         .collect();
-    let model = w.get_members();
     let Some(list) = model.as_any().downcast_ref::<slint::VecModel<MemberRow>>() else {
         w.set_members(slint::ModelRc::new(slint::VecModel::from(rows)));
         return;
@@ -481,7 +497,7 @@ fn share_config(
             Some(m) => c.fitted((m.width, m.height), m.refresh_hz),
             None => c,
         },
-        ShareSource::Synthetic | ShareSource::Window(_) => c,
+        ShareSource::Synthetic | ShareSource::Window(_) | ShareSource::Camera(_) => c,
     }
 }
 
@@ -624,7 +640,13 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
             }
             if let Some(m) = weak_main.upgrade() {
                 m.set_share_window_open(false);
-                m.invoke_watch("".into());
+                m.global::<X3>().set_pip_open(false);
+                m.global::<X3>().set_pip_peer("".into());
+                // A camera shown over the other windows closes alone; the watched share
+                // ends with its window as before.
+                if PIP_PEER.with_borrow_mut(Option::take).is_none() {
+                    m.invoke_watch("".into());
+                }
             }
         };
         let close2 = close.clone();
@@ -640,6 +662,18 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
                 refresh_share(&w);
             }
         });
+        let (weak, weak_main) = (win.as_weak(), main.as_weak());
+        win.on_pip_changed(move |on| {
+            if let (Some(w), Some(m)) = (weak.upgrade(), weak_main.upgrade()) {
+                apply_pip(&m, &w, on);
+            }
+        });
+        let weak = win.as_weak();
+        win.on_start_drag(move || {
+            if let Some(w) = weak.upgrade() {
+                let _ = w.window().with_winit_window(|ww| ww.drag_window());
+            }
+        });
         if win.show().is_err() {
             return;
         }
@@ -648,7 +682,9 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
     if let Some(w) = cell.as_ref() {
         w.set_fullscreen(fullscreen);
         w.window().set_fullscreen(fullscreen);
-        w.set_share_name(main.get_watching_name());
+        if pip_peer().is_none() {
+            w.set_share_name(main.get_watching_name());
+        }
         refresh_share(w);
     }
     main.set_share_window_open(true);
@@ -661,6 +697,53 @@ fn frame_clock_needed(
     share_visible: bool,
 ) -> bool {
     (watching && (main_visible || share_visible)) || (previews && main_visible)
+}
+
+thread_local! {
+    /// Picture-in-picture of a member's camera (2.x phase 3.6): whose camera the share
+    /// window shows instead of the watched share.
+    static PIP_PEER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn pip_peer() -> Option<String> {
+    PIP_PEER.with_borrow(Clone::clone)
+}
+
+/// Picture-in-picture on / off for the share window: small, frameless, above every
+/// window, in the corner of the main window's monitor; back to a normal window.
+fn apply_pip(main: &MainWindow, win: &ShareWindow, on: bool) {
+    win.set_pip(on);
+    let (w, h) = if on { (400.0, 225.0) } else { (1280.0, 720.0) };
+    win.window().set_size(slint::LogicalSize::new(w, h));
+    if let (Some(hwnd), Some(near)) = (native_handle(win.window()), native_handle(main.window())) {
+        let scale = win.window().scale_factor();
+        let size = ((w * scale).round() as i32, (h * scale).round() as i32);
+        turbo_pancake_desktop::float_window::pip(hwnd, near, size, on);
+    }
+    main.global::<X3>().set_pip_open(on);
+    refresh_share(win);
+}
+
+/// Opens the share window in picture-in-picture: the watched share (`peer` = None) or a
+/// member's camera.
+fn open_pip(main: &MainWindow, slot: &ShareWindowSlot, peer: Option<String>) {
+    PIP_PEER.with_borrow_mut(|p| *p = peer.clone());
+    open_share_window(main, slot, false);
+    if let Some(win) = slot.borrow().as_ref() {
+        if let Some(p) = &peer {
+            let name = (0..main.get_members().row_count())
+                .filter_map(|i| main.get_members().row_data(i))
+                .find(|m: &MemberRow| m.peer_id.as_str() == p)
+                .map(|m| format!("Камера: {}", m.name))
+                .unwrap_or_else(|| "Камера".into());
+            win.set_share_name(name.into());
+            win.set_has_picture(false);
+            win.set_info("".into());
+        }
+        apply_pip(main, win, true);
+    }
+    main.global::<X3>()
+        .set_pip_peer(peer.unwrap_or_default().into());
 }
 
 struct PictureClock {
@@ -681,6 +764,7 @@ fn show_pictures(
     window: &MainWindow,
     slot: PictureSlot,
     previews: PreviewSlots,
+    cameras: PreviewSlots,
     share_window: ShareWindowSlot,
     target: std::sync::Arc<PresentTarget>,
 ) -> Rc<PictureClock> {
@@ -690,6 +774,9 @@ fn show_pictures(
         let mut surface: Option<VideoSurface> = None;
         let mut last_serial = 0;
         let mut preview_serials: std::collections::HashMap<i32, u64> = Default::default();
+        let mut camera_serials: std::collections::HashMap<i32, u64> = Default::default();
+        let mut pip_serial = 0u64;
+        let tick_cameras = cameras.clone();
         let (tick_slot, tick_previews) = (slot.clone(), previews.clone());
         let (tick_share, tick_window) = (share_window.clone(), weak.clone());
         let tick_clock = clock.clone();
@@ -699,6 +786,7 @@ fn show_pictures(
             };
             let picture = tick_slot.lock().unwrap().take();
             let sw = tick_share.borrow();
+            let camera_pip = pip_peer();
             match picture {
                 Some(p) if p.serial != last_serial => {
                     last_serial = p.serial;
@@ -706,7 +794,7 @@ fn show_pictures(
                         &p.rgba, p.width, p.height,
                     );
                     let image = slint::Image::from_rgba8(buffer);
-                    if let Some(sw) = sw.as_ref() {
+                    if let Some(sw) = sw.as_ref().filter(|_| camera_pip.is_none()) {
                         sw.set_picture(image.clone());
                         sw.set_has_picture(true);
                         sw.set_info(w.get_viewer_info());
@@ -721,9 +809,65 @@ fn show_pictures(
                 }
                 None => {}
             }
-            sync_video_surface(&w, sw.as_ref(), &mut surface, &target);
+            // Cameras: each visible tile's newest picture, our own, the one over the
+            // other windows.
+            {
+                let slots = tick_cameras.lock().unwrap();
+                let model = w.get_members();
+                if let Some(list) = model.as_any().downcast_ref::<slint::VecModel<MemberRow>>() {
+                    for i in 0..list.row_count() {
+                        let Some(mut row) = list.row_data(i) else {
+                            continue;
+                        };
+                        if row.video_ssrc == 0 {
+                            continue;
+                        }
+                        let Some(p) = slots.get(&(row.video_ssrc as u32)) else {
+                            continue;
+                        };
+                        if camera_serials.get(&row.video_ssrc) == Some(&p.serial) {
+                            continue;
+                        }
+                        camera_serials.insert(row.video_ssrc, p.serial);
+                        let image = slint::Image::from_rgba8(slint::SharedPixelBuffer::<
+                            slint::Rgba8Pixel,
+                        >::clone_from_slice(
+                            &p.rgba, p.width, p.height
+                        ));
+                        if let (Some(sw), Some(peer)) = (sw.as_ref(), camera_pip.as_deref())
+                            && row.peer_id.as_str() == peer
+                            && p.serial != pip_serial
+                        {
+                            pip_serial = p.serial;
+                            sw.set_picture(image.clone());
+                            sw.set_has_picture(true);
+                        }
+                        row.video = image;
+                        row.has_video = true;
+                        list.set_row_data(i, row);
+                    }
+                }
+                let x = w.global::<X3>();
+                if x.get_camera_on()
+                    && !x.get_camera_preview()
+                    && let Some(p) = slots.get(&turbo_pancake_desktop::session::SELF_CAMERA)
+                    && camera_serials.get(&-1) != Some(&p.serial)
+                {
+                    camera_serials.insert(-1, p.serial);
+                    x.set_camera_self(slint::Image::from_rgba8(slint::SharedPixelBuffer::<
+                        slint::Rgba8Pixel,
+                    >::clone_from_slice(
+                        &p.rgba, p.width, p.height
+                    )));
+                    x.set_has_camera_self(true);
+                }
+            }
+            // A camera over the other windows has no GPU surface (that one is the
+            // watched share's).
+            let surface_window = sw.as_ref().filter(|_| camera_pip.is_none());
+            sync_video_surface(&w, surface_window, &mut surface, &target);
             drop(sw);
-            if w.get_watching().is_empty() && w.get_share_window_open() {
+            if w.get_watching().is_empty() && camera_pip.is_none() && w.get_share_window_open() {
                 if let Some(sw) = tick_share.borrow_mut().take() {
                     let _ = sw.hide();
                 }
@@ -775,8 +919,19 @@ fn show_pictures(
                         .row_data(i)
                         .is_some_and(|r: ShareRow| r.preview_ssrc != 0)
                 });
-            let active =
-                frame_clock_needed(watching, previews, w.window().is_visible(), share_visible);
+            // Cameras: a tile receiving one, our own camera, the one over other windows.
+            let cameras = w.global::<X3>().get_camera_on()
+                || (0..w.get_members().row_count()).any(|i| {
+                    w.get_members()
+                        .row_data(i)
+                        .is_some_and(|r: MemberRow| r.video_ssrc != 0)
+                });
+            let active = frame_clock_needed(
+                watching || (cameras && share_visible),
+                previews || cameras,
+                w.window().is_visible(),
+                share_visible,
+            );
             let Some(clock) = sync_clock.upgrade() else {
                 return;
             };
@@ -1383,8 +1538,22 @@ fn start_session(
             ptt: s.ptt,
             error: s.last_error.clone(),
         };
+        // 2.x phase 3.5: our camera runs; whose cameras are on (their tiles decide what
+        // is received).
+        let camera_running = s.camera.is_some();
+        let with_camera: Vec<String> = s.cameras.iter().map(|c| c.peer_id.clone()).collect();
+        let member_count = s.members.len();
         let _ = weak.upgrade_in_event_loop(move |w| {
             messenger_ui::x3::media_update(&w, x3);
+            messenger_ui::x35::media_update(&w, camera_running);
+            let pip = w.global::<X3>().get_pip_peer();
+            messenger_ui::x35::sync_view(messenger_ui::x35::camera_view(
+                w.get_voice_selected() && w.window().is_visible(),
+                !w.get_watching().is_empty(),
+                &with_camera,
+                member_count,
+                (!pip.is_empty()).then_some(pip.as_str()),
+            ));
             messenger_ui::media_state(&w, room, error);
             connection_ui::call(&w, link);
             // Signed in, the sidebar shows the messenger connection instead.
@@ -1887,6 +2056,7 @@ fn main() -> Result<(), slint::PlatformError> {
             &window,
             s.picture(),
             s.previews(),
+            s.cameras(),
             share_window.clone(),
             s.present_target(),
         );
@@ -1899,6 +2069,29 @@ fn main() -> Result<(), slint::PlatformError> {
         window.on_open_share_window(move |fullscreen| {
             if let Some(w) = weak.upgrade() {
                 open_share_window(&w, &slot, fullscreen);
+            }
+        });
+        // Picture-in-picture (FEATURES_PLAN 3.6).
+        let x = window.global::<X3>();
+        let (weak, slot) = (window.as_weak(), share_window.clone());
+        x.on_pip_share(move || {
+            if let Some(w) = weak.upgrade() {
+                open_pip(&w, &slot, None);
+            }
+        });
+        let (weak, slot) = (window.as_weak(), share_window.clone());
+        x.on_pip_camera(move |peer| {
+            if let Some(w) = weak.upgrade() {
+                open_pip(&w, &slot, Some(peer.to_string()));
+            }
+        });
+        let (weak, slot) = (window.as_weak(), share_window.clone());
+        x.on_pip_close(move || {
+            if let Some(w) = weak.upgrade()
+                && let Some(win) = slot.borrow().as_ref()
+            {
+                win.invoke_close_window();
+                let _ = w;
             }
         });
     }

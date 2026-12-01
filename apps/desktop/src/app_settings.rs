@@ -153,6 +153,9 @@ pub struct AppSettings {
     pub share_activity: bool,
     /// Share picker quality: 0 auto, 1 clarity, 2 60 fps, 3 120 fps.
     pub share_quality: u32,
+    // ---- 2.x phase 3.5 ----
+    /// The chosen camera's device id ("" = the first one).
+    pub camera: String,
 }
 
 impl Default for AppSettings {
@@ -194,6 +197,7 @@ impl Default for AppSettings {
             hotkeys: Vec::new(),
             share_activity: false,
             share_quality: 0,
+            camera: String::new(),
         }
     }
 }
@@ -204,6 +208,15 @@ fn short_value(value: &str) -> String {
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, ';' | '='))
         .take(32)
+        .collect()
+}
+
+/// A device id (a camera's symbolic link is long): one line, no separators.
+fn long_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control() && *c != '=')
+        .take(512)
         .collect()
 }
 
@@ -365,6 +378,7 @@ impl AppSettings {
                         s.share_quality = v.min(3);
                     }
                 }
+                "camera" => s.camera = long_value(raw),
                 _ => {}
             }
         }
@@ -427,6 +441,7 @@ ptt_delay={}
 hotkeys={}
 share_activity={}
 share_quality={}
+camera={}
 ",
             self.ptt,
             short_value(&self.ptt_key),
@@ -438,6 +453,7 @@ share_quality={}
                 .join(";"),
             self.share_activity,
             self.share_quality,
+            long_value(&self.camera),
         )
     }
 
@@ -531,6 +547,7 @@ mod tests {
             ],
             share_activity: true,
             share_quality: 3,
+            camera: r"\\?\USB#VID_046D&PID_085C&MI_00#7&1B2C#{e5323777-f976-4f5b-9b55-b94699c46e44}\global".into(),
         };
         assert_eq!(AppSettings::parse(&s.to_text()), s);
         assert_eq!(AppSettings::parse(""), AppSettings::default());

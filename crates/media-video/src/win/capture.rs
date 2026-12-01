@@ -221,10 +221,17 @@ impl Converter {
                     .os("output view")?;
                 outputs.push((tex, view.ok_or(VideoError::NoCodec("output view"))?));
             }
+            // A camera's picture arrives as NV12 (studio-range YCbCr), a capture as BGRA.
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            source.GetDesc(&mut src_desc);
             video_context.VideoProcessorSetStreamColorSpace1(
                 &processor,
                 0,
-                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                if src_desc.Format == DXGI_FORMAT_NV12 {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                } else {
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                },
             );
             video_context.VideoProcessorSetOutputColorSpace1(
                 &processor,

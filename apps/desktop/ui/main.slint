@@ -62,6 +62,9 @@ component MemberTile inherits Rectangle {
     in property <bool> is-self;
     in property <float> volume: 100;
     in property <string> info;
+    // 2.x phase 3.5: the member's camera.
+    in property <image> video;
+    in property <bool> has-video;
     callback volume-changed(float);
     // Right click (FEATURES_PLAN 2.5): the member menu at this point of the tile.
     callback context(length, length);
@@ -80,8 +83,17 @@ component MemberTile inherits Rectangle {
                 root.context(self.mouse-x, self.mouse-y);
             }
         }
+        // Camera picture: fills the tile (cropped like a video call), the name plate stays.
+        if root.has-video: Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.video;
+            image-fit: cover;
+            accessible-role: image;
+            accessible-label: "камера: " + root.name;
+        }
         // Speaking ring.
-        Rectangle {
+        if !root.has-video: Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2 - (root.height > 120px ? 8px : 0px);
             width: root.av + 12px;
@@ -92,7 +104,7 @@ component MemberTile inherits Rectangle {
             opacity: root.speaking ? 1 : 0;
             animate opacity { duration: 150ms; }
         }
-        Avatar {
+        if !root.has-video: Avatar {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2 - (root.height > 120px ? 8px : 0px);
             size: root.av;
@@ -489,11 +501,11 @@ component CallView inherits Rectangle {
         x: min(root.width - 250px, root.menu-x);
         y: min(root.height - 190px, root.menu-y);
         width: 240px;
-        height: root.managed ? 176px : 138px;
+        height: (root.managed ? 176px : 138px) + 38px;
         close-policy: close-on-click-outside;
         Rectangle {
             width: 240px;
-            height: root.managed ? 176px : 138px;
+            height: (root.managed ? 176px : 138px) + 38px;
             border-radius: 8px;
             background: Theme.bg-elevated;
             border-width: 1px;
@@ -534,6 +546,15 @@ component CallView inherits Rectangle {
                     clicked => {
                         member-menu.close();
                         root.message-member(mm.m.name);
+                    }
+                }
+                PanelAction {
+                    text: "Камера — картинка в картинке";
+                    icon: Icons.pip;
+                    enabled: mm.m.video-ssrc != 0;
+                    clicked => {
+                        member-menu.close();
+                        X3.pip-camera(mm.m.peer-id);
                     }
                 }
             }
@@ -885,6 +906,12 @@ component CallView inherits Rectangle {
                                     clicked => { root.open-share-window(false); }
                                 }
                                 AppButton {
+                                    text: "Поверх окон";
+                                    icon: Icons.pip;
+                                    small: true;
+                                    clicked => { X3.pip-share(); }
+                                }
+                                AppButton {
                                     text: "Закрыть";
                                     icon: Icons.close;
                                     small: true;
@@ -1061,6 +1088,8 @@ component CallView inherits Rectangle {
                             speaking: root.self-speaking;
                             muted: root.muted;
                             is-self: true;
+                            video: X3.camera-self;
+                            has-video: X3.camera-on && X3.has-camera-self;
                         }
                         for m[i] in root.members: MemberTile {
                             x: tiles.ox + mod(i + 1, tiles.cols) * (tiles.tw + tiles.gap);
@@ -1073,6 +1102,8 @@ component CallView inherits Rectangle {
                             speaking: m.speaking;
                             volume: m.volume;
                             info: m.info;
+                            video: m.video;
+                            has-video: m.has-video;
                             volume-changed(v) => { root.member-volume-changed(m.peer-id, v); }
                             context(px, py) => {
                                 root.menu-member = i;
@@ -1172,6 +1203,13 @@ component CallView inherits Rectangle {
                                     root.share-menu-open = !root.share-menu-open;
                                 }
                             }
+                        }
+                        if X3.can-camera: CallControl {
+                            icon: X3.camera-on ? Icons.camera : Icons.camera-off;
+                            kind: X3.camera-on ? RoundKind.accent : RoundKind.neutral;
+                            text: X3.camera-on ? "Выключить камеру" : "Камера";
+                            enabled: root.in-room && X3.cameras.length > 0;
+                            clicked => { X3.camera-toggle(); }
                         }
                         if root.managed: CallControl {
                             icon: Icons.chat;
@@ -1463,8 +1501,14 @@ export component ShareWindow inherits Window {
     in property <bool> has-picture;
     in property <string> info;
     in-out property <bool> fullscreen;
+    // 2.x phase 3.6: a small frameless window above the others (picture-in-picture).
+    in-out property <bool> pip;
+    no-frame: root.pip;
     callback fullscreen-changed(bool);
     callback close-window();
+    callback pip-changed(bool);
+    // Drag the frameless window (picture-in-picture) by its picture.
+    callback start-drag();
     property <bool> repaint-flip;
     public function repaint() {
         root.repaint-flip = !root.repaint-flip;
@@ -1490,8 +1534,18 @@ export component ShareWindow inherits Window {
     }
     win-touch := TouchArea {
         double-clicked => {
-            root.fullscreen = !root.fullscreen;
-            root.fullscreen-changed(root.fullscreen);
+            if root.pip {
+                root.pip = false;
+                root.pip-changed(false);
+            } else {
+                root.fullscreen = !root.fullscreen;
+                root.fullscreen-changed(root.fullscreen);
+            }
+        }
+        pointer-event(e) => {
+            if root.pip && e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.start-drag();
+            }
         }
     }
     // Overlay bar: shown while the pointer is over the window.
@@ -1530,6 +1584,16 @@ export component ShareWindow inherits Window {
                 horizontal-stretch: 1;
             }
             IconButton {
+                icon: Icons.pip;
+                tint: root.pip ? #ffb36b : #e6e7ea;
+                tooltip: root.pip ? "Обычное окно" : "Поверх всех окон";
+                accessible-label: root.pip ? "Обычное окно" : "Картинка в картинке";
+                clicked => {
+                    root.pip = !root.pip;
+                    root.pip-changed(root.pip);
+                }
+            }
+            if !root.pip: IconButton {
                 icon: root.fullscreen ? Icons.fullscreen-exit : Icons.fullscreen;
                 tint: #e6e7ea;
                 tooltip: root.fullscreen ? "Обычное окно" : "Во весь экран";
@@ -3060,6 +3124,63 @@ export component MainWindow inherits Window {
                                     text: "Тест связи доступен вне звонка.";
                                     color: Theme.text-faint;
                                     font-size: 12px;
+                                }
+                                // Webcam (FEATURES_PLAN 3.5): choice and a live preview.
+                                if root.settings-section == 3: SectionHeader { text: "КАМЕРА"; }
+                                if root.settings-section == 3 && X3.cameras.length == 0: Text {
+                                    text: "Камера не найдена. Подключите её — список обновится сам.";
+                                    color: Theme.text-muted;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 3 && X3.cameras.length > 0: HorizontalLayout {
+                                    spacing: 10px;
+                                    ComboBox {
+                                        horizontal-stretch: 1;
+                                        model: X3.cameras;
+                                        current-index <=> X3.camera-index;
+                                        selected => { X3.camera-selected(X3.camera-index); }
+                                    }
+                                    AppButton {
+                                        text: X3.camera-preview ? "Остановить" : "Проверить камеру";
+                                        icon: Icons.camera;
+                                        enabled: !X3.camera-on;
+                                        clicked => { X3.camera-preview-changed(!X3.camera-preview); }
+                                    }
+                                }
+                                if root.settings-section == 3 && (X3.camera-preview || X3.camera-on): HorizontalLayout {
+                                    alignment: start;
+                                    Rectangle {
+                                        width: 320px;
+                                        height: 180px;
+                                        border-radius: 10px;
+                                        background: #0b0c0e;
+                                        clip: true;
+                                        if X3.has-camera-self: Image {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            source: X3.camera-self;
+                                            image-fit: cover;
+                                            accessible-role: image;
+                                            accessible-label: "предпросмотр камеры";
+                                        }
+                                        if !X3.has-camera-self: Text {
+                                            text: "Включаю камеру…";
+                                            color: #9b9ea8;
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 3 && X3.camera-note != "": Text {
+                                    text: X3.camera-note;
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 3 && !X3.can-camera && root.signed-in: Text {
+                                    text: "Сервер пока не передаёт видео с камеры — нужно обновление сервера.";
+                                    color: Theme.text-faint;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
                                 }
                                 if root.settings-section == 9: HotkeysSection { }
                                 if root.settings-section == 4: SectionHeader { text: "УВЕДОМЛЕНИЯ"; }

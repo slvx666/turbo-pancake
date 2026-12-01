@@ -110,6 +110,9 @@ enum Scene {
     SettingsPtt,
     SettingsPrivacy,
     GroupVoiceChannel,
+    // 2.x phase 3.5: webcam.
+    CallCameras,
+    SettingsCamera,
 }
 
 impl Scene {
@@ -159,6 +162,8 @@ impl Scene {
             Scene::SettingsPtt => "settings-voice-ptt",
             Scene::SettingsPrivacy => "settings-privacy",
             Scene::GroupVoiceChannel => "group-voice-channel",
+            Scene::CallCameras => "call-cameras",
+            Scene::SettingsCamera => "settings-voice-camera",
         }
     }
 }
@@ -728,12 +733,69 @@ fn members() -> ModelRc<MemberRow> {
         info: info.into(),
         initials: chat::initials(name).into(),
         avatar: chat::avatar_index(id),
+        video: Image::default(),
+        has_video: false,
+        video_ssrc: 0,
     };
     ModelRc::new(VecModel::from(vec![
         m("u-bob", "Борис", true, 100.0, "звук · 38 мс"),
         m("u-vera", "Вера Смирнова", false, 140.0, "звук · 52 мс"),
         m("u-gleb", "Глеб", false, 80.0, "нет звука"),
     ]))
+}
+
+/// Members with cameras: Борис and Вера send video, Глеб only voice.
+fn camera_members() -> ModelRc<MemberRow> {
+    let m = |id: &str, name: &str, speaking: bool, video: Option<(u8, u8, u8)>| MemberRow {
+        peer_id: id.into(),
+        name: name.into(),
+        speaking,
+        volume: 100.0,
+        info: "звук · 38 мс".into(),
+        initials: chat::initials(name).into(),
+        avatar: chat::avatar_index(id),
+        video: video.map(|c| fake_face(640, 360, c)).unwrap_or_default(),
+        has_video: video.is_some(),
+        video_ssrc: if video.is_some() { 11 } else { 0 },
+    };
+    ModelRc::new(VecModel::from(vec![
+        m("u-bob", "Борис", true, Some((176, 120, 90))),
+        m("u-vera", "Вера Смирнова", false, Some((120, 140, 170))),
+        m("u-gleb", "Глеб", false, None),
+    ]))
+}
+
+/// A made-up camera picture: a room with a head-and-shoulders silhouette.
+fn fake_face(w: u32, h: u32, tone: (u8, u8, u8)) -> Image {
+    let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
+    let width = w as usize;
+    for (i, p) in buf.make_mut_slice().iter_mut().enumerate() {
+        let (x, y) = ((i % width) as f32 / w as f32, (i / width) as f32 / h as f32);
+        let wall = 70.0 + 50.0 * y;
+        let mut c = Rgb8Pixel {
+            r: (wall * 0.9) as u8,
+            g: (wall * 0.85) as u8,
+            b: (wall * 0.75) as u8,
+        };
+        let (dx, dy) = ((x - 0.5) * 16.0 / 9.0, y - 0.42);
+        let head = dx * dx / 0.028 + dy * dy / 0.05 < 1.0;
+        let body = y > 0.7 && (x - 0.5).abs() < 0.28 - (y - 0.7) * -0.3;
+        if head {
+            c = Rgb8Pixel {
+                r: tone.0,
+                g: tone.1,
+                b: tone.2,
+            };
+        } else if body {
+            c = Rgb8Pixel {
+                r: 40,
+                g: 60,
+                b: 90,
+            };
+        }
+        *p = c;
+    }
+    Image::from_rgb8(buf)
 }
 
 /// A made-up "desktop" picture for the watched share.
@@ -1033,6 +1095,7 @@ fn fill(ui: &MainWindow, scene: Scene) {
         | Scene::CallMuted
         | Scene::CallShares
         | Scene::CallSettings
+        | Scene::CallCameras
         | Scene::MicMenu
         | Scene::MemberMenu => {
             // The call screen in place of the feed (FEATURES_PLAN 2.5).
@@ -1052,7 +1115,21 @@ fn fill(ui: &MainWindow, scene: Scene) {
             } else {
                 ui.set_active_call_title("Команда проекта".into());
                 ui.set_call_phase(3);
-                ui.set_members(members());
+                ui.set_members(if scene == Scene::CallCameras {
+                    camera_members()
+                } else {
+                    members()
+                });
+            }
+            if scene == Scene::CallCameras {
+                let x = ui.global::<X3>();
+                x.set_can_camera(true);
+                x.set_cameras(ModelRc::new(VecModel::from(vec![
+                    slint::SharedString::from("HD Pro Webcam C920"),
+                ])));
+                x.set_camera_on(true);
+                x.set_camera_self(fake_face(320, 180, (200, 160, 130)));
+                x.set_has_camera_self(true);
             }
             ui.set_muted(scene == Scene::CallMuted);
             ui.set_voice_activation(true);
@@ -1169,6 +1246,7 @@ fn fill(ui: &MainWindow, scene: Scene) {
         Scene::ConnectionTest
         | Scene::SettingsHotkeys
         | Scene::SettingsPtt
+        | Scene::SettingsCamera
         | Scene::SettingsPrivacy => {
             ui.set_app_settings_open(true);
             ui.set_user_username("alice".into());
@@ -1193,6 +1271,16 @@ fn fill(ui: &MainWindow, scene: Scene) {
                     x.set_echo_status(
                         "Связь в порядке. Вы слышите себя — так вас слышат другие.".into(),
                     );
+                }
+                Scene::SettingsCamera => {
+                    x.set_can_camera(true);
+                    x.set_cameras(ModelRc::new(VecModel::from(vec![
+                        slint::SharedString::from("HD Pro Webcam C920"),
+                        slint::SharedString::from("Встроенная камера"),
+                    ])));
+                    x.set_camera_preview(true);
+                    x.set_camera_self(fake_face(320, 180, (200, 160, 130)));
+                    x.set_has_camera_self(true);
                 }
                 Scene::SettingsPtt => {
                     x.set_ptt(true);
@@ -1386,6 +1474,19 @@ fn render_share_window(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
     });
     advance(600);
     save(&window, &out.join("share-window.png"), pw, ph)?;
+    // Picture-in-picture (FEATURES_PLAN 3.6): the same window, small and frameless.
+    let (pw, ph) = (400, 225);
+    window.set_size(PhysicalSize::new(pw, ph));
+    ui.set_pip(true);
+    ui.set_share_name("Камера: Борис".into());
+    ui.set_info("".into());
+    ui.set_picture(fake_face(400, 225, (176, 120, 90)));
+    advance(300);
+    window.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(200.0, 120.0),
+    });
+    advance(600);
+    save(&window, &out.join("pip-window.png"), pw, ph)?;
     ui.hide()?;
     Ok(())
 }
@@ -2015,6 +2116,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Scene::SettingsPtt, None),
         (Scene::SettingsPrivacy, None),
         (Scene::GroupVoiceChannel, None),
+        (Scene::CallCameras, None),
+        (Scene::SettingsCamera, None),
     ];
     for (scene, pointer) in scenes {
         for dark in [true, false] {

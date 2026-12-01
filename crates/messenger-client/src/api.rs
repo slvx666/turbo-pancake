@@ -288,6 +288,7 @@ impl Api {
         muted: bool,
         deafened: bool,
         sharing: bool,
+        camera: bool,
     ) -> ApiResult<v1::Empty> {
         self.send(
             Method::PUT,
@@ -297,6 +298,7 @@ impl Api {
                 muted,
                 deafened,
                 sharing,
+                camera,
             },
         )
         .await

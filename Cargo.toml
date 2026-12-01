@@ -23,7 +23,7 @@ members = [
     "tools/screen-probe",
 ]
 # Vendored third-party crates and stand-alone tools are not workspace members.
-exclude = ["third_party", "tools/apm-eval"]
+exclude = ["third_party", "tools/apm-eval", "tools/rnnoise-eval"]
 
 [workspace.package]
 version = "1.0.0"

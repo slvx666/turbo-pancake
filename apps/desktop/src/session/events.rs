@@ -47,10 +47,50 @@ impl Core {
                 }
                 self.member_volumes.remove(&l.peer_id);
                 self.shares.remove(&l.peer_id);
+                self.cameras_on.remove(&l.peer_id);
+                self.sync_cameras();
                 if self.watching.as_deref() == Some(l.peer_id.as_str()) {
                     self.unwatch();
                 }
                 self.sync_previews();
+            }
+            S::TrackPublished(t)
+                if matches!(t.kind(), v1::TrackKind::Camera | v1::TrackKind::CameraLow) =>
+            {
+                if self.joined.as_deref() == Some(t.room_id.as_str()) {
+                    self.camera_track(&t, true);
+                }
+            }
+            S::TrackUnpublished(t)
+                if matches!(t.kind(), v1::TrackKind::Camera | v1::TrackKind::CameraLow) =>
+            {
+                let as_published = v1::TrackPublished {
+                    room_id: t.room_id,
+                    peer_id: t.peer_id,
+                    ssrc: t.ssrc,
+                    kind: t.kind,
+                    rtx_ssrc: 0,
+                };
+                self.camera_track(&as_published, false);
+            }
+            S::PeerCamera(c) => {
+                if self.joined.as_deref() != Some(c.room_id.as_str()) {
+                    return;
+                }
+                if c.active {
+                    self.cameras_on.insert(
+                        c.peer_id,
+                        camera::CameraState {
+                            width: c.width,
+                            height: c.height,
+                            fps: c.fps,
+                            low: c.low,
+                        },
+                    );
+                } else {
+                    self.cameras_on.remove(&c.peer_id);
+                }
+                self.sync_cameras();
             }
             S::TrackPublished(t) if t.kind() == v1::TrackKind::ScreenPreview => {
                 if self.joined.as_deref() != Some(t.room_id.as_str()) {

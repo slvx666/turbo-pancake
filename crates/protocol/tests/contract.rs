@@ -1188,6 +1188,7 @@ fn phase_3_fields_are_additive_and_pinned() {
         deafened: true,
         sharing: true,
         joined_at_ms: 5,
+        camera: false,
     };
     let part_bytes = [int(3, 1), int(4, 1), int(5, 1), int(6, 5)].concat();
     assert_eq!(part.encode_to_vec(), part_bytes);
@@ -1218,6 +1219,7 @@ fn phase_3_fields_are_additive_and_pinned() {
             muted: true,
             deafened: true,
             sharing: true,
+            camera: false,
         }
         .encode_to_vec(),
         [bytes(1, b"p"), int(2, 1), int(3, 1), int(4, 1)].concat()
@@ -1255,4 +1257,111 @@ b"
     assert!(!old.voice_channel && !old.echo && old.started_at_ms == 0);
     let old_part = v1::CallParticipant::decode(&bytes(1, b"u")[..]).unwrap();
     assert!(!old_part.muted && !old_part.deafened && !old_part.sharing);
+}
+
+#[test]
+fn phase_3_5_camera_fields_are_additive_and_pinned() {
+    use turbo_pancake_protocol as pr;
+    // Voice state: CallParticipant 7, CallVoiceState 5.
+    let part = v1::CallParticipant {
+        camera: true,
+        ..Default::default()
+    };
+    assert_eq!(part.encode_to_vec(), int(7, 1));
+    let st = v1::CallVoiceState {
+        camera: true,
+        ..Default::default()
+    };
+    assert_eq!(st.encode_to_vec(), int(5, 1));
+    // Track kinds 4 and 5.
+    assert_eq!(v1::TrackKind::Camera as i32, 4);
+    assert_eq!(v1::TrackKind::CameraLow as i32, 5);
+    // Client envelope 21 / 22, server envelope 38.
+    let cam = v1::CameraState {
+        room_id: "r".into(),
+        active: true,
+        width: 2,
+        height: 3,
+        fps: 4,
+        low: true,
+    };
+    let cam_bytes = [
+        bytes(1, b"r"),
+        int(2, 1),
+        int(3, 2),
+        int(4, 3),
+        int(5, 4),
+        int(6, 1),
+    ]
+    .concat();
+    assert_eq!(cam.encode_to_vec(), cam_bytes);
+    let env = v1::ClientEnvelope {
+        protocol_version: 0,
+        request_id: 0,
+        body: Some(v1::client_envelope::Body::Camera(cam.clone())),
+    };
+    assert_eq!(env.encode_to_vec(), bytes(21, &cam_bytes));
+    let sub = v1::SubscribeCameras {
+        room_id: "r".into(),
+        high: vec!["a".into()],
+        low: vec!["b".into()],
+    };
+    let sub_bytes = [bytes(1, b"r"), bytes(2, b"a"), bytes(3, b"b")].concat();
+    assert_eq!(sub.encode_to_vec(), sub_bytes);
+    let env = v1::ClientEnvelope {
+        protocol_version: 0,
+        request_id: 0,
+        body: Some(v1::client_envelope::Body::SubscribeCameras(sub.clone())),
+    };
+    assert_eq!(env.encode_to_vec(), bytes(22, &sub_bytes));
+    let peer = v1::PeerCamera {
+        room_id: "r".into(),
+        peer_id: "p".into(),
+        active: true,
+        ..Default::default()
+    };
+    let env = v1::ServerEnvelope {
+        protocol_version: 0,
+        request_id: 0,
+        event_id: 0,
+        body: Some(S::PeerCamera(peer)),
+    };
+    assert_eq!(
+        env.encode_to_vec(),
+        bytes(38, &[bytes(1, b"r"), bytes(2, b"p"), int(3, 1)].concat())
+    );
+    // Validation.
+    assert!(pr::validate_camera_state(&cam).is_ok());
+    assert!(
+        pr::validate_camera_state(&v1::CameraState {
+            room_id: "r".into(),
+            ..Default::default()
+        })
+        .is_ok(),
+        "off needs no size"
+    );
+    assert!(
+        pr::validate_camera_state(&v1::CameraState {
+            width: 4000,
+            ..cam.clone()
+        })
+        .is_err()
+    );
+    assert!(pr::validate_subscribe_cameras(&sub).is_ok());
+    assert!(
+        pr::validate_subscribe_cameras(&v1::SubscribeCameras {
+            low: vec!["a".into()],
+            ..sub.clone()
+        })
+        .is_err(),
+        "one peer in both lists"
+    );
+    assert_eq!(
+        pr::MAX_HIGH_CAMERAS,
+        4,
+        "equal to media-sfu MAX_HIGH_CAMERAS"
+    );
+    // Old peers: a participant without the field has no camera.
+    let old = v1::CallParticipant::decode(&bytes(1, b"u")[..]).unwrap();
+    assert!(!old.camera);
 }

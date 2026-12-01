@@ -27,8 +27,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::{
-    Layer, LayerChoice, LayerReason, Link, PeerId, PeerSink, Sfu, SfuConfig, SfuStats, ShareInfo,
-    Subscription, Track, TrackKind,
+    CameraOn, Layer, LayerChoice, LayerReason, Link, PeerId, PeerSink, Sfu, SfuConfig, SfuStats,
+    ShareInfo, Subscription, Track, TrackKind,
 };
 
 /// Largest frame accepted (an SDP or a datagram is far smaller): a corrupt length must
@@ -148,6 +148,8 @@ const C_DATAGRAM: u8 = 3;
 const C_SHARE: u8 = 4;
 const C_SUBSCRIBE: u8 = 5;
 const C_PREVIEWS: u8 = 6;
+const C_CAMERA: u8 = 7;
+const C_CAMERAS: u8 = 8;
 // Worker → server.
 const E_READY: u8 = 64;
 const E_ANSWER: u8 = 65;
@@ -157,6 +159,48 @@ const E_SCREEN: u8 = 68;
 const E_SUBSCRIPTION: u8 = 69;
 const E_LISTENERS_LOSS: u8 = 70;
 const E_STATS: u8 = 71;
+const E_CAMERA: u8 = 72;
+
+fn camera_out(o: Out, camera: Option<CameraOn>) -> Out {
+    match camera {
+        None => o.u8(0),
+        Some(c) => o
+            .u8(1)
+            .u32(c.width)
+            .u32(c.height)
+            .u32(c.fps)
+            .u8(u8::from(c.low)),
+    }
+}
+
+fn camera_in(i: &mut In<'_>) -> Result<Option<CameraOn>, Malformed> {
+    Ok(match i.u8()? {
+        0 => None,
+        _ => Some(CameraOn {
+            width: i.u32()?,
+            height: i.u32()?,
+            fps: i.u32()?,
+            low: i.u8()? != 0,
+        }),
+    })
+}
+
+fn peers_out(mut o: Out, list: &[PeerId]) -> Out {
+    o = o.u32(list.len() as u32);
+    for s in list {
+        o = o.str(s);
+    }
+    o
+}
+
+fn peers_in(i: &mut In<'_>) -> Result<Vec<PeerId>, Malformed> {
+    let n = i.u32()? as usize;
+    let mut out = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        out.push(i.str()?);
+    }
+    Ok(out)
+}
 
 fn share_out(o: Out, share: Option<ShareInfo>) -> Out {
     match share {
@@ -210,7 +254,7 @@ fn stats_out(s: &SfuStats) -> Vec<u8> {
     o.0
 }
 
-fn stats_fields(s: &SfuStats) -> [u64; 22] {
+fn stats_fields(s: &SfuStats) -> [u64; 26] {
     [
         s.peers as u64,
         s.tunnel_peers as u64,
@@ -234,11 +278,15 @@ fn stats_fields(s: &SfuStats) -> [u64; 22] {
         s.tunnel_in,
         s.tunnel_out,
         s.dropped_commands,
+        s.camera_in,
+        s.camera_out,
+        s.camera_high_subscriptions as u64,
+        s.camera_low_subscriptions as u64,
     ]
 }
 
 fn stats_in(i: &mut In<'_>) -> Result<SfuStats, Malformed> {
-    let mut f = [0u64; 22];
+    let mut f = [0u64; 26];
     for v in &mut f {
         *v = i.u64()?;
     }
@@ -265,6 +313,10 @@ fn stats_in(i: &mut In<'_>) -> Result<SfuStats, Malformed> {
         tunnel_in: f[19],
         tunnel_out: f[20],
         dropped_commands: f[21],
+        camera_in: f[22],
+        camera_out: f[23],
+        camera_high_subscriptions: f[24] as usize,
+        camera_low_subscriptions: f[25] as usize,
     })
 }
 
@@ -300,6 +352,8 @@ impl PeerSink for PipeSink {
             TrackKind::Screen => 1,
             TrackKind::ScreenAudio => 2,
             TrackKind::ScreenPreview => 3,
+            TrackKind::Camera => 4,
+            TrackKind::CameraLow => 5,
         };
         self.send(
             Out::tag(E_TRACK)
@@ -316,6 +370,12 @@ impl PeerSink for PipeSink {
         self.send(share_out(
             Out::tag(E_SCREEN).str(&self.peer).str(peer),
             share,
+        ));
+    }
+    fn camera(&mut self, peer: &str, camera: Option<CameraOn>) {
+        self.send(camera_out(
+            Out::tag(E_CAMERA).str(&self.peer).str(peer),
+            camera,
         ));
     }
     fn subscription(&mut self, sub: &Subscription) {
@@ -389,6 +449,16 @@ fn worker_command(sfu: &Sfu, frames: &SyncSender<Vec<u8>>, frame: &[u8]) -> Resu
                 sources.push(i.str()?);
             }
             sfu.previews(&peer, sources);
+        }
+        C_CAMERA => {
+            let peer = i.str()?;
+            sfu.camera(&peer, camera_in(&mut i)?);
+        }
+        C_CAMERAS => {
+            let peer = i.str()?;
+            let high = peers_in(&mut i)?;
+            let low = peers_in(&mut i)?;
+            sfu.cameras(&peer, high, low);
         }
         _ => return Err(Malformed),
     }
@@ -628,6 +698,15 @@ impl RemoteSfu {
         self.send(o)
     }
 
+    pub fn camera(&self, peer: &str, camera: Option<CameraOn>) -> bool {
+        self.send(camera_out(Out::tag(C_CAMERA).str(peer), camera))
+    }
+
+    pub fn cameras(&self, peer: &str, high: Vec<PeerId>, low: Vec<PeerId>) -> bool {
+        let o = peers_out(Out::tag(C_CAMERAS).str(peer), &high);
+        self.send(peers_out(o, &low))
+    }
+
     pub fn datagram(&self, peer: &str, data: Vec<u8>) -> bool {
         self.send(Out::tag(C_DATAGRAM).str(peer).bytes(&data))
     }
@@ -780,6 +859,8 @@ fn worker_event(shared: &Shared, frame: &[u8]) -> Result<(), Malformed> {
                 1 => TrackKind::Screen,
                 2 => TrackKind::ScreenAudio,
                 3 => TrackKind::ScreenPreview,
+                4 => TrackKind::Camera,
+                5 => TrackKind::CameraLow,
                 _ => return Err(Malformed),
             };
             let ssrc = i.u32()?;
@@ -799,6 +880,10 @@ fn worker_event(shared: &Shared, frame: &[u8]) -> Result<(), Malformed> {
         E_SCREEN => {
             let other = i.str()?;
             sink.screen(&other, share_in(&mut i)?);
+        }
+        E_CAMERA => {
+            let other = i.str()?;
+            sink.camera(&other, camera_in(&mut i)?);
         }
         E_SUBSCRIPTION => {
             let source = i.str()?;
@@ -871,6 +956,12 @@ impl MediaSfu {
     }
     pub fn previews(&self, peer: &str, sources: Vec<PeerId>) -> bool {
         both!(self, s => s.previews(peer, sources))
+    }
+    pub fn camera(&self, peer: &str, camera: Option<CameraOn>) -> bool {
+        both!(self, s => s.camera(peer, camera))
+    }
+    pub fn cameras(&self, peer: &str, high: Vec<PeerId>, low: Vec<PeerId>) -> bool {
+        both!(self, s => s.cameras(peer, high, low))
     }
     pub fn datagram(&self, peer: &str, data: Vec<u8>) -> bool {
         both!(self, s => s.datagram(peer, data))

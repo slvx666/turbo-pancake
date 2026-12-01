@@ -12,7 +12,9 @@ pub mod adapt;
 pub mod win;
 
 #[cfg(windows)]
-pub use win::sources::{ThumbnailGrabber, windows};
+pub use win::camera::cameras;
+#[cfg(windows)]
+pub use win::sources::{CameraPreview, ThumbnailGrabber, windows};
 #[cfg(windows)]
 pub use win::{ScreenShare, monitors};
 
@@ -46,6 +48,17 @@ pub struct WindowInfo {
     pub minimized: bool,
 }
 
+/// A webcam (2.x phase 3.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraInfo {
+    /// Position in [`cameras`] (the system's order).
+    pub index: usize,
+    pub name: String,
+    /// Stable device id (symbolic link on Windows): remembers the user's choice across
+    /// replugging, when the index may change.
+    pub id: String,
+}
+
 /// A small picture of a share source for the picker (RGBA, top-down).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thumbnail {
@@ -62,6 +75,9 @@ pub enum ShareSource {
     /// when the share started: a bigger window is scaled down into it, a smaller one gets
     /// black margins.
     Window(isize),
+    /// A webcam by index in [`cameras`] (2.x phase 3.5): the same pipeline and layers
+    /// as a share, from an NV12 picture.
+    Camera(usize),
     /// A generated moving picture (tests and trials without a screen).
     Synthetic,
 }
@@ -124,6 +140,24 @@ impl ShareConfig {
             bitrate_kbps: 8000,
             require_hardware: false,
             preview: Some(PreviewConfig::default()),
+            adaptive: true,
+        }
+    }
+
+    /// A webcam: 720p30 at 1.5 Mbit/s, preview layer 320 px at 15 fps for small tiles.
+    pub fn camera(index: usize) -> Self {
+        Self {
+            source: ShareSource::Camera(index),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_kbps: 1500,
+            require_hardware: false,
+            preview: Some(PreviewConfig {
+                max_side: 320,
+                fps: 15,
+                bitrate_kbps: 150,
+            }),
             adaptive: true,
         }
     }

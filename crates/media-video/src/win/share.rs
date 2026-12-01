@@ -13,9 +13,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::camera::CameraCapture;
 use super::capture::{Converter, MonitorCapture};
 use super::{
-    EncoderInput, H264Encoder, ID3D11Device, adapter_name, create_device, qpc_100ns, startup,
+    EncoderInput, H264Encoder, ID3D11Device, ID3D11Texture2D, adapter_name, create_device,
+    qpc_100ns, startup,
 };
 use crate::adapt::fit;
 use crate::{
@@ -178,7 +180,35 @@ struct Worker {
 
 enum Source {
     Monitor(MonitorCapture),
+    Camera(CameraCapture),
     Synthetic { n: u32 },
+}
+
+impl Source {
+    fn texture(&self) -> Option<&ID3D11Texture2D> {
+        match self {
+            Source::Monitor(c) => Some(c.texture()),
+            Source::Camera(c) => Some(c.texture()),
+            Source::Synthetic { .. } => None,
+        }
+    }
+
+    fn wait(&mut self, timeout: Duration) -> bool {
+        match self {
+            Source::Monitor(c) => c.wait(timeout),
+            Source::Camera(c) => c.wait(timeout),
+            Source::Synthetic { .. } => return false,
+        }
+        true
+    }
+
+    fn take_latest(&mut self) -> Result<Option<(i64, u64)>, VideoError> {
+        match self {
+            Source::Monitor(c) => c.take_latest(),
+            Source::Camera(c) => c.take_latest(),
+            Source::Synthetic { .. } => Ok(None),
+        }
+    }
 }
 
 /// One encoded layer: converter (monitor source only) + encoder at a size.
@@ -200,17 +230,17 @@ impl Layer {
         kbps: u32,
         require_hardware: bool,
     ) -> Result<Self, VideoError> {
-        let converter = match source {
-            Source::Monitor(capture) => Some(Converter::new(
+        let converter = match source.texture() {
+            Some(texture) => Some(Converter::new(
                 device,
                 context,
-                capture.texture(),
+                texture,
                 source_size,
                 size,
                 fps,
                 4,
             )?),
-            Source::Synthetic { .. } => None,
+            None => None,
         };
         let mut ec = EncoderConfig::new(size.0, size.1, fps, kbps);
         // Keyframes on request (new viewer, loss, layer switch) plus one every few seconds.
@@ -246,7 +276,7 @@ impl Worker {
         let setup = (|| {
             startup()?;
             let (device, context, _) = create_device()?;
-            let c = self.config;
+            let mut c = self.config;
             let (source, source_size) = match c.source {
                 ShareSource::Monitor(index) => {
                     let capture = MonitorCapture::start(&device, &context, index)?;
@@ -258,8 +288,19 @@ impl Worker {
                     let size = capture.size();
                     (Source::Monitor(capture), size)
                 }
+                ShareSource::Camera(index) => {
+                    let capture =
+                        CameraCapture::start(&device, &context, index, (c.width, c.height, c.fps))?;
+                    let size = capture.size();
+                    (Source::Camera(capture), size)
+                }
                 ShareSource::Synthetic => (Source::Synthetic { n: 0 }, (c.width, c.height)),
             };
+            // A camera never delivers more pictures than its mode: no ticks that only
+            // repeat the last one.
+            if let Source::Camera(cam) = &source {
+                c.fps = c.fps.min((cam.fps().round() as u32).max(5));
+            }
             let size = fit(source_size, (c.width, c.height));
             let main = Layer::new(
                 &device,
@@ -305,16 +346,26 @@ impl Worker {
                     .unwrap_or_default(),
                 ..Default::default()
             };
-            Ok::<_, VideoError>((device, context, source, source_size, main, preview, stats))
+            Ok::<_, VideoError>((
+                device,
+                context,
+                source,
+                source_size,
+                main,
+                preview,
+                stats,
+                c.fps,
+            ))
         })();
-        let (device, context, mut source, source_size, mut main, mut preview, mut st) = match setup
-        {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = ready.send(Err(e));
-                return;
-            }
-        };
+        let (device, context, mut source, source_size, mut main, mut preview, mut st, fps) =
+            match setup {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = ready.send(Err(e));
+                    return;
+                }
+            };
+        self.config.fps = fps;
         let _ = ready.send(Ok(()));
         let mut env = Env {
             device: &device,
@@ -357,13 +408,12 @@ impl Worker {
         let (mut window_frames, mut window_bytes, mut window_captured) = (0u64, 0u64, 0u64);
         let mut window_preview_bytes = 0u64;
         while !self.stop.load(Ordering::Relaxed) {
-            if let Source::Monitor(capture) = source {
-                capture.wait(
-                    next_tick
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(2)),
-                );
-                if let Some((t, arrived)) = capture.take_latest()? {
+            if source.wait(
+                next_tick
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(2)),
+            ) {
+                if let Some((t, arrived)) = source.take_latest()? {
                     fresh = Some(t);
                     have_frame = true;
                     st.captured_frames += arrived;
@@ -459,7 +509,7 @@ impl Worker {
                             *n += 1;
                             Some(*n)
                         }
-                        Source::Monitor(_) => None,
+                        Source::Monitor(_) | Source::Camera(_) => None,
                     };
                     if !main.encoder.ready()? {
                         st.dropped_encoder_busy += 1;

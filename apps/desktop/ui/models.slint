@@ -6,6 +6,10 @@ export struct MemberRow {
     info: string,
     initials: string,
     avatar: int,
+    // 2.x phase 3.5: their camera's newest picture while their tile receives it.
+    video: image,
+    has-video: bool,
+    video-ssrc: int,
 }
 
 export struct ShareRow {

@@ -113,6 +113,34 @@ export global X3 {
     in-out property <bool> activity-on;
     in-out property <string> activity-now;
     callback activity-changed(bool);
+
+    // ---- Webcam (3.5) ----
+    // The server routes cameras (feature "camera").
+    in-out property <bool> can-camera;
+    // Camera names (the system's order) and the chosen one.
+    in-out property <[string]> cameras;
+    in-out property <int> camera-index;
+    // Our camera is on in the call.
+    in-out property <bool> camera-on;
+    // Our own picture (our tile, the settings preview).
+    in-out property <image> camera-self;
+    in-out property <bool> has-camera-self;
+    // The settings' preview runs; its status line ("Камера занята…").
+    in-out property <bool> camera-preview;
+    in-out property <string> camera-note;
+    callback camera-toggle();
+    callback camera-selected(int);
+    callback camera-preview-changed(bool);
+    callback cameras-refresh();
+
+    // ---- Picture-in-picture (3.6) ----
+    // A small window above every other: the watched share or a member's camera.
+    in-out property <bool> pip-open;
+    // "" = the watched share, else the member whose camera it shows.
+    in-out property <string> pip-peer;
+    callback pip-share();
+    callback pip-camera(string);
+    callback pip-close();
 }
 
 component Dialog inherits Rectangle {

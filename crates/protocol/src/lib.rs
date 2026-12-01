@@ -65,6 +65,10 @@ pub enum ValidationError {
     Previews,
     #[error("unknown screen layer")]
     Layer,
+    #[error("camera needs 1..={MAX_CAMERA_DIMENSION} px sides and 1..={MAX_CAMERA_FPS} fps")]
+    Camera,
+    #[error("at most {MAX_PREVIEWS} distinct camera subscriptions with valid peer ids")]
+    Cameras,
     #[error(
         "username must be {MIN_USERNAME_LEN}..={MAX_USERNAME_LEN} chars of [a-z0-9_], start with a letter and not be reserved"
     )]
@@ -152,6 +156,42 @@ pub const ECHO_MAX_MS: u64 = 60_000;
 pub const ECHO_ROOM_PREFIX: &str = "call_echo_";
 /// "Now playing" text.
 pub const MAX_ACTIVITY_CHARS: usize = 64;
+
+// ---- 2.x phase 3.5: webcam ----
+
+pub const MAX_CAMERA_DIMENSION: u32 = 1920;
+pub const MAX_CAMERA_FPS: u32 = 60;
+/// High-layer cameras one member receives at once (the rest get the low layer).
+pub const MAX_HIGH_CAMERAS: usize = 4;
+
+pub fn validate_camera_state(m: &v1::CameraState) -> Result<(), ValidationError> {
+    validate_room_id(&m.room_id)?;
+    let side = 1..=MAX_CAMERA_DIMENSION;
+    let ok = !m.active
+        || (side.contains(&m.width)
+            && side.contains(&m.height)
+            && (1..=MAX_CAMERA_FPS).contains(&m.fps));
+    if ok {
+        Ok(())
+    } else {
+        Err(ValidationError::Camera)
+    }
+}
+
+pub fn validate_subscribe_cameras(m: &v1::SubscribeCameras) -> Result<(), ValidationError> {
+    validate_room_id(&m.room_id)?;
+    let mut seen = std::collections::HashSet::new();
+    let ok = m.high.len() + m.low.len() <= MAX_PREVIEWS
+        && m.high
+            .iter()
+            .chain(&m.low)
+            .all(|p| !p.is_empty() && p.len() <= MAX_PEER_ID_LEN && seen.insert(p.as_str()));
+    if ok {
+        Ok(())
+    } else {
+        Err(ValidationError::Cameras)
+    }
+}
 
 /// "Now playing": one line, no control characters.
 pub fn validate_activity(text: &str) -> Result<(), ValidationError> {

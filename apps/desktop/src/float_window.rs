@@ -14,6 +14,13 @@ pub fn corner(work: (i32, i32, i32, i32), size: (i32, i32)) -> (i32, i32) {
     )
 }
 
+/// Picture-in-picture (2.x phase 3.6): `win` above every other window in the corner of
+/// the monitor that shows `near` (`on`), or an ordinary window again. Unlike the call
+/// card it can be clicked and dragged. `false` where this is not possible.
+pub fn pip(win: isize, near: isize, size: (i32, i32), on: bool) -> bool {
+    imp::pip(win, near, size, on)
+}
+
 /// Makes `card` a no-activate topmost tool window and puts it into the corner of the
 /// monitor that shows `near` (the main window). `false` where this is not possible.
 pub fn place(card: isize, near: isize, size: (i32, i32)) -> bool {
@@ -31,6 +38,52 @@ mod imp {
         GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
         SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
+
+    pub fn pip(win: isize, near: isize, size: (i32, i32), on: bool) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, SWP_NOMOVE};
+        if win == 0 {
+            return false;
+        }
+        let hwnd = HWND(win as *mut core::ffi::c_void);
+        // SAFETY: plain Win32 calls on window handles of this process.
+        unsafe {
+            if !on {
+                return SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+                .is_ok();
+            }
+            let monitor = MonitorFromWindow(
+                HWND(near as *mut core::ffi::c_void),
+                MONITOR_DEFAULTTONEAREST,
+            );
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return false;
+            }
+            let work = info.rcWork;
+            let (x, y) = super::corner((work.left, work.top, work.right, work.bottom), size);
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .is_ok()
+        }
+    }
 
     pub fn place(card: isize, near: isize, size: (i32, i32)) -> bool {
         if card == 0 {
@@ -75,6 +128,9 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     pub fn place(_card: isize, _near: isize, _size: (i32, i32)) -> bool {
+        false
+    }
+    pub fn pip(_win: isize, _near: isize, _size: (i32, i32), _on: bool) -> bool {
         false
     }
 }

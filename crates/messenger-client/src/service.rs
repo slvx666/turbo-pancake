@@ -83,6 +83,8 @@ pub enum Command {
         muted: bool,
         deafened: bool,
         sharing: bool,
+        /// 2.x phase 3.5 (feature "camera").
+        camera: bool,
     },
     /// A private connection test (feature "echo_test"); answered by `Update::EchoReady`.
     StartEchoTest,
@@ -856,11 +858,19 @@ impl Worker {
                 muted,
                 deafened,
                 sharing,
+                camera,
             } => {
                 if let Some(engine) = &self.engine {
                     let _ = engine
                         .api
-                        .set_voice_state(&call_id, &participation_id, muted, deafened, sharing)
+                        .set_voice_state(
+                            &call_id,
+                            &participation_id,
+                            muted,
+                            deafened,
+                            sharing,
+                            camera,
+                        )
                         .await;
                 }
             }

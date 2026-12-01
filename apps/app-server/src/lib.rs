@@ -584,7 +584,8 @@ pub fn features(state: &AppState) -> Vec<&'static str> {
             "activity",
         ]);
         if state.sfu.is_some() {
-            f.push("echo_test");
+            // 2.x phase 3.5: the SFU routes webcams (third and fourth video m-line).
+            f.extend(["echo_test", "camera"]);
         }
         if state.attachments.is_some() {
             f.extend(["attachments", "albums", "thumbnails", "voice_messages"]);

@@ -77,6 +77,8 @@ impl Api {
                 muted,
                 deafened: false,
                 sharing,
+                // 2.x phase 3.5: the camera flag travels with the rest.
+                camera: sharing,
             }),
         )
         .await
@@ -227,7 +229,7 @@ async fn voice_state_is_announced_only_on_change_and_only_by_the_owner() {
         })
         .await;
     let me = &c.participants[0];
-    assert!(me.muted && me.sharing && !me.deafened);
+    assert!(me.muted && me.sharing && !me.deafened && me.camera);
     // The same state again: nothing goes out.
     api.voice(&alice.token, &p, true, true).await.unwrap();
     bob_ws

@@ -80,8 +80,8 @@ struct X3State {
     picker_alive: Option<Arc<AtomicBool>>,
     audio_ok: HashMap<u32, Option<bool>>,
     last_share: Option<(ShareSource, SystemAudioSource)>,
-    // Voice state as last told to the server: (call id, muted, deafened, sharing).
-    told: Option<(String, bool, bool, bool)>,
+    // Voice state as last told to the server: (call id, muted, deafened, sharing, camera).
+    told: Option<(String, bool, bool, bool, bool)>,
     // Push-to-talk and hotkeys.
     ptt: Option<PushToTalk>,
     ptt_key: Option<PttKey>,
@@ -483,6 +483,7 @@ fn tell_voice_state(w: &MainWindow) {
         w.get_muted(),
         w.get_deafened(),
         w.get_sharing(),
+        w.global::<X3>().get_camera_on(),
     );
     let changed = X3S.with_borrow_mut(|x| {
         if x.told.as_ref() == Some(&now) {
@@ -499,6 +500,7 @@ fn tell_voice_state(w: &MainWindow) {
             muted: now.1,
             deafened: now.2,
             sharing: now.3,
+            camera: now.4,
         });
     }
 }
