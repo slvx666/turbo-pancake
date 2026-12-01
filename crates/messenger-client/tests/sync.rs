@@ -93,6 +93,7 @@ struct Client {
     closed: Vec<String>,
     calls: Vec<v1::ConversationCall>,
     ready: Option<v1::CallParticipation>,
+    echo: Option<v1::CallParticipation>,
     errors: Vec<String>,
     /// Live messages from others (notification cues).
     incoming: Vec<IncomingMessage>,
@@ -155,6 +156,7 @@ impl Client {
             closed: Vec::new(),
             calls: Vec::new(),
             ready: None,
+            echo: None,
             errors: Vec::new(),
             incoming: Vec::new(),
             files: HashMap::new(),
@@ -181,6 +183,7 @@ impl Client {
         match u {
             Update::Calls(c) => self.calls = c,
             Update::CallReady { participation, .. } => self.ready = Some(participation),
+            Update::EchoReady { participation, .. } => self.echo = Some(participation),
             Update::CallEvent(_) => {}
             Update::Status(s) => self.status = s,
             Update::SignedIn { user, token } => {
@@ -1909,5 +1912,77 @@ async fn phase5_profile_and_friends_through_the_service() {
     alice.until("hidden", |c| c.privacy == Some(true)).await;
     assert!(alice.errors.is_empty(), "{:?}", alice.errors);
     alice.stop().await;
+    srv.stop().await;
+}
+
+/// 2.x phase 3 through the service: the voice state reaches the other side without a
+/// refetch, the connection test is private, "now playing" reaches a friend.
+#[tokio::test]
+async fn phase3_voice_state_echo_and_now_playing_through_the_service() {
+    let db = database().expect("2.x requires PostgreSQL");
+    let (addr, srv) = serve(&db, None).await;
+    let (mut alice, mut bob, conv) = pair(addr, "phase3").await;
+    alice
+        .until("server abilities", |c| {
+            c.server.as_ref().is_some_and(|s| s.has("voice_state"))
+        })
+        .await;
+
+    // Voice state in a call.
+    alice.cmd(Command::StartCall {
+        conversation_id: conv.clone(),
+    });
+    alice.until("call ready", |c| c.ready.is_some()).await;
+    let p = alice.ready.clone().unwrap();
+    let call_id = p.call.as_ref().unwrap().call_id.clone();
+    bob.until("call listed", |c| c.calls.iter().any(|x| x.call_id == call_id))
+        .await;
+    alice.cmd(Command::SetVoiceState {
+        call_id: call_id.clone(),
+        participation_id: p.participation_id.clone(),
+        muted: true,
+        deafened: false,
+        sharing: true,
+    });
+    bob.until("alice muted and sharing", |c| {
+        c.calls.iter().any(|x| {
+            x.call_id == call_id
+                && x.participants.iter().any(|p| p.muted && p.sharing)
+        })
+    })
+    .await;
+    alice.cmd(Command::LeaveCall {
+        call_id: call_id.clone(),
+        participation_id: p.participation_id.clone(),
+    });
+    bob.until("call gone", |c| c.calls.is_empty()).await;
+
+    // The connection test: ready for alice, nothing for bob.
+    alice.cmd(Command::StartEchoTest);
+    alice.until("echo ready", |c| c.echo.is_some()).await;
+    let echo = alice.echo.clone().unwrap();
+    assert!(echo.call.as_ref().unwrap().echo);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    alice.until("echo not in the calls", |c| c.calls.is_empty()).await;
+    bob.until("bob sees no call", |c| c.calls.is_empty()).await;
+
+    // "Now playing" reaches the friend (a direct-chat partner).
+    bob.cmd(Command::LoadFriends);
+    bob.until("alice is a friend", |c| {
+        c.friends.as_ref().is_some_and(|f| f.len() == 1)
+    })
+    .await;
+    alice.cmd(Command::SetActivity {
+        text: "Dota 2".into(),
+    });
+    bob.until("alice plays", |c| {
+        c.friends
+            .as_ref()
+            .is_some_and(|f| f.iter().any(|u| u.activity == "Dota 2"))
+    })
+    .await;
+    assert!(alice.errors.is_empty(), "{:?}", alice.errors);
+    alice.stop().await;
+    bob.stop().await;
     srv.stop().await;
 }

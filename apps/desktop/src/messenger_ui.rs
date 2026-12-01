@@ -25,6 +25,7 @@ use crate::{
 use turbo_pancake_desktop::{emoji, emoji_render, float_window, rich, stickers};
 
 mod x2;
+pub(crate) mod x3;
 
 /// Scripted use for trials without input (`--login`, `--chat-with`, `--send`).
 #[derive(Clone, Debug, Default)]
@@ -253,6 +254,10 @@ pub fn start(
                     Update::CallReady {
                         participation,
                         token,
+                    }
+                    | Update::EchoReady {
+                        participation,
+                        token,
                     } => {
                         media.send(MediaCommand::JoinConversation {
                             token: token.clone(),
@@ -271,6 +276,10 @@ pub fn start(
                     token: String::new(),
                 },
                 Update::CallReady { participation, .. } => Update::CallReady {
+                    participation,
+                    token: String::new(),
+                },
+                Update::EchoReady { participation, .. } => Update::EchoReady {
                     participation,
                     token: String::new(),
                 },
@@ -338,6 +347,7 @@ fn device_name() -> String {
 }
 
 fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>) {
+    x3::wire(window, service, media.clone());
     let s = service.clone();
     window.on_create_group(move |title, users| {
         s.send(Command::CreateGroup {
@@ -1493,6 +1503,7 @@ fn update_calls(w: &MainWindow) {
     w.set_incoming_title(incoming_title.into());
     w.set_chat_call_label(label.into());
     w.set_has_participation(has);
+    x3::voice(w);
 }
 
 fn take_repeat(state: &mut UiState) -> bool {
@@ -1667,7 +1678,14 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                 });
             }
         }
+        Update::EchoReady { participation, .. } => {
+            x3::echo_ready(w, participation);
+        }
         Update::CallEvent(call) => {
+            x3::call_event(w, &call);
+            if call.echo {
+                return;
+            }
             if call.state == v1::ConversationCallState::Ended as i32 {
                 let mine = STATE.with_borrow(|s| {
                     s.participation
@@ -1748,6 +1766,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             }
         }
         Update::SignedOut { reason } => {
+            x3::signed_out(w);
             let clipboard =
                 STATE.with_borrow(|s| cache_dir(&s.script.profile).map(|p| p.join("clipboard")));
             STATE.with_borrow_mut(|s| {
@@ -1934,6 +1953,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             w.set_server_extras(info.has("reactions"));
             w.set_stickers_available(info.has("stickers") && !stickers::STICKERS.is_empty());
             x2::server(w, &info);
+            x3::server(w, &info);
             if log {
                 println!(
                     "TURBO_PANCAKE_CHAT server={} features={}",
@@ -2502,6 +2522,14 @@ fn show_panel(w: &MainWindow) {
             .filter(|call| &call.conversation_id == cur)
             .flat_map(|call| call.participants.iter().map(|p| p.user_id.as_str()))
             .collect();
+        let voice_state = |user: &str| {
+            s.calls
+                .iter()
+                .filter(|call| &call.conversation_id == cur)
+                .flat_map(|call| call.participants.iter())
+                .find(|p| p.user_id == user)
+                .map_or((false, false), |p| (p.muted || p.deafened, p.sharing))
+        };
         let ours = s
             .participation
             .as_ref()
@@ -2548,6 +2576,8 @@ fn show_panel(w: &MainWindow) {
                     in_voice: m.in_voice,
                     speaking: ours && m.in_voice && speaking.get(&m.name).copied().unwrap_or(false),
                     is_self: m.user_id == s.user_id,
+                    voice_muted: voice_state(&m.user_id).0,
+                    voice_sharing: voice_state(&m.user_id).1,
                     header: header.into(),
                 }
             })

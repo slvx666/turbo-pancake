@@ -26,7 +26,7 @@ pub fn call_duration(ms: i64) -> String {
 pub fn is_call(e: &v1::ServiceEvent) -> bool {
     matches!(
         C::try_from(e.code),
-        Ok(C::CallEnded | C::CallMissed | C::CallDeclined)
+        Ok(C::CallEnded | C::CallMissed | C::CallDeclined | C::VoiceStarted)
     )
 }
 
@@ -59,8 +59,8 @@ pub fn service_text(e: &v1::ServiceEvent, cx: &LineContext<'_>) -> String {
             match (cx.direct, me) {
                 (true, true) => format!("Исходящий звонок · {d}"),
                 (true, false) => format!("Входящий звонок · {d}"),
-                (false, true) => format!("Вы начали звонок · {d}"),
-                (false, false) => format!("{a} начал(а) звонок · {d}"),
+                // A group's call is its voice chat (2.x phase 3).
+                (false, _) => format!("Голосовой чат · {d}"),
             }
         }
         C::CallMissed => match (cx.direct, me) {
@@ -80,6 +80,8 @@ pub fn service_text(e: &v1::ServiceEvent, cx: &LineContext<'_>) -> String {
         C::GroupAvatar if me => "Вы изменили фото группы".into(),
         C::GroupAvatar if e.text.is_empty() => format!("{a} удалил(а) фото группы"),
         C::GroupAvatar => format!("{a} изменил(а) фото группы"),
+        C::VoiceStarted if me => "Вы начали голосовой чат".into(),
+        C::VoiceStarted => format!("{a} начал(а) голосовой чат"),
         C::Unspecified => String::new(),
     }
 }
@@ -153,5 +155,16 @@ mod tests {
         let mut e = event(C::GroupAvatar);
         e.text.clear();
         assert_eq!(service_text(&e, &cx), "Вера удалил(а) фото группы");
+        // 2.x phase 3: a group's voice chat.
+        assert_eq!(
+            text(C::VoiceStarted, false, false),
+            "Вера начал(а) голосовой чат"
+        );
+        assert_eq!(
+            text(C::VoiceStarted, true, false),
+            "Вы начали голосовой чат"
+        );
+        assert_eq!(text(C::CallEnded, false, false), "Голосовой чат · 1:12:40");
+        assert!(is_call(&event(C::VoiceStarted)));
     }
 }

@@ -102,6 +102,14 @@ enum Scene {
     StatusMenu,
     SettingsProfile,
     SettingsAdvanced,
+    // 2.x phase 3: voice and screen.
+    SharePicker,
+    SharePickerNoAudio,
+    ConnectionTest,
+    SettingsHotkeys,
+    SettingsPtt,
+    SettingsPrivacy,
+    GroupVoiceChannel,
 }
 
 impl Scene {
@@ -144,6 +152,13 @@ impl Scene {
             Scene::StatusMenu => "status-menu",
             Scene::SettingsProfile => "settings-profile",
             Scene::SettingsAdvanced => "settings-advanced",
+            Scene::SharePicker => "share-picker",
+            Scene::SharePickerNoAudio => "share-picker-window",
+            Scene::ConnectionTest => "connection-test",
+            Scene::SettingsHotkeys => "settings-hotkeys",
+            Scene::SettingsPtt => "settings-voice-ptt",
+            Scene::SettingsPrivacy => "settings-privacy",
+            Scene::GroupVoiceChannel => "group-voice-channel",
         }
     }
 }
@@ -620,7 +635,7 @@ fn conversations() -> ModelRc<ConversationRow> {
     list[4].has_draft = true;
     list[4].draft = "Скинь, пожалуйста, ссылку на релиз".into();
     // The group talks right now; Борис has a missed call.
-    list[1].voice_count = 2;
+    list[1].voice_count = 3;
     list[0].missed = 1;
     ModelRc::new(VecModel::from(list))
 }
@@ -660,6 +675,8 @@ fn group_members() -> ModelRc<GroupMemberRow> {
                 "".into()
             },
             dnd: m.user_id == "u-gleb",
+            voice_muted: m.user_id == "u-bob",
+            voice_sharing: m.user_id == "u-gleb",
             ..Default::default()
         })
         .collect();
@@ -807,6 +824,7 @@ fn fill(ui: &MainWindow, scene: Scene) {
     ui.set_user_avatar(chat::avatar_index("u-me"));
     ui.set_connection_status("В сети".into());
     ui.set_conversations(conversations());
+    fill_voice_members(ui, scene == Scene::GroupVoiceChannel);
     ui.set_unread_total(134);
     ui.set_update_available(true);
     ui.set_update_text("Доступна версия 0.1.5: проверена и готова к установке".into());
@@ -1126,7 +1144,159 @@ fn fill(ui: &MainWindow, scene: Scene) {
             )));
         }
         Scene::SignIn | Scene::Empty => {}
+        Scene::SharePicker | Scene::SharePickerNoAudio | Scene::GroupVoiceChannel => {
+            ui.set_current_conversation("c-team".into());
+            ui.set_chat_title("Команда проекта".into());
+            ui.set_chat_group(true);
+            ui.set_chat_can_manage(true);
+            ui.set_chat_initials("КП".into());
+            ui.set_chat_avatar(chat::avatar_index("c-team"));
+            ui.set_active_call_title("Команда проекта".into());
+            ui.set_call_detail("05:12 · 32 мс".into());
+            ui.set_has_participation(true);
+            ui.set_in_room(true);
+            ui.set_call_phase(3);
+            ui.set_group_members(group_members());
+            ui.set_messages(rows(&group_messages()));
+            ui.set_right_panel_open(true);
+            let x = ui.global::<X3>();
+            x.set_chat_voice_count(3);
+            x.set_chat_in_voice(true);
+            if scene != Scene::GroupVoiceChannel {
+                fill_picker(ui, scene == Scene::SharePickerNoAudio);
+            }
+        }
+        Scene::ConnectionTest
+        | Scene::SettingsHotkeys
+        | Scene::SettingsPtt
+        | Scene::SettingsPrivacy => {
+            ui.set_app_settings_open(true);
+            ui.set_user_username("alice".into());
+            ui.set_voice_activation(true);
+            ui.set_settings_section(match scene {
+                Scene::SettingsHotkeys => 9,
+                Scene::SettingsPrivacy => 1,
+                _ => 3,
+            });
+            let x = ui.global::<X3>();
+            x.set_can_echo(true);
+            x.set_can_activity(true);
+            x.set_can_voice_state(true);
+            match scene {
+                Scene::ConnectionTest => {
+                    x.set_echo_open(true);
+                    x.set_echo_running(true);
+                    x.set_echo_ping("34 мс".into());
+                    x.set_echo_loss("0 %".into());
+                    x.set_echo_jitter("60 мс".into());
+                    x.set_echo_level(0.55);
+                    x.set_echo_status(
+                        "Связь в порядке. Вы слышите себя — так вас слышат другие.".into(),
+                    );
+                }
+                Scene::SettingsPtt => {
+                    x.set_ptt(true);
+                    x.set_ptt_key_name("Кнопка мыши 4 (назад)".into());
+                    x.set_ptt_delay(200);
+                    x.set_ptt_open(true);
+                }
+                Scene::SettingsHotkeys => {
+                    let row = |a: &str, t: &str, k: &str, e: &str| HotkeyRow {
+                        action: a.into(),
+                        title: t.into(),
+                        keys: k.into(),
+                        error: e.into(),
+                    };
+                    x.set_hotkeys(ModelRc::new(VecModel::from(vec![
+                        row("mute", "Микрофон вкл/выкл", "Ctrl+Shift+M", ""),
+                        row("deafen", "Звук вкл/выкл", "Ctrl+Shift+D", ""),
+                        row("leave", "Отключиться от звонка", "", ""),
+                        row(
+                            "share",
+                            "Показ экрана: начать/остановить",
+                            "F9",
+                            "Сочетание занято другой программой — выберите другое.",
+                        ),
+                        row("answer", "Принять входящий звонок", "", ""),
+                    ])));
+                    x.set_hotkey_capturing("leave".into());
+                }
+                _ => {
+                    x.set_activity_on(true);
+                    x.set_activity_now("Dota 2".into());
+                }
+            }
+        }
     }
+}
+
+/// The people in "Команда проекта"'s voice (sidebar under the group's row).
+fn fill_voice_members(ui: &MainWindow, speaking: bool) {
+    let m = |id: &str, name: &str, muted: bool, sharing: bool, talk: bool| VoiceMemberRow {
+        conv: "c-team".into(),
+        user_id: id.into(),
+        name: name.into(),
+        initials: chat::initials(name).into(),
+        avatar: chat::avatar_index(id),
+        muted,
+        sharing,
+        speaking: talk,
+        ..Default::default()
+    };
+    ui.global::<X3>()
+        .set_voice_members(ModelRc::new(VecModel::from(vec![
+            m("u-me", "Алиса", false, false, speaking),
+            m("u-bob", "Борис", true, false, false),
+            m("u-gleb", "Глеб", false, true, false),
+        ])));
+}
+
+/// The share picker: two screens and three windows with pictures.
+fn fill_picker(ui: &MainWindow, window_without_sound: bool) {
+    let x = ui.global::<X3>();
+    let src = |id: &str, name: &str, detail: &str, window: bool, pic: bool| ShareSourceRow {
+        id: id.into(),
+        name: name.into(),
+        detail: detail.into(),
+        window,
+        has_picture: pic,
+        picture: if pic {
+            fake_screen(320, 180)
+        } else {
+            Image::default()
+        },
+    };
+    x.set_screens(ModelRc::new(VecModel::from(vec![
+        src(
+            "m:0",
+            "Экран 1 (основной)",
+            "2560 × 1440 · 144 Гц",
+            false,
+            true,
+        ),
+        src("m:1", "Экран 2", "1920 × 1080 · 60 Гц", false, true),
+    ])));
+    x.set_windows(ModelRc::new(VecModel::from(vec![
+        src("w:1", "Dota 2", "dota2.exe", true, true),
+        src("w:2", "Документ — Блокнот", "notepad.exe", true, true),
+        src("w:3", "Музыка", "player.exe · свёрнуто", true, false),
+    ])));
+    x.set_picker_quality(0);
+    if window_without_sound {
+        x.set_picker_tab(1);
+        x.set_picker_selected("w:2".into());
+        x.set_picker_audio_unavailable(true);
+        x.set_picker_audio_note(
+            "Звук этого окна недоступен: приложение не выводит звук само (например, звук идёт через другую программу). Можно показать окно со звуком всего экрана.".into(),
+        );
+    } else {
+        x.set_picker_tab(1);
+        x.set_picker_selected("w:1".into());
+        x.set_picker_audio_note(
+            "Звук только этого приложения (dota2.exe) — без остального компьютера.".into(),
+        );
+    }
+    x.set_picker_open(true);
 }
 
 fn render(
@@ -1221,7 +1391,11 @@ fn render_share_window(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The incoming call card's own window (always on top in the app; here offscreen).
-fn render_incoming(out: &Path, dark: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn render_incoming(
+    out: &Path,
+    dark: bool,
+    in_call: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let ui = IncomingWindow::new()?;
     let window = WINDOW
         .with_borrow(|w| w.clone())
@@ -1233,12 +1407,14 @@ fn render_incoming(out: &Path, dark: bool) -> Result<(), Box<dyn std::error::Err
     ui.set_place("Команда проекта".into());
     ui.set_initials("Б".into());
     ui.set_avatar(chat::avatar_index("u-bob"));
+    ui.set_in_call(in_call);
     ui.show()?;
     advance(7000);
     let theme = if dark { "dark" } else { "light" };
+    let busy = if in_call { "-in-call" } else { "" };
     save(
         &window,
-        &out.join(format!("incoming-card-{theme}.png")),
+        &out.join(format!("incoming-card{busy}-{theme}.png")),
         pw,
         ph,
     )?;
@@ -1789,8 +1965,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     slint::platform::set_platform(Box::new(Offscreen)).map_err(|e| format!("{e:?}"))?;
     let full = (1280, 760);
     render_share_window(&out)?;
-    render_incoming(&out, true)?;
-    render_incoming(&out, false)?;
+    render_incoming(&out, true, false)?;
+    render_incoming(&out, false, false)?;
+    render_incoming(&out, true, true)?;
     let scenes = [
         (Scene::SignIn, None),
         (Scene::Empty, None),
@@ -1831,6 +2008,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Scene::StatusMenu, None),
         (Scene::SettingsProfile, None),
         (Scene::SettingsAdvanced, None),
+        (Scene::SharePicker, None),
+        (Scene::SharePickerNoAudio, None),
+        (Scene::ConnectionTest, None),
+        (Scene::SettingsHotkeys, None),
+        (Scene::SettingsPtt, None),
+        (Scene::SettingsPrivacy, None),
+        (Scene::GroupVoiceChannel, None),
     ];
     for (scene, pointer) in scenes {
         for dark in [true, false] {

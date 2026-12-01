@@ -363,6 +363,11 @@ pub static MIGRATOR: std::sync::LazyLock<sqlx::migrate::Migrator> =
                     "messaging search media profile",
                     include_str!("../../../migrations/0005_messaging_search_media_profile.sql"),
                 ),
+                migration(
+                    6,
+                    "voice channels and call log",
+                    include_str!("../../../migrations/0006_voice_channels_and_call_log.sql"),
+                ),
             ]),
             ..Migrator::DEFAULT
         }
@@ -390,6 +395,7 @@ pub fn router(state: AppState) -> Router {
             put(profile::set_my_avatar).delete(profile::remove_my_avatar),
         )
         .route("/v1/me/status", put(profile::set_status))
+        .route("/v1/me/activity", put(profile::set_activity))
         .route(
             "/v1/me/privacy",
             get(profile::privacy).put(profile::set_privacy),
@@ -413,6 +419,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/conversations/direct", post(chat::create_direct))
         .route("/v1/conversations/saved", post(messaging::saved))
         .route("/v1/calls", get(calls::list).post(calls::create))
+        .route("/v1/calls/echo", post(calls::echo))
+        .route("/v1/calls/{id}/state", put(calls::voice_state))
         .route("/v1/calls/{id}/join", post(calls::join))
         .route("/v1/calls/{id}/leave", post(calls::leave))
         .route("/v1/calls/{id}/decline", post(calls::decline))
@@ -569,7 +577,15 @@ pub fn features(state: &AppState) -> Vec<&'static str> {
             "last_seen",
             "about",
             "friends",
+            // 2.x phase 3 (migration 0006).
+            "voice_channels",
+            "voice_state",
+            "call_waiting",
+            "activity",
         ]);
+        if state.sfu.is_some() {
+            f.push("echo_test");
+        }
         if state.attachments.is_some() {
             f.extend(["attachments", "albums", "thumbnails", "voice_messages"]);
         }
@@ -631,6 +647,13 @@ pub async fn serve(
     }
     attachments::cleanup(state.clone());
     maintenance(state.clone());
+    // Calls cut by the last stop get their history lines before anyone can call again.
+    match calls::recover(&state).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(calls = n, "calls ended by the restart recorded"),
+        Err(e) => tracing::warn!(error = %e, "calls cut by the restart not recorded"),
+    }
+    calls::start_log(&state).await;
     let sfu = state.sfu.clone();
     calls::supervise(state.clone());
     let stop_connections = state.shutdown_tx.clone();

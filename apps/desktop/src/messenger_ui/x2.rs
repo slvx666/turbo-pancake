@@ -406,6 +406,8 @@ fn show_friends(w: &MainWindow) {
                     let dnd = f.presence == v1::UserPresence::Dnd as i32;
                     let (line, in_voice) = if let Some(t) = voice_of(&f.user_id) {
                         (format!("в голосе: {t}"), true)
+                    } else if online && !f.activity.is_empty() {
+                        (format!("Играет в {}", f.activity), false)
                     } else if online && dnd {
                         (
                             if f.status_text.is_empty() {

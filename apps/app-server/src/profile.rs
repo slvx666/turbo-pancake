@@ -332,6 +332,24 @@ pub async fn set_status(
     Ok(Proto(me_row(&pool, me.user_id).await?.to_self()))
 }
 
+/// `PUT /v1/me/activity` (2.x phase 3): "now playing", memory only.
+pub async fn set_activity(
+    State(state): State<AppState>,
+    Db(pool): Db,
+    me: AuthUser,
+    Proto(req): Proto<v1::ActivityRequest>,
+) -> ApiResult<Proto<v1::Empty>> {
+    let text = req.activity.trim();
+    proto::validate_activity(text)?;
+    if !state.limiters.message_writes.check(&me.user_id) {
+        return Err(ApiError::rate_limited());
+    }
+    if state.registry.set_activity(me.user_id, text) {
+        crate::events::announce_presence(pool, state.registry.clone(), me.user_id);
+    }
+    Ok(Proto(v1::Empty {}))
+}
+
 /// `GET /v1/me/privacy`.
 pub async fn privacy(Db(pool): Db, me: AuthUser) -> ApiResult<Proto<v1::PrivacySettings>> {
     let row = me_row(&pool, me.user_id).await?;
@@ -395,7 +413,9 @@ pub async fn friends(
         .iter()
         .map(|r| {
             if contacts.contains(&r.id) {
-                r.to_proto(state.registry.is_online(r.id))
+                state
+                    .registry
+                    .with_activity(r.to_proto(state.registry.is_online(r.id)))
             } else {
                 v1::User {
                     avatar: r.avatar.clone().unwrap_or_default(),

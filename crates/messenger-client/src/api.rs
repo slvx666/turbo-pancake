@@ -278,6 +278,47 @@ impl Api {
             .await
     }
 
+    // ---- 2.x phase 3 ----
+
+    /// The caller's voice state in the call (feature "voice_state").
+    pub async fn set_voice_state(
+        &self,
+        call: &str,
+        participation: &str,
+        muted: bool,
+        deafened: bool,
+        sharing: bool,
+    ) -> ApiResult<v1::Empty> {
+        self.send(
+            Method::PUT,
+            &format!("/v1/calls/{call}/state"),
+            &v1::CallVoiceState {
+                participation_id: participation.into(),
+                muted,
+                deafened,
+                sharing,
+            },
+        )
+        .await
+    }
+
+    /// A private connection test (feature "echo_test"): join its media like a call.
+    pub async fn echo_test(&self) -> ApiResult<v1::CallParticipation> {
+        self.bare(Method::POST, "/v1/calls/echo").await
+    }
+
+    /// "Now playing" ("" clears it), feature "activity".
+    pub async fn set_activity(&self, activity: &str) -> ApiResult<v1::Empty> {
+        self.send(
+            Method::PUT,
+            "/v1/me/activity",
+            &v1::ActivityRequest {
+                activity: activity.into(),
+            },
+        )
+        .await
+    }
+
     pub async fn create_direct(&self, user_id: &str) -> ApiResult<v1::Conversation> {
         self.send(
             Method::POST,

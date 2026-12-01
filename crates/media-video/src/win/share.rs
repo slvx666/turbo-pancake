@@ -253,6 +253,11 @@ impl Worker {
                     let size = capture.size();
                     (Source::Monitor(capture), size)
                 }
+                ShareSource::Window(hwnd) => {
+                    let capture = MonitorCapture::start_window(&device, &context, hwnd)?;
+                    let size = capture.size();
+                    (Source::Monitor(capture), size)
+                }
                 ShareSource::Synthetic => (Source::Synthetic { n: 0 }, (c.width, c.height)),
             };
             let size = fit(source_size, (c.width, c.height));

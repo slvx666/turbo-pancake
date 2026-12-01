@@ -298,6 +298,41 @@ only to the user (others see offline); the status text expires at
 `PATCH /v1/me`. Friends = direct-chat partners plus people added by id, minus removed
 ones and blocks either way; presence only between people who see each other.
 
+### Voice and screen (2.x, FEATURES_PLAN phase 3)
+
+Migration `0006`; every field and endpoint is an addition (pinned by
+`phase_3_fields_are_additive_and_pinned` in `crates/protocol/tests/contract.rs`); features
+`voice_channels`, `voice_state`, `call_waiting`, `activity`, and `echo_test` when the
+server has media.
+
+* **A group's call is its voice chat** (`ConversationCall.voice_channel`, field 8;
+  `started_at_ms`, field 9): `POST /v1/calls` in a group joins silently — nobody is rung,
+  members see a `VOICE_STARTED` line (service code 11) and the call in the conversation
+  list; it lives while anyone is inside and ends with a `CALL_ENDED` line carrying its
+  length (never "missed"). Direct calls ring as before.
+* **Who is in voice**: the conversation snapshot carries the current call
+  (`Conversation.voice`, field 16); later changes are the call events. Each participant
+  has the voice state they reported (`CallParticipant` fields 3–6: `muted`, `deafened`,
+  `sharing`, `joined_at_ms`): `PUT /v1/calls/{id}/state` (`CallVoiceState` with the
+  participation lease) → event `call_participant_updated` (server envelope field 37, the
+  whole call) — only when the state changed.
+* **Call waiting**: calling someone busy in another call rings them (older servers
+  answered 409 "user is busy"); answering moves them to the new call (one call per user).
+* **Connection test**: `POST /v1/calls/echo` → `CallParticipation` with `echo = true`
+  (field 10) and no conversation; media is joined as for a call (`JoinCallMedia`), the
+  room name starts with `call_echo_`, and the SFU sends the member's own voice back
+  `ECHO_DELAY_MS` (1.5 s) later. Nobody else sees it; it ends on leave, disconnect, a real
+  call or after `ECHO_MAX_MS` (60 s). Refused with 409 during a call.
+* **Now playing**: `PUT /v1/me/activity` (`ActivityRequest{activity}`, ≤ 64 characters, ""
+  clears) → `User.activity` (field 11) and `PresenceChanged.activity` (field 7) to the
+  people who see the user's presence. Memory only; gone with the user's last connection;
+  clients send it only when the user switched it on (off by default).
+* **Call log**: calls stay in the server's memory; `calls` / `call_participants` (0006)
+  record them in order (one writer task) and are refreshed about once a minute while a
+  call is open. At start the server ends calls the log still has open
+  (`end_reason = 'restart'`) at the time they were last known alive and writes their
+  history lines, so a restart in the middle of a call loses nothing.
+
 ### Rooms and relay
 
 Account calls (S6, ADR 0015): `GET /v1/calls -> CallList`,

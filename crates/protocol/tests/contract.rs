@@ -1132,6 +1132,7 @@ fn phases_2_4_5_fields_are_additive_and_pinned() {
         status_text: "s".into(),
         status_expires_at_ms: 7,
         last_seen_at_ms: 9,
+        activity: String::new(),
     };
     assert_eq!(
         p.encode_to_vec(),
@@ -1156,4 +1157,102 @@ fn phases_2_4_5_fields_are_additive_and_pinned() {
     assert!(old.attachments.is_empty() && old.reactions.is_empty() && !old.hidden);
     let old_user = v1::User::decode(&bytes(1, b"id")[..]).unwrap();
     assert_eq!(old_user.presence, 0, "older servers mean online");
+}
+
+#[test]
+fn phase_3_fields_are_additive_and_pinned() {
+    // "Now playing": User 11, PresenceChanged 7, the request body.
+    let u = v1::User {
+        activity: "g".into(),
+        ..Default::default()
+    };
+    assert_eq!(u.encode_to_vec(), bytes(11, b"g"));
+    let p = v1::PresenceChanged {
+        activity: "g".into(),
+        ..Default::default()
+    };
+    assert_eq!(p.encode_to_vec(), bytes(7, b"g"));
+    assert_eq!(
+        v1::ActivityRequest {
+            activity: "g".into()
+        }
+        .encode_to_vec(),
+        bytes(1, b"g")
+    );
+
+    // Voice state of a participant: CallParticipant 3..=6.
+    let part = v1::CallParticipant {
+        user_id: String::new(),
+        peer_id: String::new(),
+        muted: true,
+        deafened: true,
+        sharing: true,
+        joined_at_ms: 5,
+    };
+    let part_bytes = [int(3, 1), int(4, 1), int(5, 1), int(6, 5)].concat();
+    assert_eq!(part.encode_to_vec(), part_bytes);
+    // ConversationCall 8..=10.
+    let call = v1::ConversationCall {
+        voice_channel: true,
+        started_at_ms: 7,
+        echo: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        call.encode_to_vec(),
+        [int(8, 1), int(9, 7), int(10, 1)].concat()
+    );
+    // Conversation 16: the call in the snapshot.
+    let c = v1::Conversation {
+        voice: Some(v1::ConversationCall {
+            voice_channel: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(c.encode_to_vec(), bytes(16, &int(8, 1)));
+    // The state request.
+    assert_eq!(
+        v1::CallVoiceState {
+            participation_id: "p".into(),
+            muted: true,
+            deafened: true,
+            sharing: true,
+        }
+        .encode_to_vec(),
+        [bytes(1, b"p"), int(2, 1), int(3, 1), int(4, 1)].concat()
+    );
+    // The new event: envelope field 37.
+    let env = v1::ServerEnvelope {
+        protocol_version: 0,
+        request_id: 0,
+        event_id: 0,
+        body: Some(S::CallParticipantUpdated(v1::ConversationCall {
+            echo: true,
+            ..Default::default()
+        })),
+    };
+    assert_eq!(env.encode_to_vec(), bytes(37, &int(10, 1)));
+    // The voice chat's history line.
+    assert_eq!(v1::ServiceCode::VoiceStarted as i32, 11);
+
+    use turbo_pancake_protocol as pr;
+    assert_eq!((pr::ECHO_DELAY_MS, pr::ECHO_MAX_MS), (1_500, 60_000));
+    assert_eq!(pr::ECHO_ROOM_PREFIX, "call_echo_");
+    assert!(pr::validate_activity("Dota 2").is_ok());
+    assert!(
+        pr::validate_activity(
+            "a
+b"
+        )
+        .is_err()
+    );
+    assert!(pr::validate_activity(&"x".repeat(65)).is_err());
+
+    // Old peers: a call without the new fields is a plain call; a participant without
+    // them is unmuted.
+    let old = v1::ConversationCall::decode(&bytes(1, b"c")[..]).unwrap();
+    assert!(!old.voice_channel && !old.echo && old.started_at_ms == 0);
+    let old_part = v1::CallParticipant::decode(&bytes(1, b"u")[..]).unwrap();
+    assert!(!old_part.muted && !old_part.deafened && !old_part.sharing);
 }

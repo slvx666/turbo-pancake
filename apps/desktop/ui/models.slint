@@ -162,6 +162,9 @@ export struct GroupMemberRow {
     // "не беспокоить", the status line, or "".
     status: string,
     dnd: bool,
+    // 2.x phase 3: the member's voice state as they reported it.
+    voice-muted: bool,
+    voice-sharing: bool,
 }
 
 // The right panel's "Медиа / Файлы / Ссылки" (from the loaded part of the chat).

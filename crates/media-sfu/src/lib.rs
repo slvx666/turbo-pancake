@@ -63,6 +63,14 @@ pub use remote::{MediaSfu, RemoteSfu};
 
 pub type PeerId = String;
 
+/// Rooms with this prefix are connection tests (2.x phase 3): the only member hears its
+/// own voice, [`ECHO_DELAY`] later. Equal to the protocol's `ECHO_ROOM_PREFIX`.
+pub const ECHO_ROOM_PREFIX: &str = "call_echo_";
+/// How much later a connection test plays the voice back (protocol `ECHO_DELAY_MS`).
+pub const ECHO_DELAY: Duration = Duration::from_millis(1_500);
+/// Packets a connection test may hold at once (a few seconds of voice of many testers).
+const ECHO_QUEUE: usize = 8192;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
     Audio,
@@ -240,6 +248,7 @@ impl Sfu {
             next_order: 0,
             buf: vec![0; 2048],
             received: Collected::default(),
+            echo: std::collections::VecDeque::new(),
             st: SfuStats::default(),
             stats: stats.clone(),
         };
@@ -509,6 +518,8 @@ struct Worker {
     buf: Vec<u8>,
     /// RTP received since the last forward (collected right after each input).
     received: Collected,
+    /// Voice of connection tests waiting to be played back (due time, packet).
+    echo: std::collections::VecDeque<(Instant, Forward)>,
     st: SfuStats,
     stats: Arc<Mutex<SfuStats>>,
 }
@@ -561,6 +572,7 @@ impl Worker {
                     let _ = m.rtc.handle_input(Input::Timeout(now));
                 }
             }
+            busy |= self.play_echo(now);
             let mut got = std::mem::take(&mut self.received);
             got.extend(self.drain());
             if !got.is_empty() {
@@ -637,6 +649,10 @@ impl Worker {
                             screen_audio_track(screen_audio_ssrc),
                         ];
                         let my_preview = preview_track(preview_ssrc, preview_rtx);
+                        // A connection test hears itself: its own voice is announced to it.
+                        if room.starts_with(ECHO_ROOM_PREFIX) {
+                            sink.track(&peer, audio_track(ssrc), true);
+                        }
                         for (id, m) in self.peers.iter_mut().filter(|(_, m)| m.room == room) {
                             sink.track(id, audio_track(m.ssrc), true);
                             sink.track(id, screen_track(m.video_ssrc, m.video_rtx), true);
@@ -735,6 +751,7 @@ impl Worker {
         let Some(mut gone) = self.peers.remove(peer) else {
             return;
         };
+        self.echo.retain(|(_, f)| f.from != peer);
         gone.rtc.disconnect();
         for m in self.peers.values_mut().filter(|m| m.room == gone.room) {
             for ssrc in [
@@ -1144,7 +1161,44 @@ impl Worker {
         got
     }
 
+    /// Writes the connection tests' voice that is due back into the sender's own session.
+    fn play_echo(&mut self, now: Instant) -> bool {
+        let mut played = false;
+        while self.echo.front().is_some_and(|(due, _)| *due <= now) {
+            let Some((_, f)) = self.echo.pop_front() else {
+                break;
+            };
+            if let Some(m) = self.peers.get_mut(&f.from)
+                && m.connected
+                && m.room == f.room
+                && let (Some(mid), Some(pt)) = (m.mid, m.pt)
+            {
+                let ssrc = m.ssrc;
+                write_stream(m, &mut self.st, mid, pt, ssrc, None, &f, false);
+                played = true;
+            }
+        }
+        played
+    }
+
     fn forward(&mut self, forwards: Vec<Forward>) {
+        let mut forwards = forwards;
+        // Connection tests: the member's own voice goes back to it later, nowhere else.
+        if forwards
+            .iter()
+            .any(|f| f.room.starts_with(ECHO_ROOM_PREFIX))
+        {
+            let now = Instant::now();
+            let (echo, rest): (Vec<_>, Vec<_>) = forwards
+                .into_iter()
+                .partition(|f| f.room.starts_with(ECHO_ROOM_PREFIX));
+            for f in echo {
+                if f.kind == TrackKind::Audio && self.echo.len() < ECHO_QUEUE {
+                    self.echo.push_back((now + ECHO_DELAY, f));
+                }
+            }
+            forwards = rest;
+        }
         for f in forwards {
             let (out_ssrc, out_rtx, preview_ssrc, preview_rtx, source_has_low) =
                 match self.peers.get(&f.from) {

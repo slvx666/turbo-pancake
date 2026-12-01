@@ -144,3 +144,69 @@ fn own_sound_is_excluded_other_processes_are_captured() {
         "our child's tone is excluded (≥ 20 dB below)"
     );
 }
+
+/// A window share's sound (2.x phase 3): only the chosen process tree is captured — the
+/// child's 400 Hz is there, our own 1000 Hz and the outside 600 Hz are not.
+#[test]
+fn only_the_chosen_process_is_captured() {
+    use turbo_pancake_media_audio::system::{SystemAudioSource, process_has_audio};
+    if cpal::default_host().default_output_device().is_none() {
+        println!("SKIP: no output device");
+        return;
+    }
+    let Some(own) = play(1000.0) else {
+        println!("SKIP: cannot open the output device");
+        return;
+    };
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "tone_player_400"])
+        .spawn()
+        .unwrap();
+    assert!(start_outside_tree(), "WMI process start");
+    std::thread::sleep(Duration::from_millis(1000));
+    // The child has an audio session; a process that plays nothing has none.
+    assert_eq!(process_has_audio(child.id()), Some(true));
+    let mut silent = std::process::Command::new("cmd")
+        .args(["/C", "ping -n 3 127.0.0.1 >NUL"])
+        .spawn()
+        .unwrap();
+    assert_eq!(process_has_audio(silent.id()), Some(false));
+    let frames: Arc<Mutex<Vec<SystemAudioFrame>>> = Arc::default();
+    let sink = frames.clone();
+    let capture = SystemAudioCapture::start_for(SystemAudioSource::Process(child.id()), move |f| {
+        sink.lock().unwrap().push(f)
+    })
+    .expect("process loopback (include)");
+    std::thread::sleep(Duration::from_millis(300));
+    frames.lock().unwrap().clear();
+    std::thread::sleep(Duration::from_millis(1500));
+    let got = std::mem::take(&mut *frames.lock().unwrap());
+    let stats = capture.stats();
+    let _ = child.wait();
+    let _ = silent.wait();
+    drop(own);
+    capture.stop();
+
+    let mut decoder = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
+    let mut pcm = Vec::new();
+    let mut buf = vec![0f32; 960 * 2];
+    for f in &got {
+        let n = decoder.decode_float(&f.payload, &mut buf, false).unwrap();
+        pcm.extend(buf[..n * 2].chunks(2).map(|c| (c[0] + c[1]) / 2.0));
+    }
+    assert!(stats.process_only && !stats.excludes_self);
+    assert!(got.len() >= 40, "{} frames in 1.5 s; {stats:?}", got.len());
+    let p = |f: f32| power(&pcm, f, 48_000.0);
+    let (p400, p600, p1000) = (p(400.0), p(600.0), p(1000.0));
+    let tone = (AMPLITUDE / 2.0).powi(2);
+    println!(
+        "TURBO_PANCAKE_PROCESS_AUDIO frames={} p400_chosen={p400:.2e} p600_outside={p600:.2e} p1000_own={p1000:.2e} (pure tone {tone:.2e}) {stats:?}",
+        got.len()
+    );
+    assert!(p400 > tone * 0.25, "the chosen process is captured");
+    assert!(
+        p600 < p400 / 100.0,
+        "other processes are not (≥ 20 dB below)"
+    );
+    assert!(p1000 < p400 / 100.0, "our own sound is not (≥ 20 dB below)");
+}

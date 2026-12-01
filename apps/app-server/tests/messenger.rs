@@ -411,20 +411,35 @@ async fn calls_concurrent_devices_stale_leave_decline_busy_and_restart() {
     let direct = api
         .direct(&cara.token, &alice.user.as_ref().unwrap().user_id)
         .await;
-    assert_eq!(
-        api.call::<v1::CallParticipation>(
+    // Alice is busy in a call: since 2.x phase 3 she is rung anyway (call waiting; older
+    // servers answered 409 "user is busy").
+    let waiting = api
+        .call::<v1::CallParticipation>(
             Method::POST,
             "/v1/calls",
             Some(&cara.token),
             Some(&v1::CreateCallRequest {
-                conversation_id: direct.conversation_id.clone()
-            })
+                conversation_id: direct.conversation_id.clone(),
+            }),
         )
         .await
-        .unwrap_err()
-        .0,
-        StatusCode::CONFLICT
+        .expect("call waiting");
+    assert_eq!(
+        waiting.call.as_ref().unwrap().state,
+        v1::ConversationCallState::Inviting as i32
     );
+    let waiting_id = waiting.call.as_ref().unwrap().call_id.clone();
+    let _: v1::Empty = api
+        .call(
+            Method::POST,
+            &format!("/v1/calls/{waiting_id}/leave"),
+            Some(&cara.token),
+            Some(&v1::LeaveCallRequest {
+                participation_id: waiting.participation_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
     let winner = winners[0];
     let id = &participants[winner].call.as_ref().unwrap().call_id;
     let _: v1::Empty = api

@@ -112,7 +112,9 @@ impl Core {
     }
 
     pub(super) fn start_audio(&mut self) {
-        match (self.start_engine)(self.cfg.engine.clone()) {
+        let mut engine_cfg = self.cfg.engine.clone();
+        engine_cfg.muted = self.engine_muted();
+        match (self.start_engine)(engine_cfg) {
             Ok((engine, link)) => {
                 // A new engine starts with the base encoder settings.
                 self.voice_adapter = LossAdapter::new(self.cfg.engine.encoder);

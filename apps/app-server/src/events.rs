@@ -25,6 +25,8 @@ pub struct Registry {
     invisible: Mutex<std::collections::HashSet<Uuid>>,
     /// Last "typing" event per (user, conversation): at most one per 4 s goes out.
     typing: Mutex<HashMap<(Uuid, Uuid), std::time::Instant>>,
+    /// "Now playing" (2.x phase 3): memory only, gone with the user's last connection.
+    activity: Mutex<HashMap<Uuid, String>>,
     next: AtomicU64,
 }
 
@@ -52,6 +54,7 @@ impl Registry {
         conns.retain(|c| c.id != conn_id);
         if conns.is_empty() {
             users.remove(&user);
+            self.activity.lock().expect("registry lock").remove(&user);
             true
         } else {
             false
@@ -90,6 +93,42 @@ impl Registry {
             .lock()
             .expect("registry lock")
             .contains(&user)
+    }
+
+    /// Sets "now playing" ("" clears it); returns whether it changed.
+    pub fn set_activity(&self, user: Uuid, text: &str) -> bool {
+        let mut map = self.activity.lock().expect("registry lock");
+        if text.is_empty() {
+            map.remove(&user).is_some()
+        } else if map.get(&user).map(String::as_str) == Some(text) {
+            false
+        } else {
+            map.insert(user, text.to_owned());
+            true
+        }
+    }
+
+    /// "Now playing" as others may see it: only while the user is visibly online.
+    pub fn activity(&self, user: Uuid) -> String {
+        if !self.is_online(user) {
+            return String::new();
+        }
+        self.activity
+            .lock()
+            .expect("registry lock")
+            .get(&user)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// `u` with its "now playing" filled in (when `u` is shown online).
+    pub fn with_activity(&self, mut u: v1::User) -> v1::User {
+        if u.online
+            && let Ok(id) = Uuid::parse_str(&u.user_id)
+        {
+            u.activity = self.activity(id);
+        }
+        u
     }
 
     /// `true` when a typing event of `user` in `conv` may go out now (rate limit).
@@ -190,7 +229,9 @@ pub async fn presence_event(
     let Some(row) = crate::auth::user_by_id(pool, user).await? else {
         return Ok(None);
     };
-    Ok(Some(presence_of(row.to_proto(registry.is_online(user)))))
+    Ok(Some(presence_of(
+        registry.with_activity(row.to_proto(registry.is_online(user))),
+    )))
 }
 
 /// The presence event carrying the presence fields of `u` as a viewer sees them.
@@ -202,6 +243,7 @@ pub fn presence_of(u: v1::User) -> v1::PresenceChanged {
         status_text: u.status_text,
         status_expires_at_ms: u.status_expires_at_ms,
         last_seen_at_ms: u.last_seen_at_ms,
+        activity: u.activity,
     }
 }
 

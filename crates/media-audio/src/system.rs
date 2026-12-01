@@ -8,6 +8,13 @@
 //! child process. No voice processing (NS/AEC/AGC) is applied (spec §4): music and game
 //! audio go out as they are, Opus stereo 48 kHz, 20 ms frames, `Application::Audio`.
 //!
+//! A window share (2.x phase 3) can send **only that application's sound** instead:
+//! the same API in mode `INCLUDE_TARGET_PROCESS_TREE` with the window's process id
+//! ([`SystemAudioSource::Process`]). Some programs play their sound from another process
+//! (a launcher, a separate audio service): [`process_has_audio`] says beforehand whether
+//! the chosen process tree has an audio session at all, so the UI can say honestly
+//! "sound unavailable for this window" and offer the whole computer's sound instead.
+//!
 //! macOS (ScreenCaptureKit `excludesCurrentProcessAudio`) and Linux (PipeWire routing)
 //! report [`AudioError::Unsupported`] until implemented and verified on real hardware.
 
@@ -39,7 +46,19 @@ pub struct SystemAudioStats {
     pub peak: f32,
     /// Exactly our process tree excluded by the OS.
     pub excludes_self: bool,
+    /// Only one application's process tree is captured (a window share).
+    pub process_only: bool,
     pub error: Option<String>,
+}
+
+/// Whose sound a share carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SystemAudioSource {
+    /// Everything the computer plays except this messenger (screen shares).
+    #[default]
+    AllExceptSelf,
+    /// Only this process and its child processes (window shares).
+    Process(u32),
 }
 
 pub struct SystemAudioCapture {
@@ -52,8 +71,17 @@ pub struct SystemAudioCapture {
 pub const SYSTEM_AUDIO_BITRATE: i32 = 96_000;
 
 impl SystemAudioCapture {
-    /// Starts capturing; `on_frame` runs on the capture thread and must not block.
+    /// Starts capturing everything except us; `on_frame` runs on the capture thread and
+    /// must not block.
     pub fn start(
+        on_frame: impl FnMut(SystemAudioFrame) + Send + 'static,
+    ) -> Result<Self, AudioError> {
+        Self::start_for(SystemAudioSource::AllExceptSelf, on_frame)
+    }
+
+    /// Starts capturing the sound of `source`.
+    pub fn start_for(
+        source: SystemAudioSource,
         on_frame: impl FnMut(SystemAudioFrame) + Send + 'static,
     ) -> Result<Self, AudioError> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -62,7 +90,7 @@ impl SystemAudioCapture {
         let (s, st) = (stop.clone(), stats.clone());
         let thread = std::thread::Builder::new()
             .name("tp-system-audio".into())
-            .spawn(move || imp::run(s, st, Box::new(on_frame), ready_tx))
+            .spawn(move || imp::run(source, s, st, Box::new(on_frame), ready_tx))
             .map_err(|e| AudioError::Device(format!("system audio thread: {e}")))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
@@ -101,6 +129,30 @@ impl Drop for SystemAudioCapture {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Whether process `pid` or one of its child processes has an audio session on any
+/// active output device (it plays or has played sound since it started). `None` when it
+/// cannot be told (another OS, the query failed). A window share asks this before it
+/// offers "only this application's sound".
+pub fn process_has_audio(pid: u32) -> Option<bool> {
+    imp::process_has_audio(pid)
+}
+
+/// `true` when `pid` is `root` or descends from it within `parents` (pid → parent pid).
+fn in_tree(pid: u32, root: u32, parents: &std::collections::HashMap<u32, u32>) -> bool {
+    let mut cur = pid;
+    // A cycle (a reused pid) or a deep tree stops after a few steps.
+    for _ in 0..32 {
+        if cur == root {
+            return true;
+        }
+        match parents.get(&cur) {
+            Some(&p) if p != cur && p != 0 => cur = p,
+            _ => return false,
+        }
+    }
+    false
 }
 
 type OnFrame = Box<dyn FnMut(SystemAudioFrame) + Send>;
@@ -184,7 +236,7 @@ mod imp {
     use windows::Win32::System::Variant::VT_BLOB;
     use windows::core::{HRESULT, IUnknown, Interface, Ref, implement};
 
-    use super::{OnFrame, Packer, Ready, SystemAudioStats};
+    use super::{OnFrame, Packer, Ready, SystemAudioSource, SystemAudioStats};
     use crate::AudioError;
 
     fn os(context: &str, e: windows::core::Error) -> AudioError {
@@ -206,15 +258,25 @@ mod imp {
         }
     }
 
-    /// Activates a process-loopback audio client that excludes our process tree.
-    fn activate() -> Result<IAudioClient, AudioError> {
+    /// Activates a process-loopback audio client: everything but our process tree, or
+    /// only the given process tree.
+    fn activate(source: SystemAudioSource) -> Result<IAudioClient, AudioError> {
+        let (pid, mode) = match source {
+            SystemAudioSource::AllExceptSelf => (
+                // SAFETY: plain query of our own id.
+                unsafe { GetCurrentProcessId() },
+                PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            ),
+            SystemAudioSource::Process(pid) => {
+                (pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
+            }
+        };
         let params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                    // SAFETY: plain query of our own id.
-                    TargetProcessId: unsafe { GetCurrentProcessId() },
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: mode,
                 },
             },
         };
@@ -259,7 +321,69 @@ mod imp {
             .map_err(|e| os("IAudioClient", e))
     }
 
+    pub(super) fn process_has_audio(pid: u32) -> Option<bool> {
+        use std::collections::HashMap;
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        // SAFETY: COM for this thread (MTA; an existing apartment is fine), then plain
+        // COM queries on live interfaces and a process snapshot closed below.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let devices = enumerator
+                .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+                .ok()?;
+            let mut pids = Vec::new();
+            for i in 0..devices.GetCount().ok()? {
+                let Ok(device) = devices.Item(i) else {
+                    continue;
+                };
+                let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                    continue;
+                };
+                let Ok(sessions) = manager.GetSessionEnumerator() else {
+                    continue;
+                };
+                for j in 0..sessions.GetCount().unwrap_or(0) {
+                    let Ok(control) = sessions.GetSession(j) else {
+                        continue;
+                    };
+                    if let Ok(c2) = control.cast::<IAudioSessionControl2>()
+                        && let Ok(p) = c2.GetProcessId()
+                        && p != 0
+                    {
+                        pids.push(p);
+                    }
+                }
+            }
+            if pids.contains(&pid) {
+                return Some(true);
+            }
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+            let mut parents = HashMap::new();
+            let mut e = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut e).is_ok() {
+                loop {
+                    parents.insert(e.th32ProcessID, e.th32ParentProcessID);
+                    if Process32NextW(snap, &mut e).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+            Some(pids.iter().any(|p| super::in_tree(*p, pid, &parents)))
+        }
+    }
+
     pub(super) fn run(
+        source: SystemAudioSource,
         stop: Arc<AtomicBool>,
         stats: Arc<Mutex<SystemAudioStats>>,
         mut on_frame: OnFrame,
@@ -271,7 +395,7 @@ mod imp {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         let setup = (|| -> Result<_, AudioError> {
-            let client = activate()?;
+            let client = activate(source)?;
             // Process loopback has no mix format of its own: we ask for 48 kHz stereo
             // float and the OS converts.
             let format = WAVEFORMATEX {
@@ -321,7 +445,8 @@ mod imp {
         .0;
         let mut packer = Packer::new().expect("checked above");
         let mut st = SystemAudioStats {
-            excludes_self: true,
+            excludes_self: source == SystemAudioSource::AllExceptSelf,
+            process_only: matches!(source, SystemAudioSource::Process(_)),
             ..Default::default()
         };
         let mut last_data = Instant::now();
@@ -402,10 +527,15 @@ mod imp {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
-    use super::{OnFrame, Ready, SystemAudioStats};
+    use super::{OnFrame, Ready, SystemAudioSource, SystemAudioStats};
     use crate::AudioError;
 
+    pub(super) fn process_has_audio(_pid: u32) -> Option<bool> {
+        None
+    }
+
     pub(super) fn run(
+        _source: SystemAudioSource,
         _stop: Arc<AtomicBool>,
         _stats: Arc<Mutex<SystemAudioStats>>,
         _on_frame: OnFrame,
@@ -420,6 +550,20 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_trees() {
+        let parents: std::collections::HashMap<u32, u32> =
+            [(10, 1), (11, 10), (12, 11), (20, 1), (30, 30)].into();
+        assert!(in_tree(12, 10, &parents), "grandchild");
+        assert!(in_tree(10, 10, &parents), "itself");
+        assert!(!in_tree(20, 10, &parents), "a sibling");
+        assert!(
+            !in_tree(30, 10, &parents),
+            "a self-parented pid ends the walk"
+        );
+        assert!(!in_tree(99, 10, &parents), "unknown");
+    }
 
     #[test]
     fn packer_frames_and_timestamps() {

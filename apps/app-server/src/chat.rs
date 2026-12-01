@@ -101,7 +101,9 @@ pub async fn lookup(
     if x || y {
         return Ok(Proto(row.to_blocked_proto()));
     }
-    Ok(Proto(row.to_proto(state.registry.is_online(row.id))))
+    Ok(Proto(state.registry.with_activity(
+        row.to_proto(state.registry.is_online(row.id)),
+    )))
 }
 
 pub async fn list_blocks(Db(pool): Db, me: AuthUser) -> ApiResult<Proto<v1::UserList>> {
@@ -152,7 +154,9 @@ async fn after_block_change(
         let u = if x || y {
             row.to_blocked_proto()
         } else {
-            row.to_proto(visible_online(state, pool, viewer, user).await?)
+            state
+                .registry
+                .with_activity(row.to_proto(visible_online(state, pool, viewer, user).await?))
         };
         state
             .registry
@@ -357,6 +361,15 @@ pub(crate) async fn conversations_for(
     for m in &members {
         by_conv.entry(m.conversation_id).or_default().push(m);
     }
+    // 2.x phase 3: who is in each conversation's call (voice chat) right now. Callers
+    // never hold the call lock here (it is always released before a snapshot).
+    let voice: HashMap<Uuid, v1::ConversationCall> = {
+        let book = state.calls.lock().await;
+        convs
+            .iter()
+            .filter_map(|c| book.of_conversation(c.id).map(|v| (c.id, v)))
+            .collect()
+    };
     Ok(convs
         .iter()
         .map(|c| {
@@ -384,7 +397,9 @@ pub(crate) async fn conversations_for(
                         } else if in_block.contains(&m.user_id) {
                             m.user.to_blocked_proto()
                         } else {
-                            m.user.to_proto(state.registry.is_online(m.user_id))
+                            state
+                                .registry
+                                .with_activity(m.user.to_proto(state.registry.is_online(m.user_id)))
                         }),
                         role: if m.role == "creator" {
                             v1::MemberRole::Creator
@@ -407,6 +422,7 @@ pub(crate) async fn conversations_for(
                 pinned_at_ms: c.pinned_at_ms,
                 saved: c.kind == "saved",
                 avatar: c.avatar.clone().unwrap_or_default(),
+                voice: voice.get(&c.id).cloned(),
             }
         })
         .collect())
@@ -865,6 +881,8 @@ pub(crate) enum Service {
     GroupAvatar {
         hash: String,
     },
+    /// 2.x phase 3: the author started the group's voice chat.
+    VoiceStarted,
 }
 
 impl Service {
@@ -880,6 +898,7 @@ impl Service {
             Self::CallDeclined => "call_declined",
             Self::MessagePinned { .. } => "message_pinned",
             Self::GroupAvatar { .. } => "group_avatar",
+            Self::VoiceStarted => "voice_started",
         }
     }
 
@@ -911,6 +930,7 @@ impl Service {
             "group_avatar" => Self::GroupAvatar {
                 hash: String::new(),
             },
+            "voice_started" => Self::VoiceStarted,
             _ => return None,
         })
     }
@@ -928,6 +948,7 @@ impl Service {
             Self::CallDeclined => C::CallDeclined,
             Self::MessagePinned { .. } => C::MessagePinned,
             Self::GroupAvatar { .. } => C::GroupAvatar,
+            Self::VoiceStarted => C::VoiceStarted,
         }
     }
 
@@ -949,6 +970,7 @@ impl Service {
             Self::MessagePinned { text, .. } => format!("закрепил(а) «{text}»"),
             Self::GroupAvatar { hash } if hash.is_empty() => "удалил(а) аватар группы".into(),
             Self::GroupAvatar { .. } => "изменил(а) аватар группы".into(),
+            Self::VoiceStarted => "📞 начал(а) голосовой чат".into(),
         }
     }
 

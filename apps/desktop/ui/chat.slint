@@ -9,6 +9,7 @@ import { MessageBubble } from "feed.slint";
 import { CallStrip } from "call_strip.slint";
 import { DeviceMenu, RightPanel, EmojiPanel } from "shell.slint";
 import { X2, ChatSearchBar, PinsList, MentionPopup, SelectionBar, RecordBar, MuteChoices, StatusMenu } from "x2.slint";
+import { X3, VoiceMemberLine } from "x3.slint";
 
 export struct ConversationRow {
     id: string,
@@ -50,7 +51,9 @@ component ConversationItem inherits Rectangle {
     in property <bool> presence: true;
     in property <string> icon;
     callback clicked;
-    height: 50px;
+    // 2.x phase 3 (mockup): the people in a group's voice are listed under its row.
+    property <int> voice-rows: root.icon == "" && root.item.group ? root.item.voice-count : 0;
+    height: 50px + (root.voice-rows > 0 ? root.voice-rows * 22px + 4px : 0px);
     accessible-role: button;
     accessible-label: root.item.title + (root.item.unread > 0 ? ", непрочитанных: " + root.item.unread : "");
     accessible-action-default => { root.clicked(); }
@@ -84,11 +87,23 @@ component ConversationItem inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+    if root.voice-rows > 0: VerticalLayout {
+        x: 52px;
+        y: 48px;
+        width: parent.width - 60px;
+        height: root.voice-rows * 22px;
+        spacing: 0px;
+        for m in X3.voice-members: VoiceMemberLine {
+            item: m;
+            height: m.conv == root.item.id ? 22px : 0px;
+            visible: m.conv == root.item.id;
+        }
+    }
     Rectangle {
         x: 8px;
         y: 2px;
         width: parent.width - 16px;
-        height: parent.height - 4px;
+        height: 46px;
         border-radius: 8px;
         background: root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
         animate background { duration: Theme.fast; }
@@ -1875,14 +1890,51 @@ export component ChatPanel inherits Rectangle {
                         overflow: elide;
                     }
                     Text {
-                        text: X2.chat-saved ? "сообщения для себя" : root.status-line != "" ? root.status-line : root.group ? root.members-label(root.group-members.length) : "@" + root.username + (root.online ? " · в сети" : " · не в сети");
+                        text: X2.chat-saved ? "сообщения для себя" : root.status-line != "" ? root.status-line : root.group ? root.members-label(root.group-members.length) + (X3.chat-voice-count > 0 ? " · " + X3.chat-voice-count + " в голосе" : "") : "@" + root.username + (root.online ? " · в сети" : " · не в сети");
                         color: root.typing-line != "" && !root.group ? Theme.success-text : !root.group && root.online && !X2.chat-saved ? Theme.success-text : Theme.text-muted;
                         font-size: 12px;
                         overflow: elide;
                     }
                 }
                 // Quiet icons with hints (FEATURES_PLAN 2.1); dangerous actions are in "⋮".
-                if !X2.chat-saved: VerticalLayout {
+                // A group's call is its voice chat (2.x phase 3, mockup): "🔊 В голосе" while
+                // the user is inside, else "Войти в голос" — joining rings nobody.
+                if !X2.chat-saved && root.group: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 30px;
+                        width: voice-text.preferred-width + 40px;
+                        border-radius: 6px;
+                        background: X3.chat-in-voice ? (Theme.dark ? #63b68a26 : #2f7d521f) : voice-touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: button;
+                        accessible-label: voice-text.text;
+                        accessible-action-default => { X3.chat-voice(); }
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                icon: Icons.volume;
+                                size: 16px;
+                                tint: X3.chat-in-voice || X3.chat-voice-count > 0 ? Theme.success-text : Theme.text-muted;
+                            }
+                            voice-text := Text {
+                                text: X3.chat-in-voice ? "В голосе" : X3.chat-voice-count > 0 ? "Войти в голос · " + X3.chat-voice-count : "Войти в голос";
+                                color: X3.chat-in-voice || X3.chat-voice-count > 0 ? Theme.success-text : Theme.text-normal;
+                                font-size: 13px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        voice-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            enabled: root.can-send;
+                            clicked => { X3.chat-voice(); }
+                        }
+                    }
+                }
+                if !X2.chat-saved && !root.group: VerticalLayout {
                     alignment: center;
                     IconButton {
                         icon: Icons.phone;

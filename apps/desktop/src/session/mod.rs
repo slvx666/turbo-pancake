@@ -62,7 +62,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::Message;
-use turbo_pancake_media_audio::system::{SystemAudioCapture, SystemAudioStats};
+use turbo_pancake_media_audio::system::{SystemAudioCapture, SystemAudioSource, SystemAudioStats};
 use turbo_pancake_media_audio::{
     AudioEngine, AudioError, AudioIo, DspConfig, EngineConfig, EngineStatus, IncomingPacket,
     LossAdapter, PacketSink, PeerId, PeerStatus, VoiceLink,
@@ -200,11 +200,19 @@ pub enum Command {
     /// Local volume of the watched share's sound, 0.0–2.0, on top of the member's
     /// volume (FEATURES_PLAN 1.11).
     SetShareVolume(f32),
+    /// Push-to-talk mode (FEATURES_PLAN 3.2): the microphone sends only while the key is
+    /// held ([`Command::PushToTalk`]); off = voice activation or always.
+    SetPushToTalkMode(bool),
+    /// The push-to-talk key is held (`true`) or released (after its release delay).
+    PushToTalk(bool),
     /// Start sharing (or switch monitor / quality: the running share is replaced).
     StartShare(ShareConfig),
     StopShare,
     /// Send the computer's sound with the share (takes effect at once while sharing).
     SetShareAudio(bool),
+    /// Whose sound the share carries (2.x phase 3): the whole computer except us, or
+    /// only the shared window's application. Send before `StartShare`.
+    SetShareAudioSource(SystemAudioSource),
     /// Watch this member's share (`None` = none).
     Watch(Option<String>),
     /// The layer to ask for as the watched picture.
@@ -329,6 +337,8 @@ pub struct Snapshot {
     pub previews: Option<PreviewStats>,
     /// The microphone check runs.
     pub mic_test: bool,
+    /// Push-to-talk: `None` = off, `Some(true)` while the key is held.
+    pub ptt: Option<bool>,
 }
 
 impl Snapshot {
@@ -546,6 +556,10 @@ struct Core {
     member_volumes: HashMap<String, f32>,
     input_gain: f32,
     mic_test: bool,
+    share_audio_source: SystemAudioSource,
+    /// Push-to-talk mode and whether the key is held.
+    ptt_mode: bool,
+    ptt_open: bool,
     share_volume: f32,
     audio: Option<Audio>,
     media: Option<Media>,
@@ -602,6 +616,12 @@ struct Core {
 type Ws = tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 impl Core {
+    /// What the engine is told: the user's mute, or push-to-talk with the key up. The
+    /// user's own mute (`cfg.engine.muted`) stays what the UI and the others see.
+    fn engine_muted(&self) -> bool {
+        self.cfg.engine.muted || (self.ptt_mode && !self.ptt_open)
+    }
+
     fn new(
         cfg: SessionConfig,
         start_engine: EngineStarter,
@@ -636,6 +656,9 @@ impl Core {
             member_volumes: HashMap::new(),
             input_gain: 1.0,
             mic_test: false,
+            share_audio_source: SystemAudioSource::AllExceptSelf,
+            ptt_mode: false,
+            ptt_open: false,
             share_volume: 1.0,
             audio: None,
             media: None,
@@ -1060,7 +1083,21 @@ impl Core {
                     crate::alerts::with(|a| a.mute_changed(m));
                 }
                 self.cfg.engine.muted = m;
-                self.with_engine(|e| e.set_muted(m));
+                let muted = self.engine_muted();
+                self.with_engine(|e| e.set_muted(muted));
+            }
+            Command::SetPushToTalkMode(on) => {
+                self.ptt_mode = on;
+                self.ptt_open = false;
+                let muted = self.engine_muted();
+                self.with_engine(|e| e.set_muted(muted));
+            }
+            Command::PushToTalk(held) => {
+                if self.ptt_mode && held != self.ptt_open {
+                    self.ptt_open = held;
+                    let muted = self.engine_muted();
+                    self.with_engine(|e| e.set_muted(muted));
+                }
             }
             Command::SetDsp(d) => {
                 self.cfg.engine.dsp = d;
@@ -1109,6 +1146,19 @@ impl Core {
                 self.cfg.share_audio = on;
                 if self.share.is_some() {
                     self.sync_system_audio();
+                }
+            }
+            Command::SetShareAudioSource(source) => {
+                if source != self.share_audio_source {
+                    self.share_audio_source = source;
+                    // A running capture of the other source stops; the next sync (now or
+                    // with the share) starts the right one.
+                    if let Some(c) = self.system_audio.take() {
+                        c.stop();
+                    }
+                    if self.share.is_some() {
+                        self.sync_system_audio();
+                    }
                 }
             }
             Command::Watch(peer) => self.watch(peer),
@@ -1273,6 +1323,7 @@ impl Core {
         self.snap.joined = self.joined.is_some();
         self.snap.engine = self.audio.as_ref().map(|a| a.engine.status());
         self.snap.mic_test = self.mic_test;
+        self.snap.ptt = self.ptt_mode.then_some(self.ptt_open);
         let mut members: Vec<(&u64, &String, &String)> = self
             .members
             .iter()

@@ -722,6 +722,12 @@ impl Cache {
             u.status_text = p.status_text.clone();
             u.status_expires_at_ms = p.status_expires_at_ms;
             u.last_seen_at_ms = p.last_seen_at_ms;
+            // "Now playing" (2.x phase 3) lives in the friend's stored user only.
+            u.activity = if p.online {
+                p.activity.clone()
+            } else {
+                String::new()
+            };
             if u != before {
                 self.conn.execute(
                     "UPDATE friends SET user = ?2 WHERE user_id = ?1",
@@ -1228,6 +1234,7 @@ mod tests {
             status_text: "занят".into(),
             status_expires_at_ms: 0,
             last_seen_at_ms: 77,
+            activity: String::new(),
         };
         assert!(c.apply_presence(&p).unwrap());
         assert!(!c.apply_presence(&p).unwrap(), "no change the second time");

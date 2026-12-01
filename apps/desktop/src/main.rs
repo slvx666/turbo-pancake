@@ -481,7 +481,7 @@ fn share_config(
             Some(m) => c.fitted((m.width, m.height), m.refresh_hz),
             None => c,
         },
-        ShareSource::Synthetic => c,
+        ShareSource::Synthetic | ShareSource::Window(_) => c,
     }
 }
 
@@ -1361,7 +1361,30 @@ fn start_session(
         let link = view::call_link(s);
         let (room, error) = (s.room.clone(), s.last_error.clone());
         let has_room = room.is_some();
+        // 2.x phase 3: push-to-talk light, voice state, the connection test's numbers.
+        let echo_peer = s.engine.as_ref().and_then(|e| e.peers.first());
+        let x3 = messenger_ui::x3::MediaView {
+            room: room.clone(),
+            rtt_ms: s
+                .call
+                .as_ref()
+                .and_then(|c| c.rtt_ms)
+                .or(s.signaling_rtt_ms),
+            loss: match (
+                echo_peer.map(|p| p.stats.repaired_ratio() as f32),
+                s.call.as_ref().and_then(|c| c.egress_loss),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
+            jitter_ms: echo_peer.map(|p| f64::from(p.stats.jitter.target_delay_ms)),
+            mic_peak: s.engine.as_ref().map_or(0.0, |e| e.mic_peak),
+            echo_heard: echo_peer.is_some_and(|p| p.stats.speaking),
+            ptt: s.ptt,
+            error: s.last_error.clone(),
+        };
         let _ = weak.upgrade_in_event_loop(move |w| {
+            messenger_ui::x3::media_update(&w, x3);
             messenger_ui::media_state(&w, room, error);
             connection_ui::call(&w, link);
             // Signed in, the sidebar shows the messenger connection instead.

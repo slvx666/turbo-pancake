@@ -231,6 +231,7 @@ impl UserRow {
                 _ => 0,
             },
             about: self.about.clone(),
+            activity: String::new(),
         }
     }
 

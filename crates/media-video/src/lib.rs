@@ -12,6 +12,8 @@ pub mod adapt;
 pub mod win;
 
 #[cfg(windows)]
+pub use win::sources::{ThumbnailGrabber, windows};
+#[cfg(windows)]
 pub use win::{ScreenShare, monitors};
 
 /// A monitor that can be shared (spec §5.1: whole monitors only).
@@ -28,10 +30,38 @@ pub struct MonitorInfo {
     pub primary: bool,
 }
 
+/// A window that can be shared (2.x phase 3: a window or a game instead of a monitor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// Native handle (`HWND` on Windows).
+    pub handle: isize,
+    pub title: String,
+    /// Owning process (its sound can be shared alone).
+    pub pid: u32,
+    /// Executable file name, e.g. `game.exe` ("" when unknown).
+    pub exe: String,
+    pub width: u32,
+    pub height: u32,
+    /// Minimised windows deliver no pictures until restored.
+    pub minimized: bool,
+}
+
+/// A small picture of a share source for the picker (RGBA, top-down).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumbnail {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareSource {
     /// Monitor by index in [`monitors`].
     Monitor(usize),
+    /// A window by native handle (2.x phase 3). Its picture keeps the size the window had
+    /// when the share started: a bigger window is scaled down into it, a smaller one gets
+    /// black margins.
+    Window(isize),
     /// A generated moving picture (tests and trials without a screen).
     Synthetic,
 }
@@ -267,6 +297,26 @@ fn convert_rows(w: usize, first: usize, luma: &[u8], chroma: &[u8], dst: &mut [u
 #[cfg(not(windows))]
 pub fn monitors() -> Vec<MonitorInfo> {
     Vec::new()
+}
+
+/// Windows that can be shared; empty where capture is not implemented yet.
+#[cfg(not(windows))]
+pub fn windows() -> Vec<WindowInfo> {
+    Vec::new()
+}
+
+/// Thumbnails of share sources; unavailable where capture is not implemented yet.
+#[cfg(not(windows))]
+pub struct ThumbnailGrabber;
+
+#[cfg(not(windows))]
+impl ThumbnailGrabber {
+    pub fn new() -> Result<Self, VideoError> {
+        Err(VideoError::Unsupported)
+    }
+    pub fn grab(&mut self, _source: ShareSource, _max_side: u32) -> Result<Thumbnail, VideoError> {
+        Err(VideoError::Unsupported)
+    }
 }
 
 /// Placeholder where the sending pipeline is not implemented yet (macOS: ScreenCaptureKit

@@ -561,13 +561,19 @@ export component RightPanel inherits Rectangle {
                                     overflow: elide;
                                 }
                             }
-                            if m.in-voice: Icon {
+                            if m.in-voice && m.voice-sharing: Text {
+                                text: "экран";
+                                color: Theme.danger-text;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                            if m.in-voice && !m.voice-sharing: Icon {
                                 y: (parent.height - self.height) / 2;
-                                icon: Icons.volume;
+                                icon: m.voice-muted ? Icons.mic-off : Icons.volume;
                                 size: 15px;
-                                tint: Theme.success-text;
+                                tint: m.voice-muted ? Theme.danger-text : Theme.success-text;
                                 accessible-role: text;
-                                accessible-label: "в голосе";
+                                accessible-label: m.voice-muted ? "в голосе, микрофон выключен" : "в голосе";
                             }
                             if root.can-manage && !m.creator && !m.is-self && touch.has-hover: VerticalLayout {
                                 alignment: center;

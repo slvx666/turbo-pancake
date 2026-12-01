@@ -140,6 +140,19 @@ pub struct AppSettings {
     pub compress_photos: bool,
     /// Voice message playback speed, percent (100, 150, 200).
     pub voice_speed: u32,
+    // ---- 2.x phase 3 ----
+    /// Push-to-talk instead of voice activation (FEATURES_PLAN 3.2).
+    pub ptt: bool,
+    /// The push-to-talk key as `hotkeys::PttKey` text ("" = none chosen yet).
+    pub ptt_key: String,
+    /// The microphone stays open this long after the key is released, ms (0–2000).
+    pub ptt_delay: u32,
+    /// Global hotkeys (FEATURES_PLAN 3.3) as `hotkeys::Binding` text, by action key.
+    pub hotkeys: Vec<(String, String)>,
+    /// "Now playing" is shared with friends (FEATURES_PLAN 3.10, off by default).
+    pub share_activity: bool,
+    /// Share picker quality: 0 auto, 1 clarity, 2 60 fps, 3 120 fps.
+    pub share_quality: u32,
 }
 
 impl Default for AppSettings {
@@ -175,8 +188,23 @@ impl Default for AppSettings {
             quiet_to: 8 * 60,
             compress_photos: true,
             voice_speed: 100,
+            ptt: false,
+            ptt_key: String::new(),
+            ptt_delay: 200,
+            hotkeys: Vec::new(),
+            share_activity: false,
+            share_quality: 0,
         }
     }
+}
+
+/// A short single-line value (key names, hotkey texts).
+fn short_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ';' | '='))
+        .take(32)
+        .collect()
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
@@ -315,6 +343,28 @@ impl AppSettings {
                         s.sound_volume = v.min(100) as u8;
                     }
                 }
+                "ptt" => s.ptt = value.unwrap_or(s.ptt),
+                "ptt_key" => s.ptt_key = short_value(raw),
+                "ptt_delay" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.ptt_delay = v.min(2000);
+                    }
+                }
+                "hotkeys" => {
+                    s.hotkeys = raw
+                        .split(';')
+                        .filter_map(|pair| pair.split_once(':'))
+                        .map(|(a, b)| (short_value(a.trim()), short_value(b.trim())))
+                        .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+                        .take(16)
+                        .collect();
+                }
+                "share_activity" => s.share_activity = value.unwrap_or(s.share_activity),
+                "share_quality" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.share_quality = v.min(3);
+                    }
+                }
                 _ => {}
             }
         }
@@ -370,6 +420,24 @@ voice_speed={}
             self.quiet_to,
             self.compress_photos,
             self.voice_speed,
+        ) + &format!(
+            "ptt={}
+ptt_key={}
+ptt_delay={}
+hotkeys={}
+share_activity={}
+share_quality={}
+",
+            self.ptt,
+            short_value(&self.ptt_key),
+            self.ptt_delay,
+            self.hotkeys
+                .iter()
+                .map(|(a, b)| format!("{}:{}", short_value(a), short_value(b)))
+                .collect::<Vec<_>>()
+                .join(";"),
+            self.share_activity,
+            self.share_quality,
         )
     }
 
@@ -454,9 +522,28 @@ mod tests {
             quiet_to: 7 * 60,
             compress_photos: false,
             voice_speed: 150,
+            ptt: true,
+            ptt_key: "mouse:5".into(),
+            ptt_delay: 350,
+            hotkeys: vec![
+                ("mute".into(), "Ctrl+Shift+M".into()),
+                ("share".into(), "F9".into()),
+            ],
+            share_activity: true,
+            share_quality: 3,
         };
         assert_eq!(AppSettings::parse(&s.to_text()), s);
         assert_eq!(AppSettings::parse(""), AppSettings::default());
+        // Phase 3 defaults: no push-to-talk, nothing shared, delay clamped.
+        let d = AppSettings::default();
+        assert!(!d.ptt && !d.share_activity && d.hotkeys.is_empty());
+        assert_eq!(d.ptt_delay, 200);
+        assert_eq!(AppSettings::parse("ptt_delay=99999").ptt_delay, 2000);
+        assert_eq!(AppSettings::parse("share_quality=9").share_quality, 3);
+        assert_eq!(
+            AppSettings::parse("hotkeys=mute:Ctrl+M;bad;:x;leave:").hotkeys,
+            vec![("mute".to_owned(), "Ctrl+M".to_owned())]
+        );
     }
 
     #[test]

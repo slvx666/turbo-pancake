@@ -141,6 +141,27 @@ pub const MAX_SEARCH_PAGE: u32 = 50;
 /// Longest link the server previews.
 pub const MAX_LINK_URL_LEN: usize = 2048;
 
+// ---- 2.x phase 3 (docs/FEATURES_PLAN.md, migration 0006) ----
+
+/// The connection test plays the caller's voice back this much later...
+pub const ECHO_DELAY_MS: u64 = 1_500;
+/// ...and ends on its own after this long.
+pub const ECHO_MAX_MS: u64 = 60_000;
+/// Prefix of the media room of a connection test (the SFU sends a member's own voice
+/// back only in such rooms).
+pub const ECHO_ROOM_PREFIX: &str = "call_echo_";
+/// "Now playing" text.
+pub const MAX_ACTIVITY_CHARS: usize = 64;
+
+/// "Now playing": one line, no control characters.
+pub fn validate_activity(text: &str) -> Result<(), ValidationError> {
+    if text.chars().count() <= MAX_ACTIVITY_CHARS && !text.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err(ValidationError::StatusText)
+    }
+}
+
 /// One emoji (also a ZWJ sequence or one with modifiers): no ASCII letters, digits,
 /// spaces or control characters, at most 32 bytes.
 pub fn validate_reaction(emoji: &str) -> Result<(), ValidationError> {

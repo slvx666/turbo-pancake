@@ -66,6 +66,10 @@ message User {
   int64 last_seen_at_ms = 9;
   // "About me" (≤ 190 characters).
   string about = 10;
+  // ---- 2.x phase 3 (feature "activity") ----
+  // "Now playing": the game the user has open, shared only when the user switched it on
+  // (off by default). "" = nothing; only while the user is online and visible.
+  string activity = 11;
 }
 
 enum UserPresence {
@@ -130,6 +134,13 @@ message SetStatusRequest {
 message PrivacySettings {
   // Nobody sees when the user was last online.
   bool last_seen_hidden = 1;
+}
+
+// PUT /v1/me/activity -> Empty (feature "activity"): "now playing" (≤ 64 characters, ""
+// clears it). Kept in memory only, gone when the user's last connection closes; contacts
+// get a PresenceChanged with the new `activity`.
+message ActivityRequest {
+  string activity = 1;
 }
 
 // PUT    /v1/me/avatar  raw image (application/octet-stream, PNG/JPEG/GIF/WebP, ≤ 10 MiB)
@@ -231,6 +242,10 @@ message Conversation {
   bool saved = 14;
   // Group avatar hash ("" = none), feature "avatars".
   string avatar = 15;
+  // ---- 2.x phase 3 (feature "voice_channels") ----
+  // The conversation's current call (a group's voice chat): who is in it and their voice
+  // state. Unset when nobody is in a call here. Later changes arrive as call events.
+  ConversationCall voice = 16;
 }
 
 // PUT /v1/conversations/{id}/settings -> Conversation (feature "chat_settings").
@@ -397,6 +412,9 @@ enum ServiceCode {
   // The author changed or removed the group avatar (feature "avatars"): `text` is the
   // hash of the new avatar (`GET /v1/avatars/{hash}`), "" when it was removed.
   SERVICE_CODE_GROUP_AVATAR = 10;
+  // The author started the group's voice chat (feature "voice_channels"): nobody is rung,
+  // members see it in the history and the conversation list. Its end is a CALL_ENDED.
+  SERVICE_CODE_VOICE_STARTED = 11;
 }
 
 message ServiceEvent {
@@ -528,6 +546,12 @@ enum ConversationCallState {
 message CallParticipant {
   string user_id = 1;
   string peer_id = 2; // empty while connecting/reconnecting
+  // ---- 2.x phase 3 (feature "voice_state"): as the participant reported it ----
+  bool muted = 3;
+  bool deafened = 4;
+  // Shares a screen or a window.
+  bool sharing = 5;
+  int64 joined_at_ms = 6;
 }
 message ConversationCall {
   string call_id = 1;
@@ -536,11 +560,33 @@ message ConversationCall {
   ConversationCallState state = 4;
   repeated CallParticipant participants = 5;
   string started_by = 6;
-  // Empty while live; ended: left, declined, timeout, removed, blocked, revoked.
+  // Empty while live; ended: left, declined, timeout, removed, blocked, revoked, restart.
   string end_reason = 7;
+  // ---- 2.x phase 3 ----
+  // A group's voice chat (feature "voice_channels"): joined silently, nobody is rung, it
+  // lives while anyone is inside. Older servers: false (their group calls never ring).
+  bool voice_channel = 8;
+  int64 started_at_ms = 9;
+  // The caller's own connection test (feature "echo_test"): no conversation, nobody else
+  // sees it; the server sends the caller's voice back to them after a delay.
+  bool echo = 10;
 }
-// POST /v1/calls -> CallParticipation. Existing call: joins it.
+// POST /v1/calls -> CallParticipation. Existing call: joins it. Calling someone who is
+// in another call rings them anyway (feature "call_waiting": their card offers "end the
+// current call and answer"); older servers answer 409 "user is busy".
 message CreateCallRequest { string conversation_id = 1; }
+// PUT /v1/calls/{call_id}/state -> Empty (feature "voice_state"): the caller's voice
+// state, told to everyone who sees the call (event `call_participant_updated`).
+message CallVoiceState {
+  string participation_id = 1;
+  bool muted = 2;
+  bool deafened = 3;
+  bool sharing = 4;
+}
+// POST /v1/calls/echo (Empty) -> CallParticipation (feature "echo_test"): a private
+// connection test. Join its media like a call; the server plays the caller's voice back
+// `ECHO_DELAY_MS` later. Ends after `ECHO_MAX_MS`, on leave or on disconnect. 409 while
+// the caller is in a call.
 // POST /v1/calls/{call_id}/join -> CallParticipation. Same owning session: idempotent.
 message CallParticipation {
   ConversationCall call = 1;

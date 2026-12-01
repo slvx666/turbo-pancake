@@ -82,6 +82,9 @@ message ServerEnvelope {
     // A member is typing (feature "typing"); clients show it for 6 s or until the
     // member's next message.
     TypingChanged typing = 36;
+    // A participant's voice state changed (feature "voice_state"): muted, deafened,
+    // sharing. The whole call as with the other call events.
+    ConversationCall call_participant_updated = 37;
   }
 }
 
@@ -238,6 +241,8 @@ message PresenceChanged {
   string status_text = 4;
   int64 status_expires_at_ms = 5;
   int64 last_seen_at_ms = 6;
+  // 2.x phase 3 (feature "activity"), as `User.activity`.
+  string activity = 7;
 }
 
 message TypingChanged {

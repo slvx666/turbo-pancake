@@ -9,6 +9,8 @@ import { IncomingWindow } from "incoming.slint";
 export { IncomingWindow }
 import { X2, FriendsPage, ForwardDialog, PhotoViewer, CropDialog, ProfileCard, GlobalSearchPage, FriendRow, VoiceRoom, MissedCall, PinItem, SearchItem, ForwardTarget, MentionItem } from "x2.slint";
 export { X2, FriendRow, VoiceRoom, MissedCall, PinItem, SearchItem, ForwardTarget, MentionItem }
+import { X3, SharePicker, EchoDialog, HotkeysSection, InputModeChoice, ShareSourceRow, VoiceMemberRow, HotkeyRow } from "x3.slint";
+export { X3, ShareSourceRow, VoiceMemberRow, HotkeyRow }
 import { ConversationRow, Sidebar, AuthPanel, ChatPanel } from "chat.slint";
 import { MemberRow, ShareRow, MessageRow, SessionRow, BlockedRow, StickerItem, GroupMemberRow, MediaItem, EmojiCell, EmojiSection, CueRow, FriendPick, AlbumCell } from "models.slint";
 export { Theme, ConversationRow, MessageRow, GroupMemberRow, MemberRow, ShareRow, SessionRow, BlockedRow, StickerItem, MediaItem, EmojiCell, EmojiSection, CueRow, FriendPick, AlbumCell }
@@ -1853,6 +1855,14 @@ export component MainWindow inherits Window {
             root.mic-test-changed(false);
         }
     }
+    // 2.x phase 3: a signed-in user picks a screen or a window in the share picker.
+    changed share-options-open => {
+        if root.share-options-open && root.signed-in {
+            root.share-options-open = false;
+            X3.picker-open = true;
+            X3.picker-opened();
+        }
+    }
     // The call view's voice settings panel.
     in-out property <bool> voice-panel-open;
     // Narrow window (S7 step 3): the sidebar collapses behind a rail button.
@@ -1918,6 +1928,16 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if event.text == Key.Escape {
+                if X3.picker-open {
+                    X3.picker-open = false;
+                    X3.picker-closed();
+                    return accept;
+                }
+                if X3.echo-open {
+                    X3.echo-stop();
+                    X3.echo-open = false;
+                    return accept;
+                }
                 if X2.card-open {
                     X2.card-open = false;
                     return accept;
@@ -2433,6 +2453,12 @@ export component MainWindow inherits Window {
                                 clicked => { root.settings-section = 4; }
                             }
                             NavItem {
+                                text: "Горячие клавиши";
+                                icon: Icons.hash;
+                                selected: root.settings-section == 9;
+                                clicked => { root.settings-section = 9; }
+                            }
+                            NavItem {
                                 text: "Внешний вид";
                                 icon: Icons.palette;
                                 selected: root.settings-section == 5;
@@ -2493,7 +2519,8 @@ export component MainWindow inherits Window {
                                         : root.settings-section == 4 ? "Уведомления"
                                         : root.settings-section == 5 ? "Внешний вид"
                                         : root.settings-section == 6 ? "Расширенные"
-                                        : root.settings-section == 8 ? "Профиль" : "О программе";
+                                        : root.settings-section == 8 ? "Профиль"
+                                        : root.settings-section == 9 ? "Горячие клавиши" : "О программе";
                                     color: Theme.text-strong;
                                     font-size: 20px;
                                     font-weight: 700;
@@ -2697,6 +2724,22 @@ export component MainWindow inherits Window {
                                     enabled: X2.can-statuses;
                                     checked: X2.last-seen-hidden;
                                     toggled(on) => { X2.set-last-seen-hidden(on); }
+                                }
+                                // "Now playing" (FEATURES_PLAN 3.10): off unless switched on here.
+                                if root.settings-section == 1: SectionHeader { text: "«СЕЙЧАС ИГРАЕТ»"; }
+                                if root.settings-section == 1: ToggleRow {
+                                    text: "Показывать друзьям, во что я играю";
+                                    description: X3.can-activity
+                                        ? "Название известной игры, открытой на переднем плане, — и ничего больше. Выключено по умолчанию."
+                                        : "Сервер не поддерживает «Сейчас играет» — нужно обновление.";
+                                    enabled: X3.can-activity;
+                                    checked: X3.activity-on;
+                                    toggled(on) => { X3.activity-changed(on); }
+                                }
+                                if root.settings-section == 1 && X3.activity-on && X3.activity-now != "": Text {
+                                    text: "Сейчас друзья видят: «Играет в " + X3.activity-now + "»";
+                                    color: Theme.success-text;
+                                    font-size: 12px;
                                 }
                                 if root.settings-section == 1: SectionHeader { text: "ЗАБЛОКИРОВАННЫЕ — " + root.blocked-users.length; }
                                 if root.settings-section == 1 && root.blocked-users.length == 0: Text {
@@ -2952,18 +2995,25 @@ export component MainWindow inherits Window {
                                     wrap: word-wrap;
                                 }
                                 if root.settings-section == 3: SectionHeader { text: "РЕЖИМ ВВОДА"; }
-                                if root.settings-section == 3: ToggleRow {
-                                    text: "Активация голосом";
-                                    description: "Звук уходит, только когда уровень выше порога. Выключено — микрофон передаёт всё время.";
-                                    checked <=> root.voice-activation;
-                                    toggled => { root.vad-changed(root.voice-activation, root.vad-threshold); }
+                                // Voice activation / always / push-to-talk (FEATURES_PLAN 3.2).
+                                if root.settings-section == 3: InputModeChoice {
+                                    voice-activation <=> root.voice-activation;
+                                    mode-changed(i) => {
+                                        if i == 2 {
+                                            if !X3.ptt { X3.ptt-changed(true); }
+                                        } else {
+                                            if X3.ptt { X3.ptt-changed(false); }
+                                            root.voice-activation = i == 0;
+                                            root.vad-changed(root.voice-activation, root.vad-threshold);
+                                        }
+                                    }
                                 }
-                                if root.settings-section == 3 && root.voice-activation: Text {
+                                if root.settings-section == 3 && root.voice-activation && !X3.ptt: Text {
                                     text: "Порог активации — двигайте по живой шкале · " + round(root.vad-threshold) + " дБ";
                                     color: Theme.text-muted;
                                     font-size: 12px;
                                 }
-                                if root.settings-section == 3 && root.voice-activation: Rectangle {
+                                if root.settings-section == 3 && root.voice-activation && !X3.ptt: Rectangle {
                                     height: 22px;
                                     LevelMeter {
                                         y: 7px;
@@ -2990,12 +3040,28 @@ export component MainWindow inherits Window {
                                 if root.settings-section == 3: HorizontalLayout {
                                     alignment: start;
                                     padding-top: 6px;
+                                    spacing: 10px;
+                                    // Through the server and back (FEATURES_PLAN 3.7).
+                                    if root.signed-in: AppButton {
+                                        text: "Тест связи";
+                                        enabled: X3.can-echo && !root.has-participation;
+                                        clicked => {
+                                            X3.echo-open = true;
+                                            X3.echo-start();
+                                        }
+                                    }
                                     AppButton {
                                         text: "Сбросить настройки голоса";
                                         kind: ButtonKind.ghost;
                                         clicked => { root.reset-voice(); }
                                     }
                                 }
+                                if root.settings-section == 3 && root.signed-in && X3.can-echo && root.has-participation: Text {
+                                    text: "Тест связи доступен вне звонка.";
+                                    color: Theme.text-faint;
+                                    font-size: 12px;
+                                }
+                                if root.settings-section == 9: HotkeysSection { }
                                 if root.settings-section == 4: SectionHeader { text: "УВЕДОМЛЕНИЯ"; }
                                 if root.settings-section == 4: ToggleRow {
                                     text: "Уведомления о сообщениях";
@@ -3265,7 +3331,9 @@ export component MainWindow inherits Window {
         cancel => { root.attachment-cancel(); }
     }
 
-    // 2.x overlays (FEATURES_PLAN 2.5, 4.3, 5.1, 5.5).
+    // 2.x overlays (FEATURES_PLAN 2.5, 3.4, 3.7, 4.3, 5.1, 5.5).
+    if X3.picker-open: SharePicker { }
+    if X3.echo-open: EchoDialog { }
     if X2.forward-open: ForwardDialog { }
     if X2.crop-open: CropDialog { }
     if X2.card-open: ProfileCard {

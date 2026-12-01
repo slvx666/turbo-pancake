@@ -481,6 +481,20 @@ impl Engine {
                 ch.merge(self.catch_up(&u.conversation_id).await?);
             }
             S::SessionRevoked(_) => ch.signed_out = true,
+            // A connection test is nobody else's business and not a conversation call.
+            S::CallStarted(c) | S::CallParticipantJoined(c) | S::CallEnded(c) if c.echo => {}
+            S::CallParticipantLeft(c) | S::CallParticipantUpdated(c) if c.echo => {}
+            // 2.x phase 3: a voice state change carries the whole call; no refetch.
+            S::CallParticipantUpdated(c) => {
+                if let Some(old) = self.calls.iter_mut().find(|x| x.call_id == c.call_id) {
+                    if c.revision >= old.revision {
+                        *old = c;
+                    }
+                } else {
+                    self.calls.push(c);
+                }
+                ch.calls = true;
+            }
             S::CallStarted(_)
             | S::CallParticipantJoined(_)
             | S::CallParticipantLeft(_)

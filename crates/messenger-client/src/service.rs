@@ -75,6 +75,21 @@ pub enum Command {
     DeclineCall {
         call_id: String,
     },
+    /// 2.x phase 3: our voice state in the call (muted, deafened, sharing), feature
+    /// "voice_state". Fire and forget: the next change sends the whole state again.
+    SetVoiceState {
+        call_id: String,
+        participation_id: String,
+        muted: bool,
+        deafened: bool,
+        sharing: bool,
+    },
+    /// A private connection test (feature "echo_test"); answered by `Update::EchoReady`.
+    StartEchoTest,
+    /// "Now playing" ("" clears it), feature "activity". Fire and forget.
+    SetActivity {
+        text: String,
+    },
     /// Find a user by exact username and open the direct conversation with them.
     StartDirect {
         username: String,
@@ -308,6 +323,11 @@ pub enum Update {
     CallEvent(v1::ConversationCall),
     /// The media Session consumes the token directly; never pass it to UI models/logs.
     CallReady {
+        participation: v1::CallParticipation,
+        token: String,
+    },
+    /// The connection test may start its media (same rules for the token).
+    EchoReady {
         participation: v1::CallParticipation,
         token: String,
     },
@@ -830,6 +850,39 @@ impl Worker {
                 }
                 self.sign_out("signed out", true);
             }
+            Command::SetVoiceState {
+                call_id,
+                participation_id,
+                muted,
+                deafened,
+                sharing,
+            } => {
+                if let Some(engine) = &self.engine {
+                    let _ = engine
+                        .api
+                        .set_voice_state(&call_id, &participation_id, muted, deafened, sharing)
+                        .await;
+                }
+            }
+            Command::SetActivity { text } => {
+                if let Some(engine) = &self.engine {
+                    let _ = engine.api.set_activity(&text).await;
+                }
+            }
+            Command::StartEchoTest => {
+                let Some(engine) = self.engine.as_ref() else {
+                    self.emit(Update::Error("sign in first".into()));
+                    return;
+                };
+                let token = engine.api.token().unwrap_or_default().to_owned();
+                match engine.api.echo_test().await {
+                    Ok(participation) => self.emit(Update::EchoReady {
+                        participation,
+                        token,
+                    }),
+                    Err(e) => self.emit(Update::Error(e.to_string())),
+                }
+            }
             cmd @ (Command::StartCall { .. }
             | Command::JoinCall { .. }
             | Command::LeaveCall { .. }
@@ -1209,6 +1262,9 @@ impl Worker {
             | Command::JoinCall { .. }
             | Command::LeaveCall { .. }
             | Command::DeclineCall { .. }
+            | Command::SetVoiceState { .. }
+            | Command::StartEchoTest
+            | Command::SetActivity { .. }
             | Command::LoadOlder { .. }
             | Command::FetchAttachment { .. }
             | Command::LoadAccount
@@ -1603,6 +1659,7 @@ impl Worker {
                 if let S::CallStarted(c)
                 | S::CallParticipantJoined(c)
                 | S::CallParticipantLeft(c)
+                | S::CallParticipantUpdated(c)
                 | S::CallEnded(c) = &body
                 {
                     self.emit(Update::CallEvent(c.clone()));
