@@ -1,19 +1,27 @@
-//! Windows.Graphics.Capture of a whole monitor (spec §5.1: the selected monitor, never a
-//! window) and GPU conversion BGRA → NV12 with scaling (D3D11 video processor). The CPU
-//! never touches pixels: the captured surface is copied into our own texture (so the
-//! capture pool gets its buffer back at once) and converted on the GPU for the encoder.
+//! Windows.Graphics.Capture of a whole monitor (spec §5.1) or, since 2.x phase 3, of one
+//! window (a game or an application), and GPU conversion BGRA → NV12 with scaling (D3D11
+//! video processor). The CPU never touches pixels: the captured surface is copied into
+//! our own texture (so the capture pool gets its buffer back at once) and converted on the
+//! GPU for the encoder.
+//!
+//! A window may change size while it is shared: the frame pool follows the new size, and
+//! the picture is copied into the texture of the size the share started with (cropped
+//! when bigger, black margins when smaller), so the encoder keeps running. A closed
+//! window ends the share with an error the UI shows.
 
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{LPARAM, RECT};
+
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -136,6 +144,30 @@ impl Converter {
         fps: u32,
         pool: usize,
     ) -> Result<Self, VideoError> {
+        Self::with_format(
+            device,
+            context,
+            source,
+            src,
+            dst,
+            fps,
+            pool,
+            DXGI_FORMAT_NV12,
+        )
+    }
+
+    /// As [`Converter::new`] with another output format (BGRA for thumbnails).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_format(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11Texture2D,
+        src: (u32, u32),
+        dst: (u32, u32),
+        fps: u32,
+        pool: usize,
+        format: DXGI_FORMAT,
+    ) -> Result<Self, VideoError> {
         let video_device: ID3D11VideoDevice = device.cast().os("ID3D11VideoDevice")?;
         let video_context: ID3D11VideoContext1 = context.cast().os("ID3D11VideoContext1")?;
         let rate = DXGI_RATIONAL {
@@ -182,27 +214,32 @@ impl Converter {
             };
             let mut outputs = Vec::new();
             for _ in 0..pool.max(1) {
-                let tex = texture(
-                    device,
-                    dst.0,
-                    dst.1,
-                    DXGI_FORMAT_NV12,
-                    D3D11_BIND_RENDER_TARGET,
-                )?;
+                let tex = texture(device, dst.0, dst.1, format, D3D11_BIND_RENDER_TARGET)?;
                 let mut view = None;
                 video_device
                     .CreateVideoProcessorOutputView(&tex, &enumerator, &out_desc, Some(&mut view))
                     .os("output view")?;
                 outputs.push((tex, view.ok_or(VideoError::NoCodec("output view"))?));
             }
+            // A camera's picture arrives as NV12 (studio-range YCbCr), a capture as BGRA.
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            source.GetDesc(&mut src_desc);
             video_context.VideoProcessorSetStreamColorSpace1(
                 &processor,
                 0,
-                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                if src_desc.Format == DXGI_FORMAT_NV12 {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                } else {
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                },
             );
             video_context.VideoProcessorSetOutputColorSpace1(
                 &processor,
-                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                if format == DXGI_FORMAT_NV12 {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                } else {
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                },
             );
             Ok(Self {
                 video_context,
@@ -239,18 +276,40 @@ impl Converter {
     }
 }
 
-/// A running capture of one monitor. New frames are signalled to whoever waits in
-/// [`MonitorCapture::wait`]; [`MonitorCapture::take_latest`] copies the newest one into the
-/// capture's own texture and drops older ones unseen.
+/// A running capture of one monitor or window. New frames are signalled to whoever waits
+/// in [`MonitorCapture::wait`]; [`MonitorCapture::take_latest`] copies the newest one into
+/// the capture's own texture and drops older ones unseen.
 pub struct MonitorCapture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     latest: ID3D11Texture2D,
+    /// Clears margins when a shared window became smaller than the share.
+    latest_view: Option<ID3D11RenderTargetView>,
     context: ID3D11DeviceContext,
+    device: IDirect3DDevice,
     size: (u32, u32),
+    /// Size of the frame pool's buffers (a window's current size).
+    pool_size: (u32, u32),
+    window: bool,
+    /// The shared window (0 for a monitor); checked twice a second, as the capture item's
+    /// `Closed` event does not reliably fire when the owning process dies.
+    hwnd: isize,
+    last_alive_check: std::time::Instant,
+    closed: Arc<AtomicBool>,
     signal: Arc<(Mutex<u64>, Condvar)>,
     seen: u64,
     pub border_disabled: bool,
+}
+
+/// The WinRT device for capture items and frame pools on `device`.
+fn winrt_device(device: &ID3D11Device) -> Result<IDirect3DDevice, VideoError> {
+    let dxgi: IDXGIDevice = device.cast().os("IDXGIDevice")?;
+    // SAFETY: WinRT interop call on a live interface.
+    unsafe {
+        CreateDirect3D11DeviceFromDXGIDevice(&dxgi)
+            .and_then(|d| d.cast())
+            .os("WinRT device")
+    }
 }
 
 impl MonitorCapture {
@@ -262,21 +321,48 @@ impl MonitorCapture {
         let handle = *handles()
             .get(monitor)
             .ok_or(VideoError::InvalidConfig("no such monitor"))?;
-        let dxgi: IDXGIDevice = device.cast().os("IDXGIDevice")?;
         // SAFETY: WinRT interop calls on live interfaces.
-        let (item, winrt_device) = unsafe {
-            let winrt_device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)
-                .and_then(|d| d.cast())
-                .os("WinRT device")?;
-            let interop =
-                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                    .os("capture interop")?;
-            let item: GraphicsCaptureItem = interop
+        let item: GraphicsCaptureItem = unsafe {
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                .os("capture interop")?
                 .CreateForMonitor(handle)
-                .os("capture item for monitor")?;
-            (item, winrt_device)
+                .os("capture item for monitor")?
         };
+        Self::start_item(device, context, item, false)
+    }
+
+    /// Captures one window (2.x phase 3) by its native handle.
+    pub fn start_window(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        hwnd: isize,
+    ) -> Result<Self, VideoError> {
+        // SAFETY: WinRT interop calls on live interfaces; a stale handle is refused by
+        // the OS with an error.
+        let item: GraphicsCaptureItem = unsafe {
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                .os("capture interop")?
+                .CreateForWindow(HWND(hwnd as *mut _))
+                .os("capture item for window")?
+        };
+        let mut capture = Self::start_item(device, context, item, true)?;
+        capture.hwnd = hwnd;
+        Ok(capture)
+    }
+
+    fn start_item(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        item: GraphicsCaptureItem,
+        window: bool,
+    ) -> Result<Self, VideoError> {
+        let winrt_device = winrt_device(device)?;
         let size = item.Size().os("capture size")?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Err(VideoError::InvalidConfig(
+                "the window has no picture (minimised?)",
+            ));
+        }
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -298,7 +384,17 @@ impl MonitorCapture {
             Ok(())
         }))
         .os("FrameArrived")?;
-        let (w, h) = (size.Width as u32, size.Height as u32);
+        let closed = Arc::new(AtomicBool::new(false));
+        let (closed_flag, closed_signal) = (closed.clone(), signal.clone());
+        item.Closed(&TypedEventHandler::new(move |_, _| {
+            closed_flag.store(true, Ordering::Relaxed);
+            closed_signal.1.notify_one();
+            Ok(())
+        }))
+        .os("Closed")?;
+        // Even sizes: the encoder needs them, and a window may have odd ones.
+        let (w, h) = ((size.Width as u32) & !1, (size.Height as u32) & !1);
+        let (w, h) = (w.max(2), h.max(2));
         let latest = texture(
             device,
             w,
@@ -306,13 +402,29 @@ impl MonitorCapture {
             DXGI_FORMAT_B8G8R8A8_UNORM,
             D3D11_BIND_RENDER_TARGET,
         )?;
+        let latest_view = if window {
+            let mut view = None;
+            // SAFETY: a render target view of our own texture.
+            unsafe { device.CreateRenderTargetView(&latest, None, Some(&mut view)) }
+                .os("render target view")?;
+            view
+        } else {
+            None
+        };
         session.StartCapture().os("StartCapture")?;
         Ok(Self {
             pool,
             session,
             latest,
+            latest_view,
             context: context.clone(),
+            device: winrt_device,
             size: (w, h),
+            pool_size: (size.Width as u32, size.Height as u32),
+            window,
+            hwnd: 0,
+            last_alive_check: std::time::Instant::now(),
+            closed,
             signal,
             seen: 0,
             border_disabled,
@@ -345,6 +457,19 @@ impl MonitorCapture {
     /// Returns its capture time (100 ns units of the performance counter) and how many
     /// frames arrived since the last call. Errors when the monitor's resolution changed.
     pub fn take_latest(&mut self) -> Result<Option<(i64, u64)>, VideoError> {
+        if self.hwnd != 0 && self.last_alive_check.elapsed() >= Duration::from_millis(500) {
+            self.last_alive_check = std::time::Instant::now();
+            // SAFETY: a read-only query on a window handle.
+            let alive = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(self.hwnd as *mut _)))
+            };
+            if !alive.as_bool() {
+                self.closed.store(true, Ordering::Relaxed);
+            }
+        }
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(VideoError::InvalidConfig("the shared window was closed"));
+        }
         if let Ok(c) = self.signal.0.lock() {
             self.seen = *c;
         }
@@ -353,17 +478,70 @@ impl MonitorCapture {
         while let Ok(frame) = self.pool.TryGetNextFrame() {
             arrived += 1;
             let content = frame.ContentSize().os("ContentSize")?;
-            if (content.Width as u32, content.Height as u32) != self.size {
-                return Err(VideoError::InvalidConfig(
-                    "the monitor's resolution changed during the share",
-                ));
-            }
+            let content = (content.Width.max(0) as u32, content.Height.max(0) as u32);
             let access: IDirect3DDxgiInterfaceAccess =
                 frame.Surface().and_then(|s| s.cast()).os("frame surface")?;
-            // SAFETY: GPU copy between two live textures of the same size and format.
-            unsafe {
-                let tex: ID3D11Texture2D = access.GetInterface().os("frame texture")?;
-                self.context.CopyResource(&self.latest, &tex);
+            if !self.window {
+                if content != self.size {
+                    return Err(VideoError::InvalidConfig(
+                        "the monitor's resolution changed during the share",
+                    ));
+                }
+                // SAFETY: GPU copy between two live textures of the same size and format.
+                unsafe {
+                    let tex: ID3D11Texture2D = access.GetInterface().os("frame texture")?;
+                    self.context.CopyResource(&self.latest, &tex);
+                }
+            } else {
+                if content != self.pool_size && content.0 > 0 && content.1 > 0 {
+                    // The window changed size: later frames come in buffers of the new size.
+                    self.pool
+                        .Recreate(
+                            &self.device,
+                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                            2,
+                            windows::Graphics::SizeInt32 {
+                                Width: content.0 as i32,
+                                Height: content.1 as i32,
+                            },
+                        )
+                        .os("frame pool resize")?;
+                    self.pool_size = content;
+                }
+                let (w, h) = (content.0.min(self.size.0), content.1.min(self.size.1));
+                // SAFETY: GPU copy of the window's part into our texture (inside both).
+                unsafe {
+                    let tex: ID3D11Texture2D = access.GetInterface().os("frame texture")?;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    tex.GetDesc(&mut desc);
+                    let (w, h) = (w.min(desc.Width), h.min(desc.Height));
+                    if (w, h) != self.size
+                        && let Some(view) = &self.latest_view
+                    {
+                        self.context
+                            .ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
+                    }
+                    if w > 0 && h > 0 {
+                        let area = D3D11_BOX {
+                            left: 0,
+                            top: 0,
+                            front: 0,
+                            right: w,
+                            bottom: h,
+                            back: 1,
+                        };
+                        self.context.CopySubresourceRegion(
+                            &self.latest,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &tex,
+                            0,
+                            Some(&area),
+                        );
+                    }
+                }
             }
             newest = Some(frame.SystemRelativeTime().os("frame time")?.Duration);
         }

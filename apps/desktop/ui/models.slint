@@ -6,6 +6,10 @@ export struct MemberRow {
     info: string,
     initials: string,
     avatar: int,
+    // 2.x phase 3.5: their camera's newest picture while their tile receives it.
+    video: image,
+    has-video: bool,
+    video-ssrc: int,
 }
 
 export struct ShareRow {
@@ -16,4 +20,194 @@ export struct ShareRow {
     preview: image,
     has-preview: bool,
     preview-ssrc: int,
+}
+
+// One emoji's reactions under a bubble (2.x phase 2).
+export struct ReactionChip {
+    emoji: string,
+    count: int,
+    // This user is among them (a click takes it back).
+    mine: bool,
+    // "Борис, Вера" (who reacted).
+    names: string,
+    // A colour picture of the emoji where the system draws one.
+    image: image,
+    has-image: bool,
+}
+
+// One picture of an album (2.x phase 4): the thumbnail or, until it is loaded, the
+// blurred tiny preview.
+export struct AlbumCell {
+    id: string,
+    image: image,
+    ready: bool,
+}
+
+export struct MessageRow {
+    key: string,
+    author: string,
+    time: string,
+    body: string,
+    mine: bool,
+    // Same author as the message above within a few minutes: no header line.
+    grouped: bool,
+    has-reply: bool,
+    reply-author: string,
+    reply-text: string,
+    edited: bool,
+    deleted: bool,
+    // Own messages: "", "отправляется", "отправлено", "доставлено", "прочитано".
+    state: string,
+    failed: bool,
+    error: string,
+    // Presentation (chat.rs): avatar, "14:05" for grouped lines, date separator text.
+    initials: string,
+    avatar: int,
+    clock: string,
+    day: string,
+    attachment-id: string,
+    attachment-name: string,
+    attachment-size: string,
+    attachment-is-image: bool,
+    attachment-image: image,
+    attachment-image-ready: bool,
+    // Bubble feed (chat.rs, FEATURES_PLAN 2.3).
+    service: bool,
+    call-line: bool,
+    missed: bool,
+    series-last: bool,
+    // 0 none, 1 sending, 2 sent, 3 delivered, 4 read, 5 failed.
+    ticks: int,
+    new-divider: bool,
+    emoji-only: bool,
+    link: string,
+    // A sticker: its picture (decoded from the embedded pack) or, when this build does
+    // not have it, a "Стикер" placeholder.
+    has-sticker: bool,
+    sticker-image: image,
+    sticker-missing: bool,
+    // Animated stickers play (frames decoded only while on screen).
+    sticker-id: string,
+    sticker-animated: bool,
+    // The replied message (jump to it on click).
+    reply-key: string,
+    // Emoji-only messages: a colour picture of the emoji where the system draws one.
+    emoji-image: image,
+    has-emoji-image: bool,
+    // 2.x phases 2 and 4: reactions, "Переслано от …", pinned, a mention of this user,
+    // "Прочитали: …" (own messages), several files (album, the first is shown).
+    reactions: [ReactionChip],
+    forwarded: string,
+    pinned: bool,
+    mention: bool,
+    read-by: string,
+    more-files: int,
+    // 2.x full interface: formatted text (StyledText markup prepared in Rust), the row
+    // picked in multi-select, a voice message (length, waveform 0..1), an album, the link
+    // preview card, the author's id and picture.
+    rich: bool,
+    styled: styled-text,
+    selected: bool,
+    voice: bool,
+    voice-ms: int,
+    wave: [float],
+    album: [AlbumCell],
+    link-title: string,
+    link-desc: string,
+    link-site: string,
+    author-id: string,
+    picture: image,
+    has-picture: bool,
+}
+
+// The sticker panel.
+export struct StickerItem {
+    id: string,
+    image: image,
+}
+
+// Settings → Devices (FEATURES_PLAN 1.5).
+export struct SessionRow {
+    id: string,
+    device: string,
+    // "сейчас", "сегодня в 14:05", "03.11.2026 22:17".
+    last-seen: string,
+    created: string,
+    current: bool,
+}
+
+// Settings → Privacy: a blocked user.
+export struct BlockedRow {
+    id: string,
+    name: string,
+    username: string,
+    initials: string,
+    avatar: int,
+}
+
+// A member in the right panel (FEATURES_PLAN 2.1): presence, voice, creator mark.
+export struct GroupMemberRow {
+    id: string,
+    name: string,
+    creator: bool,
+    initials: string,
+    avatar: int,
+    username: string,
+    online: bool,
+    // In this group's call right now.
+    in-voice: bool,
+    // Speaking in our own call (known only while we are in it).
+    speaking: bool,
+    is-self: bool,
+    // "В ГОЛОСЕ — 2" on the first member of a block, else "".
+    header: string,
+    picture: image,
+    has-picture: bool,
+    // "не беспокоить", the status line, or "".
+    status: string,
+    dnd: bool,
+    // 2.x phase 3: the member's voice state as they reported it.
+    voice-muted: bool,
+    voice-sharing: bool,
+}
+
+// The right panel's "Медиа / Файлы / Ссылки" (from the loaded part of the chat).
+export struct MediaItem {
+    // Attachment id (media, files) or the link itself.
+    key: string,
+    title: string,
+    detail: string,
+    image: image,
+    has-image: bool,
+}
+
+// One cell of the emoji panel: a colour picture where the system can draw one.
+export struct EmojiCell {
+    text: string,
+    image: image,
+    has-image: bool,
+}
+
+// A titled block of the emoji panel; `offset` = its y in the scroll area (px).
+export struct EmojiSection {
+    title: string,
+    icon: EmojiCell,
+    items: [EmojiCell],
+    offset: float,
+}
+
+// Settings → Notifications: one interface sound with its switch.
+export struct CueRow {
+    key: string,
+    title: string,
+    enabled: bool,
+}
+
+// "Новая группа": a friend to tick.
+export struct FriendPick {
+    username: string,
+    name: string,
+    initials: string,
+    avatar: int,
+    picked: bool,
 }

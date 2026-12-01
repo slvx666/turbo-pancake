@@ -1,0 +1,732 @@
+// 2.x phase 3 (FEATURES_PLAN 3.1–3.4, 3.7, 3.8, 3.10; the owner's mockup): one global
+// with the state and callbacks of voice and screen, and the new pieces: the share
+// picker (screens / windows with live thumbnails, the window's own sound), the
+// connection test, the people in a group's voice under its row, the global hotkeys page
+// and push-to-talk. Every value is prepared in Rust (messenger_ui/x3.rs); these only draw.
+
+import { ScrollView, Slider } from "std-widgets.slint";
+import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, Pill, SectionHeader, Avatar, Card, Toggle, ToggleRow } from "theme.slint";
+
+// A screen or window in the share picker.
+export struct ShareSourceRow {
+    id: string,
+    name: string,
+    // "2560 × 1440 · 144 Гц", "game.exe", "свёрнуто".
+    detail: string,
+    window: bool,
+    picture: image,
+    has-picture: bool,
+}
+
+// Someone in a group's voice chat (sidebar, under the group's row).
+export struct VoiceMemberRow {
+    conv: string,
+    user-id: string,
+    name: string,
+    initials: string,
+    avatar: int,
+    picture: image,
+    has-picture: bool,
+    muted: bool,
+    deafened: bool,
+    sharing: bool,
+    speaking: bool,
+}
+
+// A global hotkey: what it does, its keys ("" = none), why it does not work.
+export struct HotkeyRow {
+    action: string,
+    title: string,
+    keys: string,
+    error: string,
+}
+
+export global X3 {
+    // What the server can do (FEATURES_PLAN 1.10).
+    in-out property <bool> can-voice-state;
+    in-out property <bool> can-echo;
+    in-out property <bool> can-activity;
+
+    // ---- Share picker (3.4) ----
+    in-out property <bool> picker-open;
+    // 0 screens, 1 windows.
+    in-out property <int> picker-tab;
+    in-out property <[ShareSourceRow]> screens;
+    in-out property <[ShareSourceRow]> windows;
+    in-out property <string> picker-selected;
+    in-out property <bool> picker-audio: true;
+    // What "with sound" sends for the selection; empty while nothing is selected.
+    in-out property <string> picker-audio-note;
+    // The window's own sound cannot be captured: offer the whole computer's sound.
+    in-out property <bool> picker-audio-unavailable;
+    // 0 auto, 1 clarity, 2 60 fps, 3 120 fps.
+    in-out property <int> picker-quality;
+    callback picker-opened();
+    callback picker-closed();
+    callback picker-select(string);
+    callback picker-start();
+    // Share the selected window with the whole computer's sound instead.
+    callback picker-whole-audio();
+
+    // ---- Group voice (3.1) ----
+    in-out property <[VoiceMemberRow]> voice-members;
+    // The open group: "3 в голосе" (header), "🔊 В голосе" / "Войти в голос".
+    in-out property <int> chat-voice-count;
+    in-out property <bool> chat-in-voice;
+    callback chat-voice();
+
+    // ---- Push-to-talk (3.2) ----
+    in-out property <bool> ptt;
+    in-out property <string> ptt-key-name;
+    in-out property <int> ptt-delay: 200;
+    in-out property <bool> ptt-capturing;
+    // The key is held right now (live indicator in the settings and the voice panel).
+    in-out property <bool> ptt-open;
+    callback ptt-changed(bool);
+    callback ptt-capture();
+    callback ptt-delay-changed(int);
+
+    // ---- Global hotkeys (3.3) ----
+    in-out property <[HotkeyRow]> hotkeys;
+    // The action waiting for its keys ("" = none).
+    in-out property <string> hotkey-capturing;
+    callback hotkey-capture(string);
+    callback hotkey-clear(string);
+    // text, ctrl, alt, shift, meta — the keys the user pressed while capturing.
+    callback hotkey-key(string, bool, bool, bool, bool);
+
+    // ---- Connection test (3.7) ----
+    in-out property <bool> echo-open;
+    in-out property <bool> echo-running;
+    in-out property <string> echo-status;
+    in-out property <string> echo-ping;
+    in-out property <string> echo-loss;
+    in-out property <string> echo-jitter;
+    in-out property <float> echo-level;
+    callback echo-start();
+    callback echo-stop();
+
+    // ---- Incoming call during a call (3.8) ----
+    in-out property <bool> incoming-in-call;
+
+    // ---- "Now playing" (3.10) ----
+    in-out property <bool> activity-on;
+    in-out property <string> activity-now;
+    callback activity-changed(bool);
+
+    // ---- Webcam (3.5) ----
+    // The server routes cameras (feature "camera").
+    in-out property <bool> can-camera;
+    // Camera names (the system's order) and the chosen one.
+    in-out property <[string]> cameras;
+    in-out property <int> camera-index;
+    // Our camera is on in the call.
+    in-out property <bool> camera-on;
+    // Our own picture (our tile, the settings preview).
+    in-out property <image> camera-self;
+    in-out property <bool> has-camera-self;
+    // The settings' preview runs; its status line ("Камера занята…").
+    in-out property <bool> camera-preview;
+    in-out property <string> camera-note;
+    callback camera-toggle();
+    callback camera-selected(int);
+    callback camera-preview-changed(bool);
+    callback cameras-refresh();
+
+    // ---- Picture-in-picture (3.6) ----
+    // A small window above every other: the watched share or a member's camera.
+    in-out property <bool> pip-open;
+    // "" = the watched share, else the member whose camera it shows.
+    in-out property <string> pip-peer;
+    callback pip-share();
+    callback pip-camera(string);
+    callback pip-close();
+}
+
+component Dialog inherits Rectangle {
+    in property <length> box-width: 420px;
+    in property <length> box-height: 480px;
+    callback close;
+    background: Theme.backdrop;
+    TouchArea { clicked => { root.close(); } }
+    Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(root.box-width, root.width - 40px);
+        height: min(root.box-height, root.height - 40px);
+        radius: 12px;
+        TouchArea {}
+        @children
+    }
+}
+
+component Segment inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked;
+    height: 30px;
+    min-width: label.preferred-width + 24px;
+    border-radius: 6px;
+    background: root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    label := Text {
+        text: root.text;
+        color: root.selected ? Theme.text-strong : Theme.text-muted;
+        font-size: 13px;
+        font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SourceTile inherits Rectangle {
+    in property <ShareSourceRow> item;
+    in property <bool> selected;
+    callback clicked;
+    callback activated;
+    height: 156px;
+    border-radius: 10px;
+    background: touch.has-hover ? Theme.hover : transparent;
+    border-width: root.selected ? 2px : 0px;
+    border-color: Theme.accent;
+    accessible-role: button;
+    accessible-label: root.item.name;
+    accessible-action-default => { root.clicked(); }
+    VerticalLayout {
+        padding: 6px;
+        spacing: 6px;
+        Rectangle {
+            height: 106px;
+            border-radius: 6px;
+            background: Theme.dark ? #0b0c0e : #d9dde1;
+            clip: true;
+            if root.item.has-picture: Image {
+                width: parent.width;
+                height: parent.height;
+                source: root.item.picture;
+                image-fit: contain;
+            }
+            if !root.item.has-picture: Icon {
+                icon: root.item.window ? Icons.app : Icons.screen;
+                size: 30px;
+                tint: Theme.text-faint;
+            }
+        }
+        Text {
+            text: root.item.name;
+            color: root.selected ? Theme.text-strong : Theme.text-normal;
+            font-size: 13px;
+            font-weight: 600;
+            overflow: elide;
+        }
+        Text {
+            text: root.item.detail;
+            color: Theme.text-faint;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        double-clicked => { root.activated(); }
+    }
+}
+
+// "Показать экран или окно" (FEATURES_PLAN 2.5, 3.4): live thumbnails while it is open.
+export component SharePicker inherits Dialog {
+    box-width: 720px;
+    box-height: 600px;
+    close => {
+        X3.picker-open = false;
+        X3.picker-closed();
+    }
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        HorizontalLayout {
+            Text {
+                text: "Показать экран или окно";
+                color: Theme.text-strong;
+                font-size: 18px;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            IconButton {
+                icon: Icons.close;
+                tooltip: "Закрыть (Esc)";
+                clicked => { root.close(); }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 4px;
+            Segment {
+                text: "Экраны";
+                selected: X3.picker-tab == 0;
+                clicked => { X3.picker-tab = 0; }
+            }
+            Segment {
+                text: "Окна";
+                selected: X3.picker-tab == 1;
+                clicked => { X3.picker-tab = 1; }
+            }
+        }
+        sv := ScrollView {
+            vertical-stretch: 1;
+            property <int> cols: 3;
+            property <length> tile-w: (self.visible-width - 2 * 10px) / self.cols;
+            property <[ShareSourceRow]> list: X3.picker-tab == 0 ? X3.screens : X3.windows;
+            content-height: ceil(self.list.length / self.cols) * 166px;
+            for s[i] in sv.list: SourceTile {
+                x: mod(i, sv.cols) * (sv.tile-w + 10px);
+                y: floor(i / sv.cols) * 166px;
+                width: sv.tile-w;
+                item: s;
+                selected: s.id == X3.picker-selected;
+                clicked => { X3.picker-select(s.id); }
+                activated => {
+                    X3.picker-select(s.id);
+                    X3.picker-start();
+                }
+            }
+        }
+        if X3.picker-tab == 1 && X3.windows.length == 0: Text {
+            text: "Нет окон, которые можно показать.";
+            color: Theme.text-muted;
+            font-size: 13px;
+            horizontal-alignment: center;
+        }
+        Rectangle { height: 1px; background: Theme.separator; }
+        HorizontalLayout {
+            spacing: 12px;
+            Toggle {
+                y: (parent.height - self.height) / 2;
+                checked <=> X3.picker-audio;
+                label: "Со звуком";
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: "Со звуком";
+                    color: Theme.text-strong;
+                    font-size: 14px;
+                    font-weight: 600;
+                }
+                if X3.picker-audio-note != "": Text {
+                    text: X3.picker-audio-note;
+                    color: X3.picker-audio-unavailable ? Theme.warning : Theme.text-muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+            if X3.picker-audio-unavailable: VerticalLayout {
+                alignment: center;
+                AppButton {
+                    text: "Звук всего экрана";
+                    small: true;
+                    clicked => { X3.picker-whole-audio(); }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Качество";
+                color: Theme.text-muted;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                border-radius: 8px;
+                background: Theme.bg-input;
+                HorizontalLayout {
+                    padding: 3px;
+                    spacing: 2px;
+                    Segment { text: "Авто"; selected: X3.picker-quality == 0; clicked => { X3.picker-quality = 0; } }
+                    Segment { text: "Чёткость"; selected: X3.picker-quality == 1; clicked => { X3.picker-quality = 1; } }
+                    Segment { text: "60 к/с"; selected: X3.picker-quality == 2; clicked => { X3.picker-quality = 2; } }
+                    Segment { text: "120 к/с"; selected: X3.picker-quality == 3; clicked => { X3.picker-quality = 3; } }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            AppButton {
+                text: "Отмена";
+                kind: ButtonKind.ghost;
+                clicked => { root.close(); }
+            }
+            AppButton {
+                text: "Показать";
+                icon: Icons.screen-share;
+                kind: ButtonKind.primary;
+                enabled: X3.picker-selected != "";
+                clicked => { X3.picker-start(); }
+            }
+        }
+    }
+}
+
+component Figure inherits VerticalLayout {
+    in property <string> title;
+    in property <string> value;
+    spacing: 2px;
+    horizontal-stretch: 1;
+    Text {
+        text: root.value == "" ? "—" : root.value;
+        color: Theme.text-strong;
+        font-size: 22px;
+        font-weight: 700;
+        horizontal-alignment: center;
+    }
+    Text {
+        text: root.title;
+        color: Theme.text-muted;
+        font-size: 12px;
+        horizontal-alignment: center;
+    }
+}
+
+// "Тест связи" (FEATURES_PLAN 3.7): through the server and back.
+export component EchoDialog inherits Dialog {
+    box-width: 440px;
+    box-height: 400px;
+    close => {
+        X3.echo-stop();
+        X3.echo-open = false;
+    }
+    VerticalLayout {
+        padding: 20px;
+        spacing: 14px;
+        HorizontalLayout {
+            Text {
+                text: "Тест связи";
+                color: Theme.text-strong;
+                font-size: 18px;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            IconButton {
+                icon: Icons.close;
+                tooltip: "Закрыть";
+                clicked => { root.close(); }
+            }
+        }
+        Text {
+            text: "Скажите что-нибудь: через 1,5 секунды вы услышите себя так, как вас слышат собеседники — звук проходит через сервер и обратно.";
+            color: Theme.text-muted;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+        Rectangle {
+            border-radius: 10px;
+            background: Theme.bg-input;
+            height: 84px;
+            HorizontalLayout {
+                padding: 12px;
+                Figure { title: "пинг"; value: X3.echo-ping; }
+                Figure { title: "потери"; value: X3.echo-loss; }
+                Figure { title: "буфер"; value: X3.echo-jitter; }
+            }
+        }
+        // Microphone level: what goes out.
+        Rectangle {
+            height: 10px;
+            border-radius: 5px;
+            background: Theme.separator;
+            Rectangle {
+                x: 0px;
+                width: parent.width * clamp(X3.echo-level, 0, 1);
+                border-radius: 5px;
+                background: Theme.success;
+                animate width { duration: 80ms; }
+            }
+        }
+        Text {
+            text: X3.echo-status;
+            color: Theme.text-normal;
+            font-size: 13px;
+            wrap: word-wrap;
+            vertical-stretch: 1;
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            if X3.echo-running: AppButton {
+                text: "Остановить";
+                clicked => { X3.echo-stop(); }
+            }
+            if !X3.echo-running: AppButton {
+                text: "Начать";
+                kind: ButtonKind.primary;
+                enabled: X3.can-echo;
+                clicked => { X3.echo-start(); }
+            }
+        }
+    }
+}
+
+// One person in a group's voice, under the group's row in the sidebar (mockup).
+export component VoiceMemberLine inherits Rectangle {
+    in property <VoiceMemberRow> item;
+    height: 22px;
+    accessible-role: text;
+    accessible-label: root.item.name + (root.item.muted ? ", микрофон выключен" : "") + (root.item.sharing ? ", показывает экран" : "");
+    HorizontalLayout {
+        spacing: 6px;
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            y: 2px;
+            border-radius: 9px;
+            border-width: root.item.speaking ? 2px : 0px;
+            border-color: Theme.success;
+            Avatar {
+                size: root.item.speaking ? 14px : 18px;
+                initials: root.item.initials;
+                color-index: root.item.avatar;
+                picture: root.item.picture;
+                has-picture: root.item.has-picture;
+            }
+        }
+        Text {
+            text: root.item.name;
+            color: Theme.text-normal;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.item.muted || root.item.deafened: Text {
+            text: root.item.deafened ? "звук выкл." : "выкл. микр.";
+            color: Theme.danger-text;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+        if root.item.sharing: Rectangle {
+            y: (parent.height - self.height) / 2;
+            height: 14px;
+            width: live.preferred-width + 8px;
+            border-radius: 3px;
+            background: Theme.danger;
+            live := Text {
+                text: "ЭФИР";
+                color: #ffffff;
+                font-size: 9px;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+// Settings → "Горячие клавиши" (FEATURES_PLAN 2.6 §7, 3.3).
+export component HotkeysSection inherits VerticalLayout {
+    spacing: 8px;
+    SectionHeader { text: "ГЛОБАЛЬНЫЕ — РАБОТАЮТ И В ИГРЕ"; }
+    Text {
+        text: "Нажмите «Назначить» и затем сочетание (Ctrl, Alt или Win + клавиша; F1–F24 можно без них). Сочетание, занятое другой программой, работать не будет.";
+        color: Theme.text-muted;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+    for h in X3.hotkeys: Rectangle {
+        height: h.error != "" ? 60px : 44px;
+        border-radius: 8px;
+        background: Theme.bg-input;
+        capture := FocusScope {
+            enabled: X3.hotkey-capturing == h.action;
+            key-pressed(e) => {
+                if e.text == Key.Escape {
+                    X3.hotkey-capturing = "";
+                    return accept;
+                }
+                X3.hotkey-key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
+                accept
+            }
+        }
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 8px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: h.title;
+                    color: Theme.text-strong;
+                    font-size: 14px;
+                }
+                if h.error != "": Text {
+                    text: h.error;
+                    color: Theme.danger-text;
+                    font-size: 12px;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 28px;
+                    min-width: keys.preferred-width + 20px;
+                    border-radius: 6px;
+                    background: X3.hotkey-capturing == h.action ? Theme.accent-soft : Theme.bg-base;
+                    border-width: X3.hotkey-capturing == h.action ? 1px : 0px;
+                    border-color: Theme.accent;
+                    keys := Text {
+                        text: X3.hotkey-capturing == h.action ? "Нажмите сочетание…" : h.keys == "" ? "не назначено" : h.keys;
+                        color: h.keys == "" && X3.hotkey-capturing != h.action ? Theme.text-faint : Theme.text-strong;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                AppButton {
+                    text: X3.hotkey-capturing == h.action ? "Отмена" : "Назначить";
+                    small: true;
+                    clicked => {
+                        if X3.hotkey-capturing == h.action {
+                            X3.hotkey-capturing = "";
+                        } else {
+                            X3.hotkey-capture(h.action);
+                            capture.focus();
+                        }
+                    }
+                }
+            }
+            if h.keys != "": VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: Icons.close;
+                    size: 26px;
+                    icon-size: 14px;
+                    tooltip: "Убрать сочетание";
+                    clicked => { X3.hotkey-clear(h.action); }
+                }
+            }
+        }
+    }
+    SectionHeader { text: "В ПРИЛОЖЕНИИ"; }
+    for line in [
+        "Ctrl+K — найти или начать беседу",
+        "Esc — закрыть окно, отменить ответ или правку",
+        "↑ в пустом поле — изменить последнее своё сообщение",
+        "Alt+↑ / Alt+↓ — предыдущая / следующая беседа",
+        "Ctrl+Tab — последняя открытая беседа",
+        "Enter — отправить, Shift+Enter — новая строка",
+    ]: Text {
+        text: line;
+        color: Theme.text-normal;
+        font-size: 13px;
+    }
+}
+
+// Settings → "Голос и видео" → input mode with push-to-talk (mockup: radio buttons).
+export component InputModeChoice inherits VerticalLayout {
+    in-out property <bool> voice-activation;
+    callback mode-changed(int);
+    spacing: 6px;
+    for mode[i] in ["Активация голосом", "Всегда передавать", "Нажми и говори"]: row := Rectangle {
+        height: 30px;
+        property <bool> on: i == 2 ? X3.ptt : (i == 0 ? (!X3.ptt && root.voice-activation) : (!X3.ptt && !root.voice-activation));
+        accessible-role: radio-button;
+        accessible-checked: row.on;
+        accessible-label: mode;
+        accessible-action-default => { root.mode-changed(i); }
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                border-width: 2px;
+                border-color: row.on ? Theme.accent : Theme.border-strong;
+                if row.on: Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.accent;
+                }
+            }
+            Text {
+                text: i == 2 && X3.ptt ? mode + " (клавиша: " + (X3.ptt-key-name == "" ? "не выбрана" : X3.ptt-key-name) + ", отпускание " + X3.ptt-delay + " мс)" : mode;
+                color: Theme.text-normal;
+                font-size: 14px;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.mode-changed(i); }
+        }
+    }
+    if X3.ptt: HorizontalLayout {
+        padding-left: 28px;
+        spacing: 10px;
+        AppButton {
+            text: X3.ptt-capturing ? "Нажмите клавишу или кнопку мыши…" : "Назначить клавишу";
+            small: true;
+            kind: X3.ptt-capturing ? ButtonKind.primary : ButtonKind.secondary;
+            clicked => { X3.ptt-capture(); }
+        }
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: X3.ptt-open ? Theme.success : Theme.toggle-off;
+            accessible-role: text;
+            accessible-label: X3.ptt-open ? "микрофон открыт" : "микрофон закрыт";
+        }
+        Text {
+            text: X3.ptt-open ? "передаю" : "клавиша отпущена";
+            color: X3.ptt-open ? Theme.success-text : Theme.text-faint;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if X3.ptt: HorizontalLayout {
+        padding-left: 28px;
+        spacing: 10px;
+        Text {
+            text: "Задержка отпускания · " + X3.ptt-delay + " мс";
+            color: Theme.text-muted;
+            font-size: 12px;
+            vertical-alignment: center;
+            min-width: 190px;
+        }
+        Slider {
+            minimum: 0;
+            maximum: 1000;
+            value: X3.ptt-delay;
+            horizontal-stretch: 1;
+            changed(v) => {
+                X3.ptt-delay = round(v / 10) * 10;
+                X3.ptt-delay-changed(X3.ptt-delay);
+            }
+        }
+    }
+    if X3.ptt: HorizontalLayout {
+        padding-left: 28px;
+        Text {
+            text: "Клавиша работает и в игре. Для неё приложение слушает клавиатуру только пока выбран этот режим; в других режимах ничего не перехватывается.";
+            color: Theme.text-faint;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+}

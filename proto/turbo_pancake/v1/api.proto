@@ -50,8 +50,36 @@ message User {
   // Display form of the username, without '@'.
   string username = 2;
   string display_name = 3;
-  // Has a live connection now. Always false for users in a block with the caller.
+  // Has a live connection now. Always false for users in a block with the caller, and
+  // for others while the user is invisible.
   bool online = 4;
+  // ---- 2.x phase 5 (features "avatars", "statuses", "last_seen", "about") ----
+  // Hex SHA-256 of the 256 px avatar (`GET /v1/avatars/{hash}`); "" = none.
+  string avatar = 5;
+  // DND is shown to others; INVISIBLE only to the user themself (others see offline).
+  UserPresence presence = 6;
+  // The user's own status line ("" = none); gone after `status_expires_at_ms`.
+  string status_text = 7;
+  // 0 = the status text does not expire.
+  int64 status_expires_at_ms = 8;
+  // When the user was last connected (0 = online now, unknown, or hidden by the user).
+  int64 last_seen_at_ms = 9;
+  // "About me" (≤ 190 characters).
+  string about = 10;
+  // ---- 2.x phase 3 (feature "activity") ----
+  // "Now playing": the game the user has open, shared only when the user switched it on
+  // (off by default). "" = nothing; only while the user is online and visible.
+  string activity = 11;
+}
+
+enum UserPresence {
+  // Online (also the meaning of older servers).
+  USER_PRESENCE_UNSPECIFIED = 0;
+  USER_PRESENCE_ONLINE = 1;
+  // Do not disturb: online, notifications are the user's business.
+  USER_PRESENCE_DND = 2;
+  // Appear offline.
+  USER_PRESENCE_INVISIBLE = 3;
 }
 
 // POST /v1/auth/register -> AuthResponse (201). 409 CONFLICT when the username is taken.
@@ -84,10 +112,48 @@ message AuthResponse {
 // POST /v1/auth/logout (Empty) -> Empty; revokes this session.
 // GET  /v1/me -> User.
 
-// PATCH /v1/me -> User.
+// PATCH /v1/me -> User. An empty display name keeps the current one (2.x: then
+// `about` alone may be changed).
 message UpdateProfileRequest {
   string display_name = 1;
+  // Unset = unchanged (feature "about").
+  optional string about = 2;
 }
+
+// PUT /v1/me/status -> User (feature "statuses"). Contacts get a PresenceChanged.
+message SetStatusRequest {
+  UserPresence presence = 1;
+  // "" clears the status text; ≤ 128 characters.
+  string text = 2;
+  // 0 = no expiry; otherwise must be in the future.
+  int64 expires_at_ms = 3;
+}
+
+// GET /v1/me/privacy -> PrivacySettings; PUT /v1/me/privacy (PrivacySettings) ->
+// PrivacySettings (feature "last_seen").
+message PrivacySettings {
+  // Nobody sees when the user was last online.
+  bool last_seen_hidden = 1;
+}
+
+// PUT /v1/me/activity -> Empty (feature "activity"): "now playing" (≤ 64 characters, ""
+// clears it). Kept in memory only, gone when the user's last connection closes; contacts
+// get a PresenceChanged with the new `activity`.
+message ActivityRequest {
+  string activity = 1;
+}
+
+// PUT    /v1/me/avatar  raw image (application/octet-stream, PNG/JPEG/GIF/WebP, ≤ 10 MiB)
+//        -> User: cropped to the centre square, stored as 64 and 256 px JPEG.
+// DELETE /v1/me/avatar -> User.
+// PUT    /v1/conversations/{id}/avatar (same body) -> Conversation (any group member).
+// DELETE /v1/conversations/{id}/avatar -> Conversation.
+// GET    /v1/avatars/{hash}?size=64|256 -> image/jpeg (signed-in users; immutable).
+
+// GET    /v1/friends -> UserList: direct-chat partners and people added by username,
+//        without users in a block with the caller (feature "friends").
+// PUT    /v1/friends/{user_id} -> Empty (idempotent).
+// DELETE /v1/friends/{user_id} -> Empty (idempotent; hides a direct-chat partner too).
 
 // POST /v1/me/password -> AuthResponse (new token for this device); every other session
 // of the user is revoked.
@@ -161,7 +227,36 @@ message Conversation {
   bool blocked_by_me = 8;
   // Direct: sending is not allowed (a block in either direction). Never says which side.
   bool can_send = 9;
+  // The caller cleared the history up to this server_sequence (0 = never): older
+  // messages are no longer served to them; clients drop their cached copies.
+  int64 cleared_sequence = 10;
+  // ---- 2.x phases 2 and 5 ----
+  // Unread messages that mention the caller (or @all), feature "mentions".
+  int64 unread_mentions = 11;
+  // The caller muted the conversation until then; -1 = for ever, 0 = not muted
+  // (feature "chat_settings", synchronised between the caller's devices).
+  int64 muted_until_ms = 12;
+  // The caller pinned the conversation at this time (0 = not pinned); pinned first.
+  int64 pinned_at_ms = 13;
+  // The caller's "Saved messages" (one member). Old clients see a one-member group.
+  bool saved = 14;
+  // Group avatar hash ("" = none), feature "avatars".
+  string avatar = 15;
+  // ---- 2.x phase 3 (feature "voice_channels") ----
+  // The conversation's current call (a group's voice chat): who is in it and their voice
+  // state. Unset when nobody is in a call here. Later changes arrive as call events.
+  ConversationCall voice = 16;
 }
+
+// PUT /v1/conversations/{id}/settings -> Conversation (feature "chat_settings").
+message ConversationSettings {
+  // Unset = unchanged; 0 = unmute; -1 = for ever; otherwise a future time.
+  optional int64 muted_until_ms = 1;
+  optional bool pinned = 2;
+}
+
+// POST /v1/conversations/saved (Empty) -> Conversation: the caller's "Saved messages",
+// created on first use (feature "saved_messages").
 
 // GET /v1/conversations -> ConversationList (all conversations of the caller).
 message ConversationList {
@@ -181,12 +276,14 @@ message CreateGroupRequest {
   repeated string usernames = 2;
 }
 
-// PATCH /v1/conversations/{id} -> Conversation (group creator only).
+// PATCH /v1/conversations/{id} -> Conversation (any group member; servers before
+// feature "member_manage": the creator only).
 message RenameGroupRequest {
   string title = 1;
 }
 
-// POST /v1/conversations/{id}/members -> Conversation (group creator only).
+// POST /v1/conversations/{id}/members -> Conversation (any group member; servers before
+// feature "member_manage": the creator only).
 // Adding an active member again is idempotent, including at capacity.
 message AddGroupMemberRequest {
   string username = 1;
@@ -197,6 +294,18 @@ message AddGroupMemberRequest {
 // Removing an already removed member is idempotent. Re-add restores history access.
 // ConversationUpdated invalidates snapshots for current AND removed members.
 
+// POST /v1/conversations/{id}/leave (Empty) -> Empty. Groups only (feature "leave_group").
+// The caller loses access like a removed member; if they were the creator, the earliest
+// remaining member becomes the creator. Writes a MEMBER_LEFT service message.
+
+// POST /v1/conversations/{id}/clear -> Empty (feature "clear_history"). Only for the
+// caller: messages up to the newest one are no longer served to them, the conversation
+// counts as read. `hide`: also leave it out of the caller's list until a newer message
+// arrives or they open it again (`POST /v1/conversations/direct` for a direct one).
+message ClearHistoryRequest {
+  bool hide = 1;
+}
+
 // ---- Messages ----
 
 message Attachment {
@@ -206,6 +315,20 @@ message Attachment {
   uint64 size_bytes = 4;
   string sha256 = 5;
   bool image = 6;
+  // ---- 2.x phase 4 ----
+  // Picture size in pixels (0 = unknown / not a picture).
+  uint32 width = 7;
+  uint32 height = 8;
+  // `GET /v1/attachments/{id}/thumbnail` serves a JPEG of at most 320 px (feature
+  // "thumbnails").
+  bool thumbnail = 9;
+  // A tiny JPEG (≤ 24 px) to show blurred until the picture is loaded.
+  bytes preview = 10;
+  // A voice message (Ogg Opus), feature "voice_messages".
+  bool voice = 11;
+  uint32 duration_ms = 12;
+  // Loudness bars 0..=255 (≤ 100 values) for the waveform.
+  bytes waveform = 13;
 }
 
 message ChatMessage {
@@ -229,6 +352,79 @@ message ChatMessage {
   // Available in history even after the author leaves the current member list.
   string author_display_name = 12;
   Attachment attachment = 13;
+  // Set on messages written by the server about an event (feature "service_messages").
+  // `author_id` is the member who caused it; `body` is a readable fallback for clients
+  // that do not know the event. Service messages cannot be edited or deleted.
+  ServiceEvent service = 14;
+  // A sticker from the app's embedded pack, by id `[a-z0-9_]{1,32}` (feature
+  // "stickers"); `body` is then a readable fallback. Sticker messages cannot be edited.
+  string sticker = 15;
+  // ---- 2.x phases 2 and 4 ----
+  // Every attachment in order (album, feature "albums"); the first is also field 13.
+  repeated Attachment attachments = 16;
+  // A forwarded copy: the original author (feature "forward").
+  ForwardInfo forwarded_from = 17;
+  // Reactions grouped by emoji, in order of the first use (feature "reactions").
+  repeated Reaction reactions = 18;
+  // Pinned in the conversation (0 = not pinned) by `pinned_by` (feature "pins").
+  int64 pinned_at_ms = 19;
+  string pinned_by = 20;
+  // Members mentioned with @username; `mention_all` = @все / @all (feature "mentions").
+  repeated string mentions = 21;
+  bool mention_all = 22;
+  // Deleted for the viewer only ("delete for me", feature "hide_messages"). Such a
+  // message is also sent with `deleted` and without content, so old clients show a
+  // tombstone; new clients drop it from the feed.
+  bool hidden = 23;
+}
+
+message ForwardInfo {
+  string user_id = 1;
+  string display_name = 2;
+}
+
+message Reaction {
+  string emoji = 1;
+  repeated string user_ids = 2;
+}
+
+enum ServiceCode {
+  SERVICE_CODE_UNSPECIFIED = 0;
+  // The author created the group; `text` = its title.
+  SERVICE_CODE_GROUP_CREATED = 1;
+  // The author added `target`.
+  SERVICE_CODE_MEMBER_ADDED = 2;
+  // The author removed `target`.
+  SERVICE_CODE_MEMBER_REMOVED = 3;
+  // The author left the group.
+  SERVICE_CODE_MEMBER_LEFT = 4;
+  // The author renamed the group; `text` = the new title.
+  SERVICE_CODE_GROUP_RENAMED = 5;
+  // A call started by the author ended; `duration_ms` from the first answer (group: from
+  // the start) to the end (feature "call_history").
+  SERVICE_CODE_CALL_ENDED = 6;
+  // A direct call by the author was not answered (timeout or the caller hung up).
+  SERVICE_CODE_CALL_MISSED = 7;
+  // A direct call by the author was declined by the recipient.
+  SERVICE_CODE_CALL_DECLINED = 8;
+  // The author pinned `message_id`; `text` = the start of its text (feature "pins").
+  SERVICE_CODE_MESSAGE_PINNED = 9;
+  // The author changed or removed the group avatar (feature "avatars"): `text` is the
+  // hash of the new avatar (`GET /v1/avatars/{hash}`), "" when it was removed.
+  SERVICE_CODE_GROUP_AVATAR = 10;
+  // The author started the group's voice chat (feature "voice_channels"): nobody is rung,
+  // members see it in the history and the conversation list. Its end is a CALL_ENDED.
+  SERVICE_CODE_VOICE_STARTED = 11;
+}
+
+message ServiceEvent {
+  ServiceCode code = 1;
+  string target_user_id = 2;
+  string target_display_name = 3;
+  string text = 4;
+  int64 duration_ms = 5;
+  // The message a line is about (MESSAGE_PINNED).
+  string message_id = 6;
 }
 
 // POST /v1/conversations/{id}/messages -> ChatMessage (201, or 200 for a retried nonce).
@@ -239,6 +435,62 @@ message SendMessageRequest {
   string reply_to_id = 3;
   // Previously uploaded by this member in this conversation, or empty for text-only.
   string attachment_id = 4;
+  // A sticker id instead of text (feature "stickers"); `body` must then be empty.
+  string sticker = 5;
+  // Up to 10 uploads of this member in this conversation (album, feature "albums");
+  // `attachment_id`, when also set, comes first.
+  repeated string attachment_ids = 6;
+  // Forward this message (any conversation the caller can read) instead of writing one:
+  // body, sticker and files are copied, files are not uploaded again. Everything else
+  // except `client_nonce` must be empty (feature "forward").
+  string forward_from_id = 7;
+}
+
+// POST /v1/conversations/{id}/messages/{message_id}/reactions -> ChatMessage
+// (feature "reactions"). At most 3 emoji per member and 20 per message.
+message ReactRequest {
+  string emoji = 1;
+  // Take the reaction back.
+  bool remove = 2;
+}
+
+// POST /v1/conversations/{id}/messages/{message_id}/pin -> ChatMessage (any member,
+// feature "pins"). Pinning writes a MESSAGE_PINNED service line.
+// GET  /v1/conversations/{id}/pins -> MessagePage of pinned messages, newest pin first.
+message PinRequest {
+  bool pinned = 1;
+}
+
+// POST /v1/conversations/{id}/hide -> Empty: "delete for me" (feature "hide_messages").
+message HideMessagesRequest {
+  // 1..=100 messages of this conversation.
+  repeated string message_ids = 1;
+}
+
+// POST /v1/conversations/{id}/typing (Empty) -> Empty (feature "typing"): the other
+// members get TypingChanged. Nothing is stored; at most one event per 4 s and member.
+
+// GET /v1/search?q=<text>&conversation=<id>&from=<user_id>&kind=<kind>&after_ms=<ms>
+//     &before_ms=<ms>&cursor=<next_cursor>&limit=<1..=50> -> SearchResult, newest first
+//     (feature "search"). `q` may be empty when a filter is given. kind: text | media |
+//     file | voice | link.
+message SearchResult {
+  repeated ChatMessage messages = 1;
+  // "" = no more results; otherwise pass as `cursor`.
+  string next_cursor = 2;
+}
+
+// GET /v1/conversations/{id}/media?kind=media|file|voice|link&before=<server_sequence>
+//     &limit=<1..=100> -> MessagePage, newest first (feature "media_lists").
+
+// GET /v1/link-preview?url=<url> -> LinkPreview; 404 when the page has none or cannot
+// be fetched (feature "link_previews": the server fetches only public http(s) pages,
+// ≤ 1 MiB, 3 s, and caches the answer).
+message LinkPreview {
+  string url = 1;
+  string title = 2;
+  string description = 3;
+  string site_name = 4;
 }
 
 // PATCH /v1/conversations/{id}/messages/{message_id} -> ChatMessage (author only).
@@ -252,6 +504,9 @@ message EditMessageRequest {
 // PUT /v1/conversations/{id}/attachments?name=<urlencoded filename>&id=<uuid>
 //   raw application/octet-stream body, <= configured limit -> Attachment.
 //   Repeating the same client id with the same metadata is idempotent.
+//   Voice message (feature "voice_messages"): add `&voice=1&duration_ms=<ms>
+//   &waveform=<hex bytes>`; the body must be Ogg (Opus).
+// GET /v1/attachments/{id}/thumbnail -> image/jpeg (pictures with `thumbnail`).
 // GET /v1/attachments/{id} -> raw bytes (current members, or uploader before sending).
 // Filenames are display metadata only; random UUIDs are used on disk. Downloads are
 // streamed and carry nosniff + attachment disposition, never served as active content.
@@ -291,6 +546,14 @@ enum ConversationCallState {
 message CallParticipant {
   string user_id = 1;
   string peer_id = 2; // empty while connecting/reconnecting
+  // ---- 2.x phase 3 (feature "voice_state"): as the participant reported it ----
+  bool muted = 3;
+  bool deafened = 4;
+  // Shares a screen or a window.
+  bool sharing = 5;
+  int64 joined_at_ms = 6;
+  // 2.x phase 3.5 (feature "camera"): the camera is on.
+  bool camera = 7;
 }
 message ConversationCall {
   string call_id = 1;
@@ -299,11 +562,35 @@ message ConversationCall {
   ConversationCallState state = 4;
   repeated CallParticipant participants = 5;
   string started_by = 6;
-  // Empty while live; ended: left, declined, timeout, removed, blocked, revoked.
+  // Empty while live; ended: left, declined, timeout, removed, blocked, revoked, restart.
   string end_reason = 7;
+  // ---- 2.x phase 3 ----
+  // A group's voice chat (feature "voice_channels"): joined silently, nobody is rung, it
+  // lives while anyone is inside. Older servers: false (their group calls never ring).
+  bool voice_channel = 8;
+  int64 started_at_ms = 9;
+  // The caller's own connection test (feature "echo_test"): no conversation, nobody else
+  // sees it; the server sends the caller's voice back to them after a delay.
+  bool echo = 10;
 }
-// POST /v1/calls -> CallParticipation. Existing call: joins it.
+// POST /v1/calls -> CallParticipation. Existing call: joins it. Calling someone who is
+// in another call rings them anyway (feature "call_waiting": their card offers "end the
+// current call and answer"); older servers answer 409 "user is busy".
 message CreateCallRequest { string conversation_id = 1; }
+// PUT /v1/calls/{call_id}/state -> Empty (feature "voice_state"): the caller's voice
+// state, told to everyone who sees the call (event `call_participant_updated`).
+message CallVoiceState {
+  string participation_id = 1;
+  bool muted = 2;
+  bool deafened = 3;
+  bool sharing = 4;
+  // 2.x phase 3.5 (feature "camera").
+  bool camera = 5;
+}
+// POST /v1/calls/echo (Empty) -> CallParticipation (feature "echo_test"): a private
+// connection test. Join its media like a call; the server plays the caller's voice back
+// `ECHO_DELAY_MS` later. Ends after `ECHO_MAX_MS`, on leave or on disconnect. 409 while
+// the caller is in a call.
 // POST /v1/calls/{call_id}/join -> CallParticipation. Same owning session: idempotent.
 message CallParticipation {
   ConversationCall call = 1;

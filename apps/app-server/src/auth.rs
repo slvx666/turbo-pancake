@@ -151,6 +151,34 @@ pub struct UserRow {
     pub id: Uuid,
     pub username_display: String,
     pub display_name: String,
+    pub avatar: Option<String>,
+    pub about: String,
+    /// `online`, `dnd` or `invisible`.
+    pub presence: String,
+    pub status_text: String,
+    pub status_expires_at: Option<time::OffsetDateTime>,
+    pub last_seen_at: Option<time::OffsetDateTime>,
+    pub last_seen_hidden: bool,
+}
+
+/// Columns of [`UserRow`] from `users` (optionally prefixed by a table alias, `"u."`).
+pub fn user_cols(alias: &str) -> String {
+    [
+        "id",
+        "username_display",
+        "display_name",
+        "avatar",
+        "about",
+        "presence",
+        "status_text",
+        "status_expires_at",
+        "last_seen_at",
+        "last_seen_hidden",
+    ]
+    .iter()
+    .map(|c| format!("{alias}{c}"))
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for UserRow {
@@ -160,25 +188,78 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for UserRow {
             id: row.try_get("id")?,
             username_display: row.try_get("username_display")?,
             display_name: row.try_get("display_name")?,
+            avatar: row.try_get("avatar")?,
+            about: row.try_get("about")?,
+            presence: row.try_get("presence")?,
+            status_text: row.try_get("status_text")?,
+            status_expires_at: row.try_get("status_expires_at")?,
+            last_seen_at: row.try_get("last_seen_at")?,
+            last_seen_hidden: row.try_get("last_seen_hidden")?,
         })
     }
 }
 
 impl UserRow {
+    /// The status text unless it has expired.
+    fn live_status(&self) -> (String, i64) {
+        match self.status_expires_at {
+            Some(t) if t <= time::OffsetDateTime::now_utc() => (String::new(), 0),
+            Some(t) => (self.status_text.clone(), ms(t)),
+            None => (self.status_text.clone(), 0),
+        }
+    }
+
+    /// As another user sees it; `online` is the presence they may see (false in a block
+    /// or while this user is invisible).
     pub fn to_proto(&self, online: bool) -> v1::User {
+        let (status_text, status_expires_at_ms) = self.live_status();
         v1::User {
             user_id: self.id.to_string(),
             username: self.username_display.clone(),
             display_name: self.display_name.clone(),
             online,
+            avatar: self.avatar.clone().unwrap_or_default(),
+            presence: match self.presence.as_str() {
+                "dnd" => v1::UserPresence::Dnd,
+                "invisible" => v1::UserPresence::Unspecified,
+                _ => v1::UserPresence::Online,
+            } as i32,
+            status_text,
+            status_expires_at_ms,
+            last_seen_at_ms: match self.last_seen_at {
+                Some(t) if !online && !self.last_seen_hidden => ms(t),
+                _ => 0,
+            },
+            about: self.about.clone(),
+            activity: String::new(),
         }
+    }
+
+    /// As a user in a block with this one sees it: name only, nothing private.
+    pub fn to_blocked_proto(&self) -> v1::User {
+        v1::User {
+            user_id: self.id.to_string(),
+            username: self.username_display.clone(),
+            display_name: self.display_name.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// As the user sees themself (invisible included).
+    pub fn to_self(&self) -> v1::User {
+        let mut u = self.to_proto(true);
+        if self.presence == "invisible" {
+            u.presence = v1::UserPresence::Invisible as i32;
+        }
+        u
     }
 }
 
 pub async fn user_by_id(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<UserRow>> {
-    sqlx::query_as(
-        "SELECT id, username_display, display_name FROM users WHERE id = $1 AND status = 'active'",
-    )
+    sqlx::query_as(&format!(
+        "SELECT {} FROM users WHERE id = $1 AND status = 'active'",
+        user_cols("")
+    ))
     .bind(id)
     .fetch_optional(pool)
     .await
@@ -192,7 +273,7 @@ async fn auth_response(pool: &PgPool, user_id: Uuid, device: &str) -> ApiResult<
     Ok(v1::AuthResponse {
         token,
         session_id: session_id.to_string(),
-        user: Some(user.to_proto(true)),
+        user: Some(user.to_self()),
         expires_at_ms,
     })
 }
@@ -294,7 +375,7 @@ pub async fn refresh(Db(pool): Db, me: AuthUser) -> ApiResult<Proto<v1::AuthResp
     Ok(Proto(v1::AuthResponse {
         token,
         session_id: me.session_id.to_string(),
-        user: Some(user.to_proto(true)),
+        user: Some(user.to_self()),
         expires_at_ms: ms(expires),
     }))
 }
@@ -326,15 +407,11 @@ pub async fn logout(
     Ok(Proto(v1::Empty {}))
 }
 
-pub async fn me(
-    State(state): State<AppState>,
-    Db(pool): Db,
-    me: AuthUser,
-) -> ApiResult<Proto<v1::User>> {
+pub async fn me(Db(pool): Db, me: AuthUser) -> ApiResult<Proto<v1::User>> {
     let user = user_by_id(&pool, me.user_id)
         .await?
         .ok_or_else(ApiError::unauthenticated)?;
-    Ok(Proto(user.to_proto(state.registry.is_online(me.user_id))))
+    Ok(Proto(user.to_self()))
 }
 
 pub async fn update_me(
@@ -343,17 +420,28 @@ pub async fn update_me(
     me: AuthUser,
     Proto(req): Proto<v1::UpdateProfileRequest>,
 ) -> ApiResult<Proto<v1::User>> {
-    proto::validate_display_name(&req.display_name)?;
-    sqlx::query("UPDATE users SET display_name = $2 WHERE id = $1")
-        .bind(me.user_id)
-        .bind(&req.display_name)
-        .execute(&pool)
-        .await?;
+    // 2.x: an empty name with `about` set changes only "about me".
+    if !(req.display_name.is_empty() && req.about.is_some()) {
+        proto::validate_display_name(&req.display_name)?;
+    }
+    if let Some(about) = &req.about {
+        proto::validate_about(about)?;
+    }
+    sqlx::query(
+        "UPDATE users SET display_name = CASE WHEN $2 = '' THEN display_name ELSE $2 END,
+                          about = COALESCE($3, about)
+          WHERE id = $1",
+    )
+    .bind(me.user_id)
+    .bind(&req.display_name)
+    .bind(req.about.as_deref())
+    .execute(&pool)
+    .await?;
     let user = user_by_id(&pool, me.user_id)
         .await?
         .ok_or_else(ApiError::unauthenticated)?;
     crate::chat::notify_contacts_changed(&pool, &state, me.user_id).await?;
-    Ok(Proto(user.to_proto(state.registry.is_online(me.user_id))))
+    Ok(Proto(user.to_self()))
 }
 
 pub async fn change_password(
@@ -408,7 +496,7 @@ pub async fn change_password(
     Ok(Proto(v1::AuthResponse {
         token,
         session_id: me.session_id.to_string(),
-        user: Some(user.to_proto(true)),
+        user: Some(user.to_self()),
         expires_at_ms: ms(expires),
     }))
 }

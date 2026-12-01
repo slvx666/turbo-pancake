@@ -9,6 +9,9 @@
 //! * Writes are queued as pending operations first (optimistic UI: pending → sent, or
 //!   failed with the server's reason) and retried after reconnects and restarts; the
 //!   `client_nonce` makes a retried send idempotent on the server.
+//! * 2.x: reactions, pins and "delete for me" come back through the same change feed;
+//!   "typing" is an event only (kept in memory for [`proto::TYPING_TTL_MS`]); search
+//!   falls back to the cache's FTS5 index when the server cannot be asked.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -17,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use turbo_pancake_protocol::{self as proto, v1};
 use v1::server_envelope::Body as S;
 
-use crate::api::{Api, ApiError};
+use crate::api::{Api, ApiError, SearchQuery, ServerInfo};
 use crate::cache::{Cache, CacheError, Op, PendingOp, StoredMember};
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +51,8 @@ pub struct Changes {
     /// The open conversation disappeared from the authoritative list.
     pub closed: Option<String>,
     pub calls: bool,
+    /// The friend list changed (2.x phase 5).
+    pub friends: bool,
 }
 
 impl Changes {
@@ -59,6 +64,7 @@ impl Changes {
     pub fn merge(&mut self, other: Changes) {
         self.list |= other.list;
         self.calls |= other.calls;
+        self.friends |= other.friends;
         self.signed_out |= other.signed_out;
         self.conversations.extend(other.conversations);
         if other.closed.is_some() {
@@ -69,19 +75,24 @@ impl Changes {
     pub fn is_empty(&self) -> bool {
         !self.list
             && !self.calls
+            && !self.friends
             && self.conversations.is_empty()
             && !self.signed_out
             && self.closed.is_none()
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConversationView {
     pub id: String,
     pub title: String,
     pub kind: v1::ConversationKind,
     pub members: Vec<StoredMember>,
+    /// The group's creator (removes members; adding/renaming is open to every member on
+    /// servers with `member_manage`).
     pub can_manage: bool,
+    /// Calls to this user nobody answered, after the last read (FEATURES_PLAN 1.7).
+    pub missed_calls: i64,
     /// Direct conversations: the other member.
     pub peer_user_id: String,
     pub peer_username: String,
@@ -93,11 +104,62 @@ pub struct ConversationView {
     pub blocked_by_me: bool,
     pub draft: String,
     pub draft_reply_to: String,
+    // ---- 2.x ----
+    /// Unread messages that mention this user or everyone.
+    pub unread_mentions: i64,
+    /// Muted now (`muted_until_ms` is -1 = for ever, or a future time).
+    pub muted: bool,
+    pub muted_until_ms: i64,
+    /// Pinned by this user (pinned conversations come first).
+    pub pinned_at_ms: i64,
+    /// "Saved messages".
+    pub saved: bool,
+    /// Group avatar hash, or the peer's for a direct conversation ("" = none).
+    pub avatar: String,
+    /// Names of the members typing now.
+    pub typing: Vec<String>,
+    /// Direct conversations: the peer's presence (`UserPresence`), status line and
+    /// "last seen" (0 = online, unknown or hidden).
+    pub peer_presence: i32,
+    pub peer_status_text: String,
+    pub peer_last_seen_ms: i64,
 }
 
+/// Reactions of one emoji on a message.
 #[derive(Clone, Debug, PartialEq)]
+pub struct ReactionView {
+    pub emoji: String,
+    pub count: usize,
+    /// This user is among them (a click takes it back).
+    pub mine: bool,
+    /// Who reacted (shown on hover).
+    pub names: Vec<String>,
+}
+
+/// A pinned message for the pins list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PinView {
+    pub message_id: String,
+    pub author_name: String,
+    pub text: String,
+    pub pinned_at_ms: i64,
+}
+
+/// A search result (online or from the cache).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    pub conversation_id: String,
+    pub message_id: String,
+    pub server_sequence: i64,
+    pub author_name: String,
+    pub text: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum MessageState {
     /// Someone else's message.
+    #[default]
     Received,
     /// Queued, not yet confirmed by the server.
     Pending,
@@ -117,7 +179,7 @@ pub struct ReplyView {
     pub deleted: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MessageView {
     /// Message id, or the nonce of a pending send.
     pub key: String,
@@ -135,6 +197,22 @@ pub struct MessageView {
     /// Nonce of the pending operation shown on this message (retry / discard), or "".
     pub pending_nonce: String,
     pub attachment: Option<v1::Attachment>,
+    /// A line written by the server (group event, call); `body` is then its readable
+    /// text for this user, built by [`crate::lines::service_text`].
+    pub service: Option<v1::ServiceEvent>,
+    /// A sticker id from the app's pack ("" = none).
+    pub sticker: String,
+    // ---- 2.x ----
+    /// Every file of the message in order (album); the first is also `attachment`.
+    pub attachments: Vec<v1::Attachment>,
+    /// "Forwarded from …".
+    pub forwarded_from: Option<v1::ForwardInfo>,
+    pub reactions: Vec<ReactionView>,
+    pub pinned: bool,
+    /// Mentions this user (`@username`) or everyone.
+    pub mentions_me: bool,
+    /// Own messages: the other members who have read it ("who read").
+    pub read_by: Vec<String>,
 }
 
 /// Feed page size used for catching up.
@@ -148,6 +226,14 @@ pub struct Engine {
     /// The conversation on screen: its new messages count as read.
     open: Option<String>,
     upload_cancel: HashMap<String, Arc<AtomicBool>>,
+    /// What the server can do (set after every connect).
+    pub server: ServerInfo,
+    /// (conversation, member) typing until then.
+    typing: HashMap<(String, String), std::time::Instant>,
+    /// When this device last told a conversation it is typing.
+    typing_sent: HashMap<String, std::time::Instant>,
+    /// Link previews asked this session (`None` = the page has none).
+    previews: HashMap<String, Option<v1::LinkPreview>>,
 }
 
 fn now_ms() -> i64 {
@@ -166,6 +252,10 @@ impl Engine {
             calls: Vec::new(),
             open: None,
             upload_cancel: HashMap::new(),
+            server: ServerInfo::default(),
+            typing: HashMap::new(),
+            typing_sent: HashMap::new(),
+            previews: HashMap::new(),
         }
     }
 
@@ -181,6 +271,9 @@ impl Engine {
             ch.merge(self.catch_up(&id).await?);
         }
         ch.merge(self.flush_pending().await?);
+        if self.server.has("friends") {
+            ch.merge(self.refresh_friends().await?);
+        }
         Ok(ch)
     }
 
@@ -234,9 +327,8 @@ impl Engine {
         Ok(Changes {
             list: true,
             conversations: ids.into_iter().chain(removed).collect(),
-            signed_out: false,
             closed,
-            calls: false,
+            ..Default::default()
         })
     }
 
@@ -313,6 +405,13 @@ impl Engine {
             S::MessageCreated(e) | S::MessageEdited(e) | S::MessageDeleted(e) => {
                 let Some(m) = e.message else { return Ok(ch) };
                 let conv = m.conversation_id.clone();
+                if self
+                    .typing
+                    .remove(&(conv.clone(), m.author_id.clone()))
+                    .is_some()
+                {
+                    ch.conv(&conv);
+                }
                 if !m.client_nonce.is_empty() {
                     // Our own send confirmed through another path (or another device).
                     self.cache.remove_pending(&m.client_nonce)?;
@@ -349,9 +448,21 @@ impl Engine {
                     ch.conv(&r.conversation_id);
                 }
             }
+            S::Typing(t) => {
+                if t.user_id != self.me.user_id
+                    && self.cache.conversation(&t.conversation_id)?.is_some()
+                {
+                    let until = std::time::Instant::now()
+                        + std::time::Duration::from_millis(proto::TYPING_TTL_MS);
+                    self.typing
+                        .insert((t.conversation_id.clone(), t.user_id), until);
+                    ch.conv(&t.conversation_id);
+                }
+            }
             S::PresenceChanged(p) => {
-                if self.cache.set_online(&p.user_id, p.online)? {
+                if self.cache.apply_presence(&p)? {
                     ch.list = true;
+                    ch.friends = true;
                     for id in self.cache.conversation_ids()? {
                         if self
                             .cache
@@ -370,6 +481,20 @@ impl Engine {
                 ch.merge(self.catch_up(&u.conversation_id).await?);
             }
             S::SessionRevoked(_) => ch.signed_out = true,
+            // A connection test is nobody else's business and not a conversation call.
+            S::CallStarted(c) | S::CallParticipantJoined(c) | S::CallEnded(c) if c.echo => {}
+            S::CallParticipantLeft(c) | S::CallParticipantUpdated(c) if c.echo => {}
+            // 2.x phase 3: a voice state change carries the whole call; no refetch.
+            S::CallParticipantUpdated(c) => {
+                if let Some(old) = self.calls.iter_mut().find(|x| x.call_id == c.call_id) {
+                    if c.revision >= old.revision {
+                        *old = c;
+                    }
+                } else {
+                    self.calls.push(c);
+                }
+                ch.calls = true;
+            }
             S::CallStarted(_)
             | S::CallParticipantJoined(_)
             | S::CallParticipantLeft(_)
@@ -414,6 +539,34 @@ impl Engine {
             failed: None,
             attachment: None,
             attachment_path: String::new(),
+            sticker: String::new(),
+            ..Default::default()
+        })?;
+        Ok(nonce)
+    }
+
+    /// Queues a sticker from the app's pack (sent by id).
+    pub fn queue_sticker(&mut self, conv: &str, sticker: &str, reply_to: &str) -> Result<String> {
+        if !proto::valid_sticker(sticker) {
+            return Err(Error::Invalid("unknown sticker".into()));
+        }
+        if self.cache.conversation(conv)?.is_none() {
+            return Err(Error::Invalid("unknown conversation".into()));
+        }
+        let nonce = uuid::Uuid::new_v4().to_string();
+        self.cache.add_pending(&PendingOp {
+            nonce: nonce.clone(),
+            conversation_id: conv.into(),
+            op: Op::Send,
+            message_id: String::new(),
+            body: String::new(),
+            reply_to_id: reply_to.into(),
+            created_at_ms: now_ms(),
+            failed: None,
+            attachment: None,
+            attachment_path: String::new(),
+            sticker: sticker.into(),
+            ..Default::default()
         })?;
         Ok(nonce)
     }
@@ -433,12 +586,11 @@ impl Engine {
         reply_to: &str,
         path: &std::path::Path,
     ) -> Result<String> {
-        if !body.is_empty() {
-            proto::validate_message_body(body).map_err(|e| Error::Invalid(e.to_string()))?;
-        }
-        if self.cache.conversation(conv)?.is_none() {
-            return Err(Error::Invalid("unknown conversation".into()));
-        }
+        self.queue_files(conv, body, reply_to, &[path.to_path_buf()], None)
+    }
+
+    /// A file of the queue: metadata from the disk, a fresh id.
+    fn local_attachment(path: &std::path::Path) -> Result<v1::Attachment> {
         let metadata = std::fs::metadata(path)
             .map_err(|e| Error::Invalid(format!("cannot read the file: {e}")))?;
         if !metadata.is_file() || metadata.len() > proto::MAX_ATTACHMENT_BYTES as u64 {
@@ -457,7 +609,7 @@ impl Engine {
             .unwrap_or("")
             .to_ascii_lowercase();
         let image = matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
-        let attachment = v1::Attachment {
+        Ok(v1::Attachment {
             attachment_id: uuid::Uuid::new_v4().to_string(),
             file_name: name,
             content_type: if image {
@@ -468,7 +620,55 @@ impl Engine {
             size_bytes: metadata.len(),
             sha256: String::new(),
             image,
-        };
+            ..Default::default()
+        })
+    }
+
+    /// Queues one message with up to 10 files (an album on servers with "albums"); with
+    /// `voice` = (duration, waveform) the single file is a voice message (Ogg Opus).
+    pub fn queue_files(
+        &mut self,
+        conv: &str,
+        body: &str,
+        reply_to: &str,
+        paths: &[std::path::PathBuf],
+        voice: Option<(u32, Vec<u8>)>,
+    ) -> Result<String> {
+        if !body.is_empty() {
+            proto::validate_message_body(body).map_err(|e| Error::Invalid(e.to_string()))?;
+        }
+        if self.cache.conversation(conv)?.is_none() {
+            return Err(Error::Invalid("unknown conversation".into()));
+        }
+        if paths.is_empty() || paths.len() > proto::MAX_ALBUM {
+            return Err(Error::Invalid("send 1 to 10 files at once".into()));
+        }
+        if paths.len() > 1 && !self.server.has("albums") {
+            return Err(Error::Invalid(
+                "this server takes one file per message".into(),
+            ));
+        }
+        let mut attachments = paths
+            .iter()
+            .map(|p| Self::local_attachment(p))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some((duration_ms, waveform)) = voice {
+            if paths.len() != 1 || !self.server.has("voice_messages") {
+                return Err(Error::Invalid("voice messages are not available".into()));
+            }
+            let a = &mut attachments[0];
+            a.voice = true;
+            a.duration_ms = duration_ms;
+            a.waveform = waveform
+                .into_iter()
+                .take(proto::MAX_WAVEFORM_BARS)
+                .collect();
+            a.content_type = "audio/ogg".into();
+        }
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         let nonce = uuid::Uuid::new_v4().to_string();
         self.cache.add_pending(&PendingOp {
             nonce: nonce.clone(),
@@ -479,12 +679,43 @@ impl Engine {
             reply_to_id: reply_to.into(),
             created_at_ms: now_ms(),
             failed: None,
-            attachment: Some(attachment),
-            attachment_path: path.to_string_lossy().into_owned(),
+            attachment: attachments.first().cloned(),
+            attachment_path: paths[0].clone(),
+            sticker: String::new(),
+            attachments: if attachments.len() > 1 || attachments[0].voice {
+                attachments
+            } else {
+                Vec::new()
+            },
+            attachment_paths: if paths.len() > 1 { paths } else { Vec::new() },
+            forward_from_id: String::new(),
         })?;
         self.cache.set_draft(conv, "", "")?;
         self.upload_cancel
             .insert(nonce.clone(), Arc::new(AtomicBool::new(false)));
+        Ok(nonce)
+    }
+
+    /// Queues a forward of `message_id` (any conversation this user reads) to `conv`.
+    pub fn queue_forward(&mut self, conv: &str, message_id: &str) -> Result<String> {
+        if !self.server.has("forward") {
+            return Err(Error::Invalid(
+                "forwarding is not available on this server".into(),
+            ));
+        }
+        proto::validate_id(message_id).map_err(|e| Error::Invalid(e.to_string()))?;
+        if self.cache.conversation(conv)?.is_none() {
+            return Err(Error::Invalid("unknown conversation".into()));
+        }
+        let nonce = uuid::Uuid::new_v4().to_string();
+        self.cache.add_pending(&PendingOp {
+            nonce: nonce.clone(),
+            conversation_id: conv.into(),
+            op: Op::Send,
+            created_at_ms: now_ms(),
+            forward_from_id: message_id.into(),
+            ..Default::default()
+        })?;
         Ok(nonce)
     }
 
@@ -511,7 +742,37 @@ impl Engine {
                     .as_ref()
                     .map(|a| a.attachment_id.clone())
                     .unwrap_or_default();
-                if let Some(file) = &p.attachment
+                let mut album = Vec::new();
+                if p.attachment_paths.len() > 1 {
+                    // An album: upload what is not uploaded yet, remembering each.
+                    let mut files = p.attachments.clone();
+                    let mut paths = p.attachment_paths.clone();
+                    for i in 0..files.len().min(paths.len()) {
+                        if paths[i].is_empty() {
+                            continue;
+                        }
+                        let cancel = self
+                            .upload_cancel
+                            .entry(p.nonce.clone())
+                            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                            .clone();
+                        let uploaded = self
+                            .api
+                            .upload_attachment(
+                                &p.conversation_id,
+                                &files[i].attachment_id,
+                                std::path::Path::new(&paths[i]),
+                                Some(&cancel),
+                            )
+                            .await?;
+                        files[i] = uploaded;
+                        paths[i].clear();
+                        self.cache
+                            .set_pending_attachments(&p.nonce, &files, &paths)?;
+                    }
+                    album = files.iter().map(|a| a.attachment_id.clone()).collect();
+                    attachment_id.clear();
+                } else if let Some(file) = &p.attachment
                     && !p.attachment_path.is_empty()
                 {
                     let cancel = self
@@ -519,13 +780,24 @@ impl Engine {
                         .entry(p.nonce.clone())
                         .or_insert_with(|| Arc::new(AtomicBool::new(false)))
                         .clone();
+                    // A voice message carries its length and waveform.
+                    let voice = p.attachments.first().filter(|a| a.voice);
+                    let extra: Vec<(&str, String)> = match voice {
+                        Some(v) => vec![
+                            ("voice", "1".into()),
+                            ("duration_ms", v.duration_ms.to_string()),
+                            ("waveform", hex::encode(&v.waveform)),
+                        ],
+                        None => Vec::new(),
+                    };
                     let uploaded = self
                         .api
-                        .upload_attachment(
+                        .upload_attachment_with(
                             &p.conversation_id,
                             &file.attachment_id,
                             std::path::Path::new(&p.attachment_path),
                             Some(&cancel),
+                            &extra,
                         )
                         .await?;
                     self.cache.set_pending_attachment(&p.nonce, &uploaded)?;
@@ -542,6 +814,9 @@ impl Engine {
                                     body: p.body.clone(),
                                     reply_to_id: p.reply_to_id.clone(),
                                     attachment_id,
+                                    sticker: p.sticker.clone(),
+                                    attachment_ids: album,
+                                    forward_from_id: p.forward_from_id.clone(),
                                 },
                             )
                             .await?
@@ -662,6 +937,265 @@ impl Engine {
         self.refresh_list().await
     }
 
+    /// Leaves a group: the server drops our access, the refreshed list drops the cache.
+    pub async fn leave_group(&mut self, conv: &str) -> Result<Changes> {
+        self.api.leave_group(conv).await?;
+        self.refresh_list().await
+    }
+
+    /// Clears the history for this user (`hide`: "delete chat" until something new).
+    pub async fn clear_history(&mut self, conv: &str, hide: bool) -> Result<Changes> {
+        self.api.clear_history(conv, hide).await?;
+        let mut ch = self.refresh_list().await?;
+        ch.conv(conv);
+        Ok(ch)
+    }
+
+    // ---- 2.x phase 2: messaging ----
+
+    /// Puts (or takes back) a reaction; the answer and the feed carry the result.
+    pub async fn react(
+        &mut self,
+        conv: &str,
+        message_id: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<Changes> {
+        proto::validate_reaction(emoji).map_err(|e| Error::Invalid(e.to_string()))?;
+        let m = self.api.react(conv, message_id, emoji, remove).await?;
+        let mut ch = Changes::default();
+        if self.cache.apply_message(&m)? {
+            ch.conv(conv);
+        }
+        Ok(ch)
+    }
+
+    pub async fn pin(&mut self, conv: &str, message_id: &str, pinned: bool) -> Result<Changes> {
+        let m = self.api.pin(conv, message_id, pinned).await?;
+        self.cache.apply_message(&m)?;
+        // The "pinned" service line arrives as an event; fetch it now in any case.
+        let mut ch = self.catch_up(conv).await?;
+        ch.conv(conv);
+        Ok(ch)
+    }
+
+    /// Pinned messages of a conversation, newest pin first.
+    pub async fn pins(&mut self, conv: &str) -> Result<Vec<PinView>> {
+        let page = self.api.pins(conv).await?;
+        let members = self.cache.members(conv)?;
+        Ok(page
+            .messages
+            .iter()
+            .map(|m| PinView {
+                message_id: m.message_id.clone(),
+                author_name: members
+                    .iter()
+                    .find(|p| p.user_id == m.author_id)
+                    .map_or(m.author_display_name.clone(), |p| p.display_name.clone()),
+                text: preview_text(m),
+                pinned_at_ms: m.pinned_at_ms,
+            })
+            .collect())
+    }
+
+    /// "Delete for me" (this user's devices only).
+    pub async fn hide(&mut self, conv: &str, ids: &[String]) -> Result<Changes> {
+        if ids.is_empty() {
+            return Ok(Changes::default());
+        }
+        for chunk in ids.chunks(proto::MAX_HIDE_BATCH) {
+            self.api.hide(conv, chunk).await?;
+        }
+        let mut ch = self.catch_up(conv).await?;
+        ch.conv(conv);
+        Ok(ch)
+    }
+
+    /// Tells the others this user is typing, at most once per
+    /// [`proto::TYPING_INTERVAL_MS`] per conversation. Never fails the caller.
+    pub async fn typing(&mut self, conv: &str) -> Result<()> {
+        if !self.server.has("typing") {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if self.typing_sent.get(conv).is_some_and(|t| {
+            now.duration_since(*t) < std::time::Duration::from_millis(proto::TYPING_INTERVAL_MS)
+        }) {
+            return Ok(());
+        }
+        self.typing_sent.insert(conv.to_owned(), now);
+        match self.api.typing(conv).await {
+            Err(e) if e.is_unauthenticated() => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Typing indications that ran out: the views to redraw.
+    pub fn expire_typing(&mut self) -> Changes {
+        let now = std::time::Instant::now();
+        let mut ch = Changes::default();
+        self.typing.retain(|(conv, _), until| {
+            let live = *until > now;
+            if !live {
+                ch.list = true;
+                ch.conversations.insert(conv.clone());
+            }
+            live
+        });
+        ch
+    }
+
+    /// When the next typing indication runs out.
+    pub fn next_typing_expiry(&self) -> Option<std::time::Instant> {
+        self.typing.values().min().copied()
+    }
+
+    /// Mute (`Some(0)` unmutes, `Some(-1)` for ever) and pin, for all devices.
+    pub async fn chat_settings(
+        &mut self,
+        conv: &str,
+        muted_until_ms: Option<i64>,
+        pinned: Option<bool>,
+    ) -> Result<Changes> {
+        let c = self
+            .api
+            .conversation_settings(conv, muted_until_ms, pinned)
+            .await?;
+        self.cache.upsert_conversation(&c)?;
+        let mut ch = Changes::default();
+        ch.conv(conv);
+        Ok(ch)
+    }
+
+    /// Opens "Saved messages" (created by the server on first use).
+    pub async fn open_saved(&mut self) -> Result<(String, Changes)> {
+        let c = self.api.saved().await?;
+        self.cache.upsert_conversation(&c)?;
+        let mut ch = self.catch_up(&c.conversation_id).await?;
+        ch.conv(&c.conversation_id);
+        Ok((c.conversation_id, ch))
+    }
+
+    // ---- 2.x phase 4: search and media ----
+
+    /// Searches on the server when it can (feature "search"), else in the cache (text
+    /// only, word prefixes). Returns the hits, the next cursor and whether it was offline.
+    pub async fn search(&mut self, q: &SearchQuery) -> Result<(Vec<SearchHit>, String, bool)> {
+        let limit = if q.limit == 0 { 20 } else { q.limit };
+        if self.server.has("search") {
+            match self.api.search(q).await {
+                Ok(r) => {
+                    return Ok((
+                        r.messages.iter().map(|m| self.hit(m)).collect(),
+                        r.next_cursor,
+                        false,
+                    ));
+                }
+                Err(ApiError::Network(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let conv = (!q.conversation_id.is_empty()).then_some(q.conversation_id.as_str());
+        let found = self.cache.search(&q.text, conv, limit)?;
+        Ok((
+            found
+                .iter()
+                .filter(|m| q.from_user_id.is_empty() || m.author_id == q.from_user_id)
+                .map(|m| self.hit(m))
+                .collect(),
+            String::new(),
+            true,
+        ))
+    }
+
+    fn hit(&self, m: &v1::ChatMessage) -> SearchHit {
+        let name = self
+            .cache
+            .members(&m.conversation_id)
+            .ok()
+            .and_then(|list| list.into_iter().find(|p| p.user_id == m.author_id))
+            .map_or(m.author_display_name.clone(), |p| p.display_name);
+        SearchHit {
+            conversation_id: m.conversation_id.clone(),
+            message_id: m.message_id.clone(),
+            server_sequence: m.server_sequence,
+            author_name: name,
+            text: preview_text(m),
+            created_at_ms: m.created_at_ms,
+        }
+    }
+
+    /// One page of a conversation's media / files / voice / links, newest first.
+    pub async fn media(
+        &mut self,
+        conv: &str,
+        kind: &str,
+        before: i64,
+    ) -> Result<(Vec<v1::ChatMessage>, bool)> {
+        let page = self.api.media(conv, kind, before, 50).await?;
+        Ok((page.messages, page.has_more))
+    }
+
+    /// The preview of a link (asked once per session; `None` = none or switched off).
+    pub async fn link_preview(&mut self, url: &str) -> Result<Option<v1::LinkPreview>> {
+        if let Some(p) = self.previews.get(url) {
+            return Ok(p.clone());
+        }
+        if !self.server.has("link_previews") {
+            return Ok(None);
+        }
+        let p = match self.api.link_preview(url).await {
+            Ok(p) => Some(p),
+            Err(e) if e.code() == Some(v1::ApiErrorCode::NotFound) => None,
+            Err(e) => return Err(e.into()),
+        };
+        self.previews.insert(url.to_owned(), p.clone());
+        Ok(p)
+    }
+
+    // ---- 2.x phase 5: profile and friends ----
+
+    pub async fn refresh_friends(&mut self) -> Result<Changes> {
+        let list = self.api.friends().await?;
+        self.cache.set_friends(&list.users)?;
+        Ok(Changes {
+            friends: true,
+            ..Default::default()
+        })
+    }
+
+    pub async fn add_friend(&mut self, username: &str) -> Result<Changes> {
+        proto::validate_username(username).map_err(|_| Error::Invalid("no such user".into()))?;
+        let user = self.api.lookup(username).await?;
+        self.api.add_friend(&user.user_id).await?;
+        self.refresh_friends().await
+    }
+
+    pub async fn remove_friend(&mut self, user_id: &str) -> Result<Changes> {
+        self.api.remove_friend(user_id).await?;
+        self.refresh_friends().await
+    }
+
+    pub fn friends(&self) -> Result<Vec<v1::User>> {
+        Ok(self.cache.friends()?)
+    }
+
+    /// A group's avatar (`None` removes it); every member gets the service line.
+    pub async fn set_group_avatar(
+        &mut self,
+        conv: &str,
+        path: Option<&std::path::Path>,
+    ) -> Result<Changes> {
+        let c = match path {
+            Some(p) => self.api.set_group_avatar(conv, p).await?,
+            None => self.api.remove_group_avatar(conv).await?,
+        };
+        self.cache.upsert_conversation(&c)?;
+        let mut ch = self.catch_up(conv).await?;
+        ch.conv(conv);
+        Ok(ch)
+    }
+
     pub fn save_draft(&mut self, conv: &str, body: &str, reply_to: &str) -> Result<()> {
         if self.cache.conversation(conv)?.is_none() {
             return Err(Error::Invalid("unknown conversation".into()));
@@ -682,13 +1216,34 @@ impl Engine {
                 .find(|m| kind == v1::ConversationKind::Direct && m.user_id != self.me.user_id);
             let my_read = me.map_or(0, |m| m.read_sequence);
             let msgs = self.cache.messages(&c.id, None, 200)?;
-            let unread = msgs
+            let unread_msgs = || {
+                msgs.iter().filter(|m| {
+                    m.server_sequence > my_read && m.author_id != self.me.user_id && !m.deleted
+                })
+            };
+            let unread = unread_msgs().count() as i64;
+            let unread_mentions = unread_msgs()
+                .filter(|m| m.mention_all || m.mentions.contains(&self.me.user_id))
+                .count() as i64;
+            let now = now_ms();
+            let typing: Vec<String> = members
                 .iter()
                 .filter(|m| {
-                    m.server_sequence > my_read && m.author_id != self.me.user_id && !m.deleted
+                    self.typing
+                        .get(&(c.id.clone(), m.user_id.clone()))
+                        .is_some_and(|t| *t > std::time::Instant::now())
+                })
+                .map(|m| m.display_name.clone())
+                .collect();
+            let missed_calls = unread_msgs()
+                .filter(|m| {
+                    m.service
+                        .as_ref()
+                        .is_some_and(|e| crate::lines::is_missed_call(e, false))
                 })
                 .count() as i64;
             let last = msgs.last();
+            let direct = kind == v1::ConversationKind::Direct;
             let (draft, draft_reply_to) = self.cache.draft(&c.id)?;
             out.push(ConversationView {
                 title: if c.title.is_empty() {
@@ -702,16 +1257,24 @@ impl Engine {
                 unread,
                 last_text: last
                     .map(|m| {
-                        if m.body.is_empty() && !m.deleted {
-                            m.attachment.as_ref().map_or(String::new(), |a| {
-                                if a.image {
-                                    "Фото".into()
-                                } else {
-                                    "Файл".into()
-                                }
-                            })
+                        if let Some(e) = &m.service {
+                            let author = members
+                                .iter()
+                                .find(|p| p.user_id == m.author_id)
+                                .map_or(m.author_display_name.as_str(), |p| {
+                                    p.display_name.as_str()
+                                });
+                            crate::lines::service_text(
+                                e,
+                                &crate::lines::LineContext {
+                                    author_name: author,
+                                    author_is_me: m.author_id == self.me.user_id,
+                                    my_user_id: &self.me.user_id,
+                                    direct,
+                                },
+                            )
                         } else {
-                            first_line(&m.body)
+                            preview_text(m)
                         }
                     })
                     .unwrap_or_default(),
@@ -720,6 +1283,24 @@ impl Engine {
                 blocked_by_me: c.blocked_by_me,
                 draft,
                 draft_reply_to,
+                missed_calls,
+                unread_mentions,
+                muted: c.muted_until_ms == proto::MUTED_FOREVER || c.muted_until_ms > now,
+                muted_until_ms: c.muted_until_ms,
+                pinned_at_ms: c.pinned_at_ms,
+                saved: c.saved,
+                avatar: if direct {
+                    peer.map(|p| p.avatar.clone()).unwrap_or_default()
+                } else {
+                    c.avatar.clone()
+                },
+                typing,
+                peer_presence: peer.map_or(0, |p| p.presence),
+                peer_status_text: peer
+                    .filter(|p| p.status_expires_at_ms == 0 || p.status_expires_at_ms > now)
+                    .map(|p| p.status_text.clone())
+                    .unwrap_or_default(),
+                peer_last_seen_ms: peer.map_or(0, |p| p.last_seen_at_ms),
                 id: c.id,
                 kind,
                 can_manage: kind == v1::ConversationKind::Group
@@ -727,14 +1308,24 @@ impl Engine {
                 members,
             });
         }
-        // Most recent activity first.
-        out.sort_by(|a, b| b.last_at_ms.cmp(&a.last_at_ms).then(a.id.cmp(&b.id)));
+        // Pinned first (in the order they were pinned), then the most recent activity.
+        out.sort_by(|a, b| {
+            (b.pinned_at_ms > 0)
+                .cmp(&(a.pinned_at_ms > 0))
+                .then(a.pinned_at_ms.cmp(&b.pinned_at_ms))
+                .then(b.last_at_ms.cmp(&a.last_at_ms))
+                .then(a.id.cmp(&b.id))
+        });
         Ok(out)
     }
 
     /// The newest `limit` messages of `conv` plus pending operations, oldest first.
     pub fn message_views(&self, conv: &str, limit: u32) -> Result<Vec<MessageView>> {
         let members = self.cache.members(conv)?;
+        let direct = self
+            .cache
+            .conversation(conv)?
+            .is_some_and(|c| c.kind == v1::ConversationKind::Direct as i32);
         let name = |id: &str| {
             members
                 .iter()
@@ -779,9 +1370,29 @@ impl Engine {
                 },
             }))
         };
+        let reactions = |m: &v1::ChatMessage| -> Vec<ReactionView> {
+            m.reactions
+                .iter()
+                .map(|r| ReactionView {
+                    emoji: r.emoji.clone(),
+                    count: r.user_ids.len(),
+                    mine: r.user_ids.contains(&self.me.user_id),
+                    names: r.user_ids.iter().map(|u| name(u)).collect(),
+                })
+                .collect()
+        };
         let mut out = Vec::new();
         for m in self.cache.messages(conv, None, limit)? {
             let mine = m.author_id == self.me.user_id;
+            let read_by: Vec<String> = if mine && m.service.is_none() {
+                others
+                    .iter()
+                    .filter(|o| o.read_sequence >= m.server_sequence)
+                    .map(|o| o.display_name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut v = MessageView {
                 key: m.message_id.clone(),
                 message_id: m.message_id.clone(),
@@ -811,7 +1422,30 @@ impl Engine {
                 server_sequence: m.server_sequence,
                 pending_nonce: String::new(),
                 attachment: m.attachment.clone(),
+                service: m.service.clone(),
+                sticker: m.sticker.clone(),
+                attachments: if m.attachments.is_empty() {
+                    m.attachment.iter().cloned().collect()
+                } else {
+                    m.attachments.clone()
+                },
+                forwarded_from: m.forwarded_from.clone(),
+                reactions: reactions(&m),
+                pinned: m.pinned_at_ms > 0,
+                mentions_me: !mine && (m.mention_all || m.mentions.contains(&self.me.user_id)),
+                read_by,
             };
+            if let Some(e) = &v.service {
+                v.body = crate::lines::service_text(
+                    e,
+                    &crate::lines::LineContext {
+                        author_name: &v.author_name,
+                        author_is_me: mine,
+                        my_user_id: &self.me.user_id,
+                        direct,
+                    },
+                );
+            }
             // A queued edit or delete shows its result, marked pending/failed.
             for p in pending.iter().filter(|p| p.message_id == m.message_id) {
                 let state = p
@@ -838,13 +1472,17 @@ impl Engine {
             .iter()
             .filter(|p| p.op == Op::Send && p.conversation_id == conv)
         {
+            // A queued forward shows the forwarded text if it is cached.
+            let source = (!p.forward_from_id.is_empty())
+                .then(|| self.cache.message(&p.forward_from_id).ok().flatten())
+                .flatten();
             out.push(MessageView {
                 key: p.nonce.clone(),
                 message_id: String::new(),
                 author_id: self.me.user_id.clone(),
                 author_name: self.me.display_name.clone(),
                 mine: true,
-                body: p.body.clone(),
+                body: source.as_ref().map_or(p.body.clone(), |m| m.body.clone()),
                 reply: reply_view(&p.reply_to_id)?,
                 created_at_ms: p.created_at_ms,
                 edited: false,
@@ -856,9 +1494,50 @@ impl Engine {
                 server_sequence: 0,
                 pending_nonce: p.nonce.clone(),
                 attachment: p.attachment.clone(),
+                service: None,
+                sticker: p.sticker.clone(),
+                attachments: if p.attachments.is_empty() {
+                    p.attachment.iter().cloned().collect()
+                } else {
+                    p.attachments.clone()
+                },
+                forwarded_from: source.as_ref().map(|m| {
+                    m.forwarded_from.clone().unwrap_or(v1::ForwardInfo {
+                        user_id: m.author_id.clone(),
+                        display_name: m.author_display_name.clone(),
+                    })
+                }),
+                reactions: Vec::new(),
+                pinned: false,
+                mentions_me: false,
+                read_by: Vec::new(),
             });
         }
         Ok(out)
+    }
+}
+
+/// One line about a message for lists (last message, pins, search).
+fn preview_text(m: &v1::ChatMessage) -> String {
+    if !m.sticker.is_empty() {
+        "Стикер".into()
+    } else if m.body.is_empty() && !m.deleted {
+        let files = if m.attachments.is_empty() {
+            m.attachment.iter().collect::<Vec<_>>()
+        } else {
+            m.attachments.iter().collect()
+        };
+        match files.first() {
+            None => String::new(),
+            Some(a) if a.voice => "Голосовое сообщение".into(),
+            Some(_) if files.len() > 1 && files.iter().all(|f| f.image) => {
+                format!("Альбом · {}", files.len())
+            }
+            Some(a) if a.image => "Фото".into(),
+            Some(_) => "Файл".into(),
+        }
+    } else {
+        first_line(&m.body)
     }
 }
 

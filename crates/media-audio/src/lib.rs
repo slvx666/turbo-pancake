@@ -25,6 +25,7 @@ pub mod rt;
 pub mod sim;
 pub mod system;
 pub mod testsignal;
+pub mod voice_note;
 
 pub use codec::{DecodeKind, EncoderConfig, LossAdapter, VoiceDecoder, VoiceEncoder};
 pub use dsp::{DSP_AVAILABLE, DspConfig, DspStats, VoiceDsp};

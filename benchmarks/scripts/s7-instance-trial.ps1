@@ -110,8 +110,13 @@ try {
     $exits = @($a, $b, $c, $d | ForEach-Object { $trial.Exit($_) })
     $traces = @($a, $b, $c, $d | ForEach-Object { $trial.Trace($_) })
 } finally { $trial.Dispose(); $env:LOCALAPPDATA = $oldLocal; $env:SLINT_BACKEND = $oldBackend }
+# A log can stay locked for a moment after its process has exited (seen on Windows 11:
+# released within ~100 ms, no child process involved): retry for up to 3 s.
 function Read-Shared($path) {
-    $s = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    for ($i = 0; $i -lt 30; $i++) {
+        try { $s = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); break }
+        catch { if ($i -eq 29) { throw }; Start-Sleep -Milliseconds 100 }
+    }
     try { (New-Object IO.StreamReader($s)).ReadToEnd() } finally { $s.Dispose() }
 }
 $logs = @("a", "b", "c", "d") | ForEach-Object { Read-Shared (Join-Path $work "$_.log") }

@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::{ApiError, ApiResult, AuthUser, Db, Proto, parse_id};
+use crate::chat::Service;
 
 async fn resolve(tx: &mut Transaction<'_, Postgres>, username: &str) -> ApiResult<Uuid> {
     proto::validate_username(username)?;
@@ -20,8 +21,21 @@ async fn resolve(tx: &mut Transaction<'_, Postgres>, username: &str) -> ApiResul
         .ok_or_else(ApiError::not_found)
 }
 
+/// Who may change a group: adding and renaming is open to every member (a group of
+/// friends, FEATURES_PLAN 1.14), removing someone stays with the creator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Right {
+    Member,
+    Creator,
+}
+
 /// Acquired before checking rights/capacity, and held until mutation commits.
-async fn creator(tx: &mut Transaction<'_, Postgres>, conv: Uuid, me: Uuid) -> ApiResult<()> {
+async fn manage(
+    tx: &mut Transaction<'_, Postgres>,
+    conv: Uuid,
+    me: Uuid,
+    right: Right,
+) -> ApiResult<()> {
     let row: Option<(String, Uuid)> =
         sqlx::query_as("SELECT kind, created_by FROM conversations WHERE id = $1 FOR UPDATE")
             .bind(conv)
@@ -41,10 +55,20 @@ async fn creator(tx: &mut Transaction<'_, Postgres>, conv: Uuid, me: Uuid) -> Ap
     if !member {
         return Err(ApiError::not_found());
     }
-    if kind != "group" || owner != me {
+    if kind != "group" {
+        return Err(ApiError::forbidden("only groups can be managed"));
+    }
+    if right == Right::Creator && owner != me {
         return Err(ApiError::forbidden("only the group creator can manage it"));
     }
     Ok(())
+}
+
+async fn display_name(tx: &mut Transaction<'_, Postgres>, user: Uuid) -> sqlx::Result<String> {
+    sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+        .bind(user)
+        .fetch_one(&mut **tx)
+        .await
 }
 
 async fn members(tx: &mut Transaction<'_, Postgres>, conv: Uuid) -> sqlx::Result<Vec<Uuid>> {
@@ -56,13 +80,19 @@ async fn members(tx: &mut Transaction<'_, Postgres>, conv: Uuid) -> sqlx::Result
     .await
 }
 
+/// After the commit: the service message to the current members, then the
+/// invalidation to `recipients` (current and just removed members).
 async fn finish(
     state: &AppState,
     pool: &sqlx::PgPool,
     me: Uuid,
     conv: Uuid,
     recipients: &[Uuid],
+    service: Option<(crate::chat::MsgRow, Vec<Uuid>)>,
 ) -> ApiResult<Proto<v1::Conversation>> {
+    if let Some((row, members)) = &service {
+        crate::chat::fan_out_created(state, members, row);
+    }
     for user in recipients {
         state.registry.send(
             *user,
@@ -129,13 +159,24 @@ pub async fn create(
         .execute(&mut *tx)
         .await?;
     }
+    let row = crate::chat::insert_service(
+        &mut tx,
+        conv,
+        me.user_id,
+        &Service::GroupCreated {
+            title: req.title.trim().into(),
+        },
+    )
+    .await?;
     tx.commit().await?;
+    let ids: Vec<Uuid> = ids.into_iter().collect();
     finish(
         &state,
         &pool,
         me.user_id,
         conv,
-        &ids.into_iter().collect::<Vec<_>>(),
+        &ids,
+        Some((row, ids.clone())),
     )
     .await
 }
@@ -151,15 +192,34 @@ pub async fn rename(
     proto::validate_group_title(&req.title)?;
     rate_limit(&state, me.user_id)?;
     let mut tx = pool.begin().await?;
-    creator(&mut tx, conv, me.user_id).await?;
+    manage(&mut tx, conv, me.user_id, Right::Member).await?;
+    let old: String = sqlx::query_scalar("SELECT title FROM conversations WHERE id = $1")
+        .bind(conv)
+        .fetch_one(&mut *tx)
+        .await?;
+    let title = req.title.trim();
+    let recipients = members(&mut tx, conv).await?;
+    if old == title {
+        tx.rollback().await?;
+        return finish(&state, &pool, me.user_id, conv, &[], None).await;
+    }
     sqlx::query("UPDATE conversations SET title = $2 WHERE id = $1")
         .bind(conv)
-        .bind(req.title.trim())
+        .bind(title)
         .execute(&mut *tx)
         .await?;
-    let recipients = members(&mut tx, conv).await?;
+    let row = crate::chat::insert_service(
+        &mut tx,
+        conv,
+        me.user_id,
+        &Service::GroupRenamed {
+            title: title.into(),
+        },
+    )
+    .await?;
     tx.commit().await?;
-    finish(&state, &pool, me.user_id, conv, &recipients).await
+    let service = Some((row, recipients.clone()));
+    finish(&state, &pool, me.user_id, conv, &recipients, service).await
 }
 
 pub async fn add_member(
@@ -173,9 +233,10 @@ pub async fn add_member(
     rate_limit(&state, me.user_id)?;
     let mut calls = state.calls.lock().await;
     let mut tx = pool.begin().await?;
-    creator(&mut tx, conv, me.user_id).await?;
+    manage(&mut tx, conv, me.user_id, Right::Member).await?;
     let user = resolve(&mut tx, &req.username).await?;
     let mut recipients = members(&mut tx, conv).await?;
+    let mut service = None;
     if !recipients.contains(&user) {
         if recipients.len() >= proto::MAX_GROUP_MEMBERS {
             return Err(ApiError::new(
@@ -195,11 +256,20 @@ pub async fn add_member(
         .execute(&mut *tx)
         .await?;
         recipients.push(user);
+        let name = display_name(&mut tx, user).await?;
+        let row = crate::chat::insert_service(
+            &mut tx,
+            conv,
+            me.user_id,
+            &Service::MemberAdded { user, name },
+        )
+        .await?;
+        service = Some((row, recipients.clone()));
     }
     tx.commit().await?;
     calls.add_member(&state, conv, user);
     drop(calls);
-    finish(&state, &pool, me.user_id, conv, &recipients).await
+    finish(&state, &pool, me.user_id, conv, &recipients, service).await
 }
 
 pub async fn remove_member(
@@ -212,7 +282,7 @@ pub async fn remove_member(
     rate_limit(&state, me.user_id)?;
     let mut calls = state.calls.lock().await;
     let mut tx = pool.begin().await?;
-    creator(&mut tx, conv, me.user_id).await?;
+    manage(&mut tx, conv, me.user_id, Right::Creator).await?;
     if user == me.user_id {
         return Err(ApiError::forbidden("cannot remove the group creator"));
     }
@@ -227,14 +297,29 @@ pub async fn remove_member(
         return Err(ApiError::not_found());
     }
     let mut recipients = members(&mut tx, conv).await?;
-    sqlx::query(
+    let removed = sqlx::query(
         "UPDATE conversation_members SET left_at = now()
          WHERE conversation_id = $1 AND user_id = $2 AND left_at IS NULL",
     )
     .bind(conv)
     .bind(user)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected()
+        > 0;
+    let mut service = None;
+    if removed {
+        let name = display_name(&mut tx, user).await?;
+        let row = crate::chat::insert_service(
+            &mut tx,
+            conv,
+            me.user_id,
+            &Service::MemberRemoved { user, name },
+        )
+        .await?;
+        let stay: Vec<Uuid> = recipients.iter().copied().filter(|u| *u != user).collect();
+        service = Some((row, stay));
+    }
     // Include a previously removed user too: a retry repairs a missed invalidation.
     if !recipients.contains(&user) {
         recipients.push(user);
@@ -242,5 +327,69 @@ pub async fn remove_member(
     tx.commit().await?;
     calls.remove_member(&state, conv, user);
     drop(calls);
-    finish(&state, &pool, me.user_id, conv, &recipients).await
+    finish(&state, &pool, me.user_id, conv, &recipients, service).await
+}
+
+/// The caller leaves a group (see `POST /v1/conversations/{id}/leave`).
+pub async fn leave(
+    State(state): State<AppState>,
+    Db(pool): Db,
+    me: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Proto<v1::Empty>> {
+    let conv = parse_id(&id)?;
+    rate_limit(&state, me.user_id)?;
+    let mut calls = state.calls.lock().await;
+    let mut tx = pool.begin().await?;
+    manage(&mut tx, conv, me.user_id, Right::Member).await?;
+    let recipients = members(&mut tx, conv).await?;
+    // The goodbye is written while the leaver is still a member (they see their own
+    // line until their client drops the conversation).
+    let row = crate::chat::insert_service(&mut tx, conv, me.user_id, &Service::MemberLeft).await?;
+    sqlx::query(
+        "UPDATE conversation_members SET left_at = now(), role = 'member'
+         WHERE conversation_id = $1 AND user_id = $2",
+    )
+    .bind(conv)
+    .bind(me.user_id)
+    .execute(&mut *tx)
+    .await?;
+    // A creator who leaves hands the group to the member who has been in it longest.
+    let heir: Option<Uuid> = sqlx::query_scalar(
+        "SELECT m.user_id FROM conversation_members m JOIN conversations c ON c.id = m.conversation_id
+          WHERE m.conversation_id = $1 AND m.left_at IS NULL AND c.created_by = $2
+          ORDER BY m.joined_at, m.user_id LIMIT 1",
+    )
+    .bind(conv)
+    .bind(me.user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(heir) = heir {
+        sqlx::query("UPDATE conversations SET created_by = $2 WHERE id = $1")
+            .bind(conv)
+            .bind(heir)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE conversation_members SET role = 'creator'
+              WHERE conversation_id = $1 AND user_id = $2",
+        )
+        .bind(conv)
+        .bind(heir)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    calls.remove_member(&state, conv, me.user_id);
+    drop(calls);
+    crate::chat::fan_out_created(&state, &recipients, &row);
+    for user in &recipients {
+        state.registry.send(
+            *user,
+            v1::server_envelope::Body::ConversationUpdated(v1::ConversationUpdated {
+                conversation_id: conv.to_string(),
+            }),
+        );
+    }
+    Ok(Proto(v1::Empty {}))
 }

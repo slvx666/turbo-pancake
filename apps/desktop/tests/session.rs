@@ -71,6 +71,7 @@ impl Client {
             noise_suppression: false,
             echo_cancellation: false,
             auto_gain: false,
+            voice_isolation: false,
         };
         cfg.send_loss = o.send_loss;
         cfg.transport = o.transport;
@@ -256,6 +257,8 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
             body: "before call".into(),
             reply_to_id: String::new(),
             attachment_id: String::new(),
+            sticker: String::new(),
+            ..Default::default()
         },
     ))
     .unwrap();
@@ -371,14 +374,19 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
             body: "after call".into(),
             reply_to_id: String::new(),
             attachment_id: String::new(),
+            sticker: String::new(),
+            ..Default::default()
         },
     ))
     .unwrap();
+    // The members' two texts survive the calls; call history lines come in addition.
     assert_eq!(
         rt.block_on(api.changes(&cid, 0, 100))
             .unwrap()
             .messages
-            .len(),
+            .iter()
+            .filter(|m| m.service.is_none())
+            .count(),
         2
     );
     a.quit();
@@ -406,7 +414,9 @@ fn authenticated_conversation_media_switch_reconnect_revoke_and_history() {
         rt.block_on(api.changes(&cid, 0, 100))
             .unwrap()
             .messages
-            .len(),
+            .iter()
+            .filter(|m| m.service.is_none())
+            .count(),
         2
     );
     let _ = stop.send(());

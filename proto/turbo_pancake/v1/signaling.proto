@@ -36,6 +36,9 @@ message ClientEnvelope {
     SubscribeScreen subscribe_screen = 18;
     SubscribePreviews subscribe_previews = 19;
     JoinCallMedia join_call_media = 20;
+    // 2.x phase 3.5: webcam.
+    CameraState camera = 21;
+    SubscribeCameras subscribe_cameras = 22;
   }
 }
 
@@ -79,6 +82,14 @@ message ServerEnvelope {
     ConversationCall call_participant_left = 33;
     ConversationCall call_ended = 34;
     VoiceFeedback voice_feedback = 35;
+    // A member is typing (feature "typing"); clients show it for 6 s or until the
+    // member's next message.
+    TypingChanged typing = 36;
+    // A participant's voice state changed (feature "voice_state"): muted, deafened,
+    // sharing. The whole call as with the other call events.
+    ConversationCall call_participant_updated = 37;
+    // 2.x phase 3.5: a member of the media room turned its camera on, changed or off.
+    PeerCamera peer_camera = 38;
   }
 }
 
@@ -230,6 +241,18 @@ message MessageEvent {
 message PresenceChanged {
   string user_id = 1;
   bool online = 2;
+  // 2.x phase 5 (features "statuses", "last_seen"), as `User` fields 6–9.
+  UserPresence presence = 3;
+  string status_text = 4;
+  int64 status_expires_at_ms = 5;
+  int64 last_seen_at_ms = 6;
+  // 2.x phase 3 (feature "activity"), as `User.activity`.
+  string activity = 7;
+}
+
+message TypingChanged {
+  string conversation_id = 1;
+  string user_id = 2;
 }
 
 message ConversationUpdated {
@@ -307,6 +330,12 @@ enum TrackKind {
   // The share's low-quality preview layer (S4, H.264, ~320 px / ~10 fps) on the session's
   // second video m-line; flows only to members that list the sharer in SubscribePreviews.
   TRACK_KIND_SCREEN_PREVIEW = 3;
+  // 2.x phase 3.5: the member's webcam, high layer (<= 720p30) on the session's third
+  // video m-line, and low layer (~320 px, 15 fps) on its fourth. Announced only to
+  // sessions that offered four video m-lines; RTP flows only to members that list the
+  // member in SubscribeCameras (high or low) while its camera is on.
+  TRACK_KIND_CAMERA = 4;
+  TRACK_KIND_CAMERA_LOW = 5;
 }
 
 // Server -> client (spec §11 media.track_unpublished): the member's stream ended (left
@@ -412,4 +441,43 @@ message ScreenShareState {
   uint32 bitrate_kbps = 7;
   // A preview layer exists for this share (S4).
   bool preview = 8;
+}
+
+// ---- Webcam (2.x phase 3.5, docs/FEATURES_PLAN.md 3.5) ----
+//
+// A member's camera is sent like a share with two layers, on the third and fourth video
+// m-line of its media session (offered only to servers listing the `camera` feature).
+
+// Client -> server, in the joined room with a media session: camera on / changed / off.
+// The server tells the room's members whose sessions carry cameras (PeerCamera).
+message CameraState {
+  string room_id = 1;
+  bool active = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 fps = 5;
+  // A low layer is sent on the fourth video m-line.
+  bool low = 6;
+}
+
+// Client -> server: the cameras this member shows. `high` = large tiles (at most
+// MAX_HIGH_CAMERAS get the high layer, the rest the low one), `low` = small tiles.
+// Cameras in neither list are not sent to this member at all (invisible tiles cost
+// nothing). Replaces the previous lists.
+message SubscribeCameras {
+  string room_id = 1;
+  repeated string high = 2;
+  repeated string low = 3;
+}
+
+// Server -> client: a member's camera state. Sent for every camera that is on when the
+// client's media session is accepted, then on every change.
+message PeerCamera {
+  string room_id = 1;
+  string peer_id = 2;
+  bool active = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  uint32 fps = 6;
+  bool low = 7;
 }

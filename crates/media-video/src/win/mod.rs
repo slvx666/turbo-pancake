@@ -2,11 +2,13 @@
 
 #![allow(unsafe_code)]
 
+pub mod camera;
 pub mod capture;
 mod decoder;
 mod encoder;
 mod present;
 mod share;
+pub mod sources;
 
 pub use capture::monitors;
 pub use decoder::{H264Decoder, SurfaceSink};

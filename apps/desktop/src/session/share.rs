@@ -111,7 +111,8 @@ impl Core {
             return;
         }
         let route = self.share_audio_route.clone();
-        let started = SystemAudioCapture::start(move |f| {
+        let source = self.share_audio_source;
+        let started = SystemAudioCapture::start_for(source, move |f| {
             if let Some(tx) = route.lock().unwrap().as_ref() {
                 // Full: the call thread is behind; drop like a lost packet.
                 let _ = tx.try_send(AudioOut {
@@ -124,8 +125,17 @@ impl Core {
         match started {
             Ok(c) => self.system_audio = Some(c),
             // The share goes on without sound; the UI says why (spec §5.1: no mixed
-            // capture with our own sound as a fallback).
-            Err(e) => self.snap.last_error = Some(format!("звук компьютера: {e}")),
+            // capture with our own sound as a fallback). A window's own sound that
+            // cannot be captured is said as such: the whole screen's sound is the
+            // user's choice in the picker, never switched on silently.
+            Err(e) => {
+                self.snap.last_error = Some(match source {
+                    SystemAudioSource::Process(_) => format!(
+                        "звук этого окна недоступен ({e}); можно показать его со звуком всего экрана"
+                    ),
+                    SystemAudioSource::AllExceptSelf => format!("звук компьютера: {e}"),
+                })
+            }
         }
     }
 

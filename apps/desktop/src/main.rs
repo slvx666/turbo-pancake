@@ -116,6 +116,7 @@ mod update_ui;
 
 #[derive(Default)]
 struct Args {
+    background: bool,
     simulate_audio: bool,
     snapshot: Option<String>,
     snapshot_after_ms: Option<u64>,
@@ -218,6 +219,8 @@ fn parse_args() -> Args {
                 });
             }
             "--no-activate" => out.no_activate = true,
+            // Autostart with Windows (FEATURES_PLAN 6.2): start hidden in the tray.
+            "--background" => out.background = true,
             "--window-size" => {
                 out.window_size = args.next().and_then(|v| {
                     let (w, h) = v.split_once('x')?;
@@ -377,19 +380,35 @@ fn pick(ids: &[String], index: i32) -> Option<String> {
 /// Updates the member list in place, so a slider being dragged is not rebuilt every
 /// status update; the list is replaced only when members come or go.
 fn show_members(w: &MainWindow, members: Vec<MemberView>) {
+    let model = w.get_members();
+    let old: Vec<MemberRow> = model
+        .as_any()
+        .downcast_ref::<slint::VecModel<MemberRow>>()
+        .map(|l| l.iter().collect())
+        .unwrap_or_default();
     let rows: Vec<MemberRow> = members
         .into_iter()
-        .map(|m| MemberRow {
-            initials: turbo_pancake_desktop::chat::initials(&m.name).into(),
-            avatar: turbo_pancake_desktop::chat::avatar_index(&m.peer_id),
-            peer_id: m.peer_id.into(),
-            name: m.name.into(),
-            speaking: m.speaking,
-            volume: m.volume_pct,
-            info: m.info.into(),
+        .map(|m| {
+            let ssrc = m.camera_ssrc.map_or(0, |s| s as i32);
+            // A tile keeps its camera picture while the stream stays the same (pictures
+            // arrive through `show_pictures`).
+            let kept = old
+                .iter()
+                .find(|o| o.peer_id.as_str() == m.peer_id && o.video_ssrc == ssrc && ssrc != 0);
+            MemberRow {
+                initials: turbo_pancake_desktop::chat::initials(&m.name).into(),
+                avatar: turbo_pancake_desktop::chat::avatar_index(&m.peer_id),
+                peer_id: m.peer_id.into(),
+                name: m.name.into(),
+                speaking: m.speaking,
+                volume: m.volume_pct,
+                info: m.info.into(),
+                video: kept.map(|k| k.video.clone()).unwrap_or_default(),
+                has_video: kept.is_some_and(|k| k.has_video),
+                video_ssrc: ssrc,
+            }
         })
         .collect();
-    let model = w.get_members();
     let Some(list) = model.as_any().downcast_ref::<slint::VecModel<MemberRow>>() else {
         w.set_members(slint::ModelRc::new(slint::VecModel::from(rows)));
         return;
@@ -478,7 +497,7 @@ fn share_config(
             Some(m) => c.fitted((m.width, m.height), m.refresh_hz),
             None => c,
         },
-        ShareSource::Synthetic => c,
+        ShareSource::Synthetic | ShareSource::Window(_) | ShareSource::Camera(_) => c,
     }
 }
 
@@ -489,7 +508,7 @@ fn make_opaque(window: &slint::Window) -> bool {
 }
 
 /// The native (Win32) handle of a live window.
-fn native_handle(window: &slint::Window) -> Option<isize> {
+pub(crate) fn native_handle(window: &slint::Window) -> Option<isize> {
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     window
         .with_winit_window(|w| match w.window_handle().map(|h| h.as_raw()) {
@@ -621,7 +640,13 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
             }
             if let Some(m) = weak_main.upgrade() {
                 m.set_share_window_open(false);
-                m.invoke_watch("".into());
+                m.global::<X3>().set_pip_open(false);
+                m.global::<X3>().set_pip_peer("".into());
+                // A camera shown over the other windows closes alone; the watched share
+                // ends with its window as before.
+                if PIP_PEER.with_borrow_mut(Option::take).is_none() {
+                    m.invoke_watch("".into());
+                }
             }
         };
         let close2 = close.clone();
@@ -637,6 +662,18 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
                 refresh_share(&w);
             }
         });
+        let (weak, weak_main) = (win.as_weak(), main.as_weak());
+        win.on_pip_changed(move |on| {
+            if let (Some(w), Some(m)) = (weak.upgrade(), weak_main.upgrade()) {
+                apply_pip(&m, &w, on);
+            }
+        });
+        let weak = win.as_weak();
+        win.on_start_drag(move || {
+            if let Some(w) = weak.upgrade() {
+                let _ = w.window().with_winit_window(|ww| ww.drag_window());
+            }
+        });
         if win.show().is_err() {
             return;
         }
@@ -645,7 +682,9 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
     if let Some(w) = cell.as_ref() {
         w.set_fullscreen(fullscreen);
         w.window().set_fullscreen(fullscreen);
-        w.set_share_name(main.get_watching_name());
+        if pip_peer().is_none() {
+            w.set_share_name(main.get_watching_name());
+        }
         refresh_share(w);
     }
     main.set_share_window_open(true);
@@ -658,6 +697,53 @@ fn frame_clock_needed(
     share_visible: bool,
 ) -> bool {
     (watching && (main_visible || share_visible)) || (previews && main_visible)
+}
+
+thread_local! {
+    /// Picture-in-picture of a member's camera (2.x phase 3.6): whose camera the share
+    /// window shows instead of the watched share.
+    static PIP_PEER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn pip_peer() -> Option<String> {
+    PIP_PEER.with_borrow(Clone::clone)
+}
+
+/// Picture-in-picture on / off for the share window: small, frameless, above every
+/// window, in the corner of the main window's monitor; back to a normal window.
+fn apply_pip(main: &MainWindow, win: &ShareWindow, on: bool) {
+    win.set_pip(on);
+    let (w, h) = if on { (400.0, 225.0) } else { (1280.0, 720.0) };
+    win.window().set_size(slint::LogicalSize::new(w, h));
+    if let (Some(hwnd), Some(near)) = (native_handle(win.window()), native_handle(main.window())) {
+        let scale = win.window().scale_factor();
+        let size = ((w * scale).round() as i32, (h * scale).round() as i32);
+        turbo_pancake_desktop::float_window::pip(hwnd, near, size, on);
+    }
+    main.global::<X3>().set_pip_open(on);
+    refresh_share(win);
+}
+
+/// Opens the share window in picture-in-picture: the watched share (`peer` = None) or a
+/// member's camera.
+fn open_pip(main: &MainWindow, slot: &ShareWindowSlot, peer: Option<String>) {
+    PIP_PEER.with_borrow_mut(|p| *p = peer.clone());
+    open_share_window(main, slot, false);
+    if let Some(win) = slot.borrow().as_ref() {
+        if let Some(p) = &peer {
+            let name = (0..main.get_members().row_count())
+                .filter_map(|i| main.get_members().row_data(i))
+                .find(|m: &MemberRow| m.peer_id.as_str() == p)
+                .map(|m| format!("Камера: {}", m.name))
+                .unwrap_or_else(|| "Камера".into());
+            win.set_share_name(name.into());
+            win.set_has_picture(false);
+            win.set_info("".into());
+        }
+        apply_pip(main, win, true);
+    }
+    main.global::<X3>()
+        .set_pip_peer(peer.unwrap_or_default().into());
 }
 
 struct PictureClock {
@@ -678,6 +764,7 @@ fn show_pictures(
     window: &MainWindow,
     slot: PictureSlot,
     previews: PreviewSlots,
+    cameras: PreviewSlots,
     share_window: ShareWindowSlot,
     target: std::sync::Arc<PresentTarget>,
 ) -> Rc<PictureClock> {
@@ -687,6 +774,9 @@ fn show_pictures(
         let mut surface: Option<VideoSurface> = None;
         let mut last_serial = 0;
         let mut preview_serials: std::collections::HashMap<i32, u64> = Default::default();
+        let mut camera_serials: std::collections::HashMap<i32, u64> = Default::default();
+        let mut pip_serial = 0u64;
+        let tick_cameras = cameras.clone();
         let (tick_slot, tick_previews) = (slot.clone(), previews.clone());
         let (tick_share, tick_window) = (share_window.clone(), weak.clone());
         let tick_clock = clock.clone();
@@ -696,6 +786,7 @@ fn show_pictures(
             };
             let picture = tick_slot.lock().unwrap().take();
             let sw = tick_share.borrow();
+            let camera_pip = pip_peer();
             match picture {
                 Some(p) if p.serial != last_serial => {
                     last_serial = p.serial;
@@ -703,7 +794,7 @@ fn show_pictures(
                         &p.rgba, p.width, p.height,
                     );
                     let image = slint::Image::from_rgba8(buffer);
-                    if let Some(sw) = sw.as_ref() {
+                    if let Some(sw) = sw.as_ref().filter(|_| camera_pip.is_none()) {
                         sw.set_picture(image.clone());
                         sw.set_has_picture(true);
                         sw.set_info(w.get_viewer_info());
@@ -718,9 +809,65 @@ fn show_pictures(
                 }
                 None => {}
             }
-            sync_video_surface(&w, sw.as_ref(), &mut surface, &target);
+            // Cameras: each visible tile's newest picture, our own, the one over the
+            // other windows.
+            {
+                let slots = tick_cameras.lock().unwrap();
+                let model = w.get_members();
+                if let Some(list) = model.as_any().downcast_ref::<slint::VecModel<MemberRow>>() {
+                    for i in 0..list.row_count() {
+                        let Some(mut row) = list.row_data(i) else {
+                            continue;
+                        };
+                        if row.video_ssrc == 0 {
+                            continue;
+                        }
+                        let Some(p) = slots.get(&(row.video_ssrc as u32)) else {
+                            continue;
+                        };
+                        if camera_serials.get(&row.video_ssrc) == Some(&p.serial) {
+                            continue;
+                        }
+                        camera_serials.insert(row.video_ssrc, p.serial);
+                        let image = slint::Image::from_rgba8(slint::SharedPixelBuffer::<
+                            slint::Rgba8Pixel,
+                        >::clone_from_slice(
+                            &p.rgba, p.width, p.height
+                        ));
+                        if let (Some(sw), Some(peer)) = (sw.as_ref(), camera_pip.as_deref())
+                            && row.peer_id.as_str() == peer
+                            && p.serial != pip_serial
+                        {
+                            pip_serial = p.serial;
+                            sw.set_picture(image.clone());
+                            sw.set_has_picture(true);
+                        }
+                        row.video = image;
+                        row.has_video = true;
+                        list.set_row_data(i, row);
+                    }
+                }
+                let x = w.global::<X3>();
+                if x.get_camera_on()
+                    && !x.get_camera_preview()
+                    && let Some(p) = slots.get(&turbo_pancake_desktop::session::SELF_CAMERA)
+                    && camera_serials.get(&-1) != Some(&p.serial)
+                {
+                    camera_serials.insert(-1, p.serial);
+                    x.set_camera_self(slint::Image::from_rgba8(slint::SharedPixelBuffer::<
+                        slint::Rgba8Pixel,
+                    >::clone_from_slice(
+                        &p.rgba, p.width, p.height
+                    )));
+                    x.set_has_camera_self(true);
+                }
+            }
+            // A camera over the other windows has no GPU surface (that one is the
+            // watched share's).
+            let surface_window = sw.as_ref().filter(|_| camera_pip.is_none());
+            sync_video_surface(&w, surface_window, &mut surface, &target);
             drop(sw);
-            if w.get_watching().is_empty() && w.get_share_window_open() {
+            if w.get_watching().is_empty() && camera_pip.is_none() && w.get_share_window_open() {
                 if let Some(sw) = tick_share.borrow_mut().take() {
                     let _ = sw.hide();
                 }
@@ -772,8 +919,19 @@ fn show_pictures(
                         .row_data(i)
                         .is_some_and(|r: ShareRow| r.preview_ssrc != 0)
                 });
-            let active =
-                frame_clock_needed(watching, previews, w.window().is_visible(), share_visible);
+            // Cameras: a tile receiving one, our own camera, the one over other windows.
+            let cameras = w.global::<X3>().get_camera_on()
+                || (0..w.get_members().row_count()).any(|i| {
+                    w.get_members()
+                        .row_data(i)
+                        .is_some_and(|r: MemberRow| r.video_ssrc != 0)
+                });
+            let active = frame_clock_needed(
+                watching || (cameras && share_visible),
+                previews || cameras,
+                w.window().is_visible(),
+                share_visible,
+            );
             let Some(clock) = sync_clock.upgrade() else {
                 return;
             };
@@ -806,6 +964,97 @@ thread_local! {
     static AUDIO_SETTINGS: std::cell::RefCell<Option<Rc<std::cell::RefCell<AppSettings>>>> = const { std::cell::RefCell::new(None) };
     static AUDIO_SAVE: std::cell::RefCell<Option<Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
     static AUDIO_SAVE_TIMER: std::cell::RefCell<Option<slint::Timer>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Recently sent emoji (the emoji panel's first row).
+pub(crate) fn recent_emoji() -> Vec<String> {
+    AUDIO_SETTINGS.with_borrow(|s| {
+        s.as_ref()
+            .map(|s| s.borrow().recent_emoji.clone())
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn remember_emoji(emoji: &str) {
+    audio_setting(|s| s.remember_emoji(emoji));
+}
+
+/// A copy of the profile's settings (2.x interface).
+pub(crate) fn app_settings_snapshot() -> Option<AppSettings> {
+    AUDIO_SETTINGS.with_borrow(|s| s.as_ref().map(|s| s.borrow().clone()))
+}
+
+/// Changes and saves a setting (2.x interface).
+pub(crate) fn app_setting(change: impl FnOnce(&mut AppSettings)) {
+    audio_setting(change);
+}
+
+thread_local! {
+    static ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Shows the main window for a click on a Windows notification (the user's own click
+/// lets the app take the focus; trials pass --no-activate).
+pub(crate) fn bring_to_front(w: &MainWindow) {
+    restore_main(w, ACTIVATE.with(|a| a.get()));
+}
+
+/// The settings' list of interface sounds with their switches.
+fn cue_rows(muted: &[String]) -> slint::ModelRc<CueRow> {
+    let rows: Vec<CueRow> = alerts::CUE_GROUPS
+        .iter()
+        .map(|(title, sounds)| CueRow {
+            key: sounds[0].name().into(),
+            title: (*title).into(),
+            enabled: !sounds.iter().any(|s| muted.iter().any(|m| m == s.name())),
+        })
+        .collect();
+    slint::ModelRc::new(slint::VecModel::from(rows))
+}
+
+/// (noise suppression, echo cancellation, auto gain) for the stored input profile.
+fn processing(s: &AppSettings) -> DspConfig {
+    let (ns, aec, agc) = s.input_profile.processing().unwrap_or((
+        s.noise_suppression,
+        s.echo_cancellation,
+        s.auto_gain,
+    ));
+    DspConfig {
+        noise_suppression: ns,
+        echo_cancellation: aec,
+        auto_gain: agc,
+        voice_isolation: s.input_profile.isolation(),
+    }
+}
+
+/// The main window's place on the screen now (physical px), for the next start.
+fn window_place(w: &MainWindow) -> Option<app_settings::WindowPlace> {
+    let win = w.window();
+    if win.is_minimized() || !win.is_visible() {
+        return None;
+    }
+    let (pos, size) = (win.position(), win.size());
+    Some(app_settings::WindowPlace {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        maximized: win.is_maximized(),
+    })
+}
+
+/// Screens as (x, y, width, height) physical px.
+fn screens(w: &MainWindow) -> Vec<(i32, i32, u32, u32)> {
+    w.window()
+        .with_winit_window(|ww| {
+            ww.available_monitors()
+                .map(|m| {
+                    let (p, s) = (m.position(), m.size());
+                    (p.x, p.y, s.width, s.height)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn audio_setting(change: impl FnOnce(&mut AppSettings)) {
@@ -856,9 +1105,84 @@ fn window_lifecycle(window: &MainWindow, args: &Args, loaded: AppSettings) -> Op
     window.set_close_to_tray(settings.borrow().close_to_tray);
     window.set_ui_scale_index(((settings.borrow().ui_scale - 100) / 25) as i32);
     {
-        let (settings, save) = (settings.clone(), save.clone());
+        let (settings, save, weak) = (settings.clone(), save.clone(), window.as_weak());
         window.on_ui_scale_changed(move |i| {
-            settings.borrow_mut().ui_scale = 100 + 25 * i.clamp(0, 4) as u32;
+            let percent = 100 + 25 * i.clamp(0, 4) as u32;
+            settings.borrow_mut().ui_scale = percent;
+            save();
+            // Live (FEATURES_PLAN 1.5): the window gets the new factor at once.
+            if let Some(w) = weak.upgrade() {
+                let scale_factor = ui_scale::system_scale() * percent as f32 / 100.0;
+                w.window()
+                    .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                        scale_factor,
+                    });
+            }
+        });
+    }
+    // The conversation column, the right panel (FEATURES_PLAN 2.1).
+    window.set_sidebar_width(settings.borrow().sidebar_width as f32);
+    window.set_sidebar_narrow(settings.borrow().sidebar_narrow);
+    window.set_right_panel_open(settings.borrow().right_panel);
+    {
+        let (settings, save) = (settings.clone(), save.clone());
+        window.on_sidebar_changed(move |width, narrow| {
+            {
+                let mut s = settings.borrow_mut();
+                s.sidebar_width = (width.round() as u32)
+                    .clamp(app_settings::SIDEBAR_MIN, app_settings::SIDEBAR_MAX);
+                s.sidebar_narrow = narrow;
+            }
+            save();
+        });
+    }
+    {
+        let (settings, save) = (settings.clone(), save.clone());
+        window.on_right_panel_changed(move |open| {
+            settings.borrow_mut().right_panel = open;
+            save();
+        });
+    }
+    // Interface sounds: each can be switched off and listened to.
+    alerts::with(|a| a.set_muted_cues(&settings.borrow().muted_cues));
+    window.set_cues(cue_rows(&settings.borrow().muted_cues));
+    {
+        let (settings, save, weak) = (settings.clone(), save.clone(), window.as_weak());
+        window.on_cue_toggled(move |key, on| {
+            let group = alerts::CUE_GROUPS
+                .iter()
+                .find(|(_, sounds)| sounds[0].name() == key.as_str());
+            let Some((_, sounds)) = group else { return };
+            let muted = {
+                let mut s = settings.borrow_mut();
+                s.muted_cues
+                    .retain(|m| !sounds.iter().any(|x| x.name() == m));
+                if !on {
+                    s.muted_cues
+                        .extend(sounds.iter().map(|x| x.name().to_owned()));
+                }
+                s.muted_cues.clone()
+            };
+            alerts::with(|a| a.set_muted_cues(&muted));
+            if let Some(w) = weak.upgrade() {
+                w.set_cues(cue_rows(&muted));
+            }
+            save();
+        });
+    }
+    window.on_cue_preview(|key| {
+        if let Some(sound) = turbo_pancake_desktop::sounds::Sound::ALL
+            .into_iter()
+            .find(|s| s.name() == key.as_str())
+        {
+            alerts::with(|a| a.preview(sound));
+        }
+    });
+    window.set_feed_bubbles(settings.borrow().feed_bubbles);
+    {
+        let (settings, save) = (settings.clone(), save.clone());
+        window.on_feed_bubbles_changed(move |on| {
+            settings.borrow_mut().feed_bubbles = on;
             save();
         });
     }
@@ -951,7 +1275,13 @@ fn window_lifecycle(window: &MainWindow, args: &Args, loaded: AppSettings) -> Op
         || args.trial_close_after_ms.is_some();
     window.set_tray_available(can_hide);
     let hint_tray = tray.clone();
+    let place_settings = settings.clone();
+    let place_weak = window.as_weak();
     window.window().on_close_requested(move || {
+        // Remember where the window was (FEATURES_PLAN 1.13).
+        if let Some(place) = place_weak.upgrade().and_then(|w| window_place(&w)) {
+            place_settings.borrow_mut().window = Some(place);
+        }
         if !(can_hide && settings.borrow().close_to_tray) {
             let _ = slint::quit_event_loop();
         } else if !settings.borrow().tray_hint_shown
@@ -977,6 +1307,15 @@ fn window_lifecycle(window: &MainWindow, args: &Args, loaded: AppSettings) -> Op
             slint::Timer::single_shot(Duration::ZERO, move || {
                 if let Some(w) = weak.upgrade() {
                     w.invoke_send_file(path.into());
+                }
+            });
+        }
+        // Animated stickers play only while the window can be seen.
+        if let WindowEvent::Occluded(hidden) = event {
+            let (weak, hidden) = (weak_focus.clone(), *hidden);
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                if let Some(w) = weak.upgrade() {
+                    w.set_animate(!hidden);
                 }
             });
         }
@@ -1114,8 +1453,7 @@ fn start_session(
     cfg.engine.muted = args.mute;
     cfg.engine.input = (!loaded.input_device.is_empty()).then(|| loaded.input_device.clone());
     cfg.engine.output = (!loaded.output_device.is_empty()).then(|| loaded.output_device.clone());
-    cfg.engine.dsp.noise_suppression = loaded.noise_suppression;
-    cfg.engine.dsp.echo_cancellation = loaded.echo_cancellation;
+    cfg.engine.dsp = processing(loaded);
     cfg.engine.voice_gate = args.voice_gate.or(loaded
         .voice_activation
         .then_some(loaded.vad_threshold as f32));
@@ -1129,8 +1467,12 @@ fn start_session(
     }
     window.set_share_audio(cfg.share_audio);
     window.set_muted(args.mute);
-    window.set_ns(cfg.engine.dsp.noise_suppression);
-    window.set_aec(cfg.engine.dsp.echo_cancellation);
+    window.set_ns(loaded.noise_suppression);
+    window.set_aec(loaded.echo_cancellation);
+    window.set_auto_gain(loaded.auto_gain);
+    window.set_input_profile(loaded.input_profile.index());
+    window.set_input_gain(f32::from(loaded.input_gain));
+    window.set_share_volume(f32::from(loaded.share_volume));
     window.set_voice_activation(cfg.engine.voice_gate.is_some());
     window.set_vad_threshold(loaded.vad_threshold as f32);
     if let Some(g) = args.voice_gate {
@@ -1175,7 +1517,44 @@ fn start_session(
         let link = view::call_link(s);
         let (room, error) = (s.room.clone(), s.last_error.clone());
         let has_room = room.is_some();
+        // 2.x phase 3: push-to-talk light, voice state, the connection test's numbers.
+        let echo_peer = s.engine.as_ref().and_then(|e| e.peers.first());
+        let x3 = messenger_ui::x3::MediaView {
+            room: room.clone(),
+            rtt_ms: s
+                .call
+                .as_ref()
+                .and_then(|c| c.rtt_ms)
+                .or(s.signaling_rtt_ms),
+            loss: match (
+                echo_peer.map(|p| p.stats.repaired_ratio() as f32),
+                s.call.as_ref().and_then(|c| c.egress_loss),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
+            jitter_ms: echo_peer.map(|p| f64::from(p.stats.jitter.target_delay_ms)),
+            mic_peak: s.engine.as_ref().map_or(0.0, |e| e.mic_peak),
+            echo_heard: echo_peer.is_some_and(|p| p.stats.speaking),
+            ptt: s.ptt,
+            error: s.last_error.clone(),
+        };
+        // 2.x phase 3.5: our camera runs; whose cameras are on (their tiles decide what
+        // is received).
+        let camera_running = s.camera.is_some();
+        let with_camera: Vec<String> = s.cameras.iter().map(|c| c.peer_id.clone()).collect();
+        let member_count = s.members.len();
         let _ = weak.upgrade_in_event_loop(move |w| {
+            messenger_ui::x3::media_update(&w, x3);
+            messenger_ui::x35::media_update(&w, camera_running);
+            let pip = w.global::<X3>().get_pip_peer();
+            messenger_ui::x35::sync_view(messenger_ui::x35::camera_view(
+                w.get_voice_selected() && w.window().is_visible(),
+                !w.get_watching().is_empty(),
+                &with_camera,
+                member_count,
+                (!pip.is_empty()).then_some(pip.as_str()),
+            ));
             messenger_ui::media_state(&w, room, error);
             connection_ui::call(&w, link);
             // Signed in, the sidebar shows the messenger connection instead.
@@ -1185,6 +1564,7 @@ fn start_session(
             w.set_in_room(v.in_room);
             w.set_call_phase(v.phase as i32);
             w.set_call_title(v.title.into());
+            w.set_call_quality(v.quality.into());
             w.set_call_detail(if w.get_signed_in() && !has_room {
                 "Начните звонок из личного или группового диалога".into()
             } else {
@@ -1257,16 +1637,90 @@ fn start_session(
     window.on_mute_changed(move |m| {
         tx.send(Command::SetMuted(m));
     });
-    let tx = session.sender();
+    // The custom input profile's switches (the presets set all three at once).
+    let (tx, weak) = (session.sender(), window.as_weak());
     window.on_dsp_changed(move |ns, aec| {
+        let agc = weak.upgrade().is_some_and(|w| w.get_auto_gain());
         tx.send(Command::SetDsp(DspConfig {
             noise_suppression: ns,
             echo_cancellation: aec,
-            auto_gain: false,
+            auto_gain: agc,
+            voice_isolation: false,
         }));
         audio_setting(move |s| {
             s.noise_suppression = ns;
             s.echo_cancellation = aec;
+        });
+    });
+    let (tx, weak) = (session.sender(), window.as_weak());
+    window.on_auto_gain_changed(move |agc| {
+        let Some(w) = weak.upgrade() else { return };
+        tx.send(Command::SetDsp(DspConfig {
+            noise_suppression: w.get_ns(),
+            echo_cancellation: w.get_aec(),
+            auto_gain: agc,
+            voice_isolation: false,
+        }));
+        audio_setting(move |s| s.auto_gain = agc);
+    });
+    let tx = session.sender();
+    window.on_input_profile_changed(move |i| {
+        let profile = app_settings::InputProfile::from_index(i);
+        audio_setting(|s| s.input_profile = profile);
+        AUDIO_SETTINGS.with_borrow(|s| {
+            if let Some(s) = s {
+                tx.send(Command::SetDsp(processing(&s.borrow())));
+            }
+        });
+    });
+    let tx = session.sender();
+    window.on_input_gain_changed(move |v| {
+        let v = v.clamp(0.0, 200.0);
+        tx.send(Command::SetInputGain(v / 100.0));
+        audio_setting(move |s| s.input_gain = v.round() as u8);
+    });
+    let tx = session.sender();
+    window.on_mic_test_changed(move |on| {
+        tx.send(Command::MicTest(on));
+    });
+    let tx = session.sender();
+    window.on_share_volume_changed(move |v| {
+        let v = v.clamp(0.0, 200.0);
+        tx.send(Command::SetShareVolume(v / 100.0));
+        audio_setting(move |s| s.share_volume = v.round() as u8);
+    });
+    // "Сбросить настройки голоса": default devices, volumes, profile, always sending.
+    let (tx, weak) = (session.sender(), window.as_weak());
+    window.on_reset_voice(move || {
+        let Some(w) = weak.upgrade() else { return };
+        let d = AppSettings::default();
+        tx.send(Command::SetInput(None));
+        tx.send(Command::SetOutput(None));
+        tx.send(Command::SetInputGain(1.0));
+        tx.send(Command::SetRemoteVolume(1.0));
+        tx.send(Command::SetVoiceGate(None));
+        tx.send(Command::SetDsp(processing(&d)));
+        w.set_input_index(0);
+        w.set_output_index(0);
+        w.set_input_gain(100.0);
+        w.set_remote_volume(100.0);
+        w.set_voice_activation(false);
+        w.set_vad_threshold(d.vad_threshold as f32);
+        w.set_input_profile(d.input_profile.index());
+        w.set_ns(d.noise_suppression);
+        w.set_aec(d.echo_cancellation);
+        w.set_auto_gain(d.auto_gain);
+        audio_setting(move |s| {
+            s.input_device.clear();
+            s.output_device.clear();
+            s.input_gain = d.input_gain;
+            s.remote_volume = d.remote_volume;
+            s.voice_activation = d.voice_activation;
+            s.vad_threshold = d.vad_threshold;
+            s.input_profile = d.input_profile;
+            s.noise_suppression = d.noise_suppression;
+            s.echo_cancellation = d.echo_cancellation;
+            s.auto_gain = d.auto_gain;
         });
     });
     let (tx, map) = (session.sender(), ids.clone());
@@ -1406,6 +1860,10 @@ fn start_session(
         .clamp(0.0, 200.0);
     window.set_remote_volume(volume);
     session.send(Command::SetRemoteVolume(volume / 100.0));
+    session.send(Command::SetInputGain(f32::from(loaded.input_gain) / 100.0));
+    session.send(Command::SetShareVolume(
+        f32::from(loaded.share_volume) / 100.0,
+    ));
     if let Some(room) = &args.room {
         window.set_room_text(room.as_str().into());
         session.send(Command::Join(room.clone()));
@@ -1472,20 +1930,43 @@ fn main() -> Result<(), slint::PlatformError> {
             .backend_name("winit".into())
             .renderer_name("software".into());
     }
+    let settings = app_settings::path(&args.chat.profile)
+        .as_deref()
+        .map(AppSettings::load)
+        .unwrap_or_default();
     {
-        // Always opaque (see `opaque.rs`); position and activation only for trials.
+        // Always opaque (see `opaque.rs`); position and activation for trials; the main
+        // window reopens where it was (FEATURES_PLAN 1.13); the incoming call card never
+        // takes the focus and stays off the taskbar.
         let pos = args.window_pos;
         let no_activate = args.no_activate;
+        let place = settings
+            .window
+            .filter(|_| args.window_pos.is_none() && args.window_size.is_none());
         selector = selector.with_winit_window_attributes_hook(move |attrs| {
+            use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
             let attrs = attrs.with_transparent(false);
-            let attrs = if no_activate {
+            let card = attrs.title.contains("входящий звонок");
+            let main_window = !attrs.title.contains('—');
+            let attrs = if no_activate || card {
                 attrs.with_active(false)
             } else {
                 attrs
             };
-            match pos {
-                Some((x, y)) => attrs.with_position(PhysicalPosition::new(x, y)),
-                None => attrs,
+            let attrs = if card {
+                attrs.with_skip_taskbar(true)
+            } else {
+                attrs
+            };
+            match (pos, place) {
+                (Some((x, y)), _) if !card => attrs.with_position(PhysicalPosition::new(x, y)),
+                (None, Some(p)) if main_window => attrs
+                    .with_position(PhysicalPosition::new(p.x, p.y))
+                    .with_inner_size(slint::winit_030::winit::dpi::PhysicalSize::new(
+                        p.width, p.height,
+                    ))
+                    .with_maximized(p.maximized),
+                _ => attrs,
             }
         });
     }
@@ -1498,10 +1979,9 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     selector.select()?;
-    let settings = app_settings::path(&args.chat.profile)
-        .as_deref()
-        .map(AppSettings::load)
-        .unwrap_or_default();
+    let restore_place = settings
+        .window
+        .filter(|_| args.window_pos.is_none() && args.window_size.is_none());
     // Before the first window and before any thread (environment write).
     let scale = ui_scale::apply(settings.ui_scale);
     // Sounds and notifications (ADR 0021); silent in trials (`--no-activate`).
@@ -1579,6 +2059,7 @@ fn main() -> Result<(), slint::PlatformError> {
             &window,
             s.picture(),
             s.previews(),
+            s.cameras(),
             share_window.clone(),
             s.present_target(),
         );
@@ -1591,6 +2072,29 @@ fn main() -> Result<(), slint::PlatformError> {
         window.on_open_share_window(move |fullscreen| {
             if let Some(w) = weak.upgrade() {
                 open_share_window(&w, &slot, fullscreen);
+            }
+        });
+        // Picture-in-picture (FEATURES_PLAN 3.6).
+        let x = window.global::<X3>();
+        let (weak, slot) = (window.as_weak(), share_window.clone());
+        x.on_pip_share(move || {
+            if let Some(w) = weak.upgrade() {
+                open_pip(&w, &slot, None);
+            }
+        });
+        let (weak, slot) = (window.as_weak(), share_window.clone());
+        x.on_pip_camera(move |peer| {
+            if let Some(w) = weak.upgrade() {
+                open_pip(&w, &slot, Some(peer.to_string()));
+            }
+        });
+        let (weak, slot) = (window.as_weak(), share_window.clone());
+        x.on_pip_close(move || {
+            if let Some(w) = weak.upgrade()
+                && let Some(win) = slot.borrow().as_ref()
+            {
+                win.invoke_close_window();
+                let _ = w;
             }
         });
     }
@@ -1680,8 +2184,33 @@ fn main() -> Result<(), slint::PlatformError> {
             },
         );
     }
-    // Runs on while the window is hidden to the tray; ends by an explicit exit.
-    window.show()?;
+    ACTIVATE.with(|a| a.set(!args.no_activate));
+    // Runs on while the window is hidden to the tray; ends by an explicit exit. Started
+    // with Windows (`--background`) it stays in the tray until opened.
+    let hidden = args.background && tray.as_ref().is_some_and(|t| t.icon_shown());
+    if !hidden {
+        window.show()?;
+    }
+    // A stored place on a monitor that is gone, or none: 1280×800 in the middle of the
+    // screen the window opened on (FEATURES_PLAN 1.13).
+    if args.window_pos.is_none() && args.window_size.is_none() {
+        let usable = restore_place.is_some_and(|p| p.usable(&screens(&window)));
+        if !usable {
+            window.window().with_winit_window(|ww| {
+                if let Some(m) = ww.current_monitor() {
+                    let (mp, ms, f) = (m.position(), m.size(), m.scale_factor());
+                    let (w, h) = ((1280.0 * f) as u32, (800.0 * f) as u32);
+                    let (w, h) = (w.min(ms.width), h.min(ms.height));
+                    let _ = ww
+                        .request_inner_size(slint::winit_030::winit::dpi::PhysicalSize::new(w, h));
+                    ww.set_outer_position(PhysicalPosition::new(
+                        mp.x + (ms.width as i32 - w as i32) / 2,
+                        mp.y + (ms.height as i32 - h as i32) / 2,
+                    ));
+                }
+            });
+        }
+    }
     {
         // The native window exists once the loop runs.
         let weak = window.as_weak();
@@ -1692,6 +2221,9 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     slint::run_event_loop_until_quit()?;
+    if let Some(place) = window_place(&window) {
+        audio_setting(|s| s.window = Some(place));
+    }
     AUDIO_SAVE.with_borrow(|save| {
         if let Some(save) = save {
             save();

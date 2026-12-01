@@ -119,6 +119,7 @@ mod tests {
             username: "alice".into(),
             display_name: "Алиса".into(),
             online: false,
+            ..Default::default()
         };
         save(&t, "secret-token", &user).unwrap();
         let (token, back) = load(&t).unwrap();

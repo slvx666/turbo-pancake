@@ -10,3 +10,5 @@
 /.local/
 /t/
 assets/icon/preview.png
+# Sticker pack: embedded into local builds only, never published (third-party images).
+/assets/stickers/

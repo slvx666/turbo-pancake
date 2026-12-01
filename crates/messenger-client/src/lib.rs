@@ -9,7 +9,12 @@
 pub mod api;
 pub mod cache;
 pub mod engine;
+pub mod lines;
 pub mod service;
 
-pub use engine::{Changes, ConversationView, Engine, MessageState, MessageView, ReplyView};
+pub use api::{SearchQuery, ServerInfo};
+pub use engine::{
+    Changes, ConversationView, Engine, MessageState, MessageView, PinView, ReactionView, ReplyView,
+    SearchHit,
+};
 pub use service::{Command, IncomingMessage, Service, ServiceConfig, Status, Update};

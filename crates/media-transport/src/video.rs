@@ -39,8 +39,11 @@ pub struct VideoIn {
     pub marker: bool,
     pub payload: Vec<u8>,
     pub arrival: Instant,
-    /// Arrived on the preview m-line (another member's low layer).
+    /// Arrived on the preview m-line (another member's low layer); for a camera, its
+    /// low layer.
     pub preview: bool,
+    /// A camera stream (2.x phase 3.5), not a screen share.
+    pub camera: bool,
 }
 
 /// Splits access units into RTP payloads; the last one of a frame carries the marker.
@@ -367,6 +370,7 @@ mod tests {
                     payload,
                     arrival: t0,
                     preview: false,
+                    camera: false,
                 });
                 seq += 1;
             }

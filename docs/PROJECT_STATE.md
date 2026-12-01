@@ -7,7 +7,476 @@ Current stage: **S9 — macOS + Linux port: NOT_STARTED** (after S8; needs the o
 Stage status: S0 = DONE; **S1 = DONE (Windows)** (2026-11-02; owner-assisted pending: measured two-home trial log, by-ear AEC check); **S2 = DONE** (2026-11-03); **S3 = DONE (Windows)** (2026-11-04; owner-assisted pending: camera screen-to-screen latency, two machines, GUI switch between two physical monitors); **S4 = DONE (Windows)** (2026-11-04; owner-assisted pending: RTX 4070 Super numbers, 1440p120 capture on a 1440p ≥ 120 Hz monitor, camera latency, target-server load); **S5 = DONE (Windows)** (2026-11-04; owner-assisted pending: two separate machines, target server); S6 = DONE (Windows); **S7 = DONE (Windows)** (2026-11-06; owner-assisted pending: keyboard focus order, real tray/message-box clicks, Authenticode, release update key, true cold start, 120 Hz display, real network loss); **S8 = DONE (Windows)** (2026-11-09; target server PASS incl. reboot; owner-assisted pending: real uplink with remote clients, Authenticode, release update key); S9 (macOS + Linux port) = NOT_STARTED, after S8
 Last verified upstream commit: 58021ec (CI [41854775355](https://github.com/slvx666/turbo-pancake/actions/runs/41854775355): success; checked 2026-11-05). Local Windows baseline on branch `codex/windows-environment`: fmt/clippy PASS; 141 tests PASS, 0 failed (details below). Earlier: 25c6523, CI 41826651545 Windows green; dbfc33a, CI 41831401852 audit green with issue 41 exception; 48b5fc2, CI 41744388558 on 3 OS
 Platform matrix: Windows = PASS (S6 local automated/native acceptance; no remote S6 CI run). macOS / Linux = deferred to S9 (ADR 0012); CI runs Windows only since 2026-11-04 (last macOS/Linux green: CI 41744388558)
-Last session: 2026-11-29 (final verification of 1.0.0: regression 13/13 PASS, profile 33 MiB idle; release built for the owner server); before: 2026-11-28 (minimalist 1.0.0 implementation, attachments/history; final acceptance, performance and release in progress); before: 2026-11-20, second part (call and chat made obvious at a glance: labelled call controls, call stage line, mute / share strips); before: 2026-11-20 (product polish: redesign, notifications and sounds, ADR 0021); before: 2026-11-16 (owner-server release 0.1.4 built; server redeployed with it); before: 2026-11-15, second part (the open items of the audit: repair window, listeners' loss feedback, stereo share audio, pitch-period delay correction, GPU presentation in the share window, SFU worker process, session module split; ADR 0019, 0020); before: 2026-11-15 (owner-requested audit and fixes: opaque windows, audio-class scheduling, adaptive voice resilience, delay correction without cuts, share restart; ADR 0018); before: 2026-11-09 (S8 on the target server: 3 Linux defects found and fixed, all steps PASS, reboot PASS); before: 2026-11-09 (S8 step 7: release build with checksums, server procedures, ADMIN.md; S8 DONE (Windows)); before: 2026-11-09 (S8 steps 2–6: groups of 100 under load; media load with accounts; hardening; backup/restore; regression suite); before: 2026-11-06 (S8 plan; S8 step 1: messenger sessions/presence load tool); before: 2026-11-06 (S7 step 7: profiles, renderer decision, Windows E2E; S7 DONE (Windows)); before: 2026-11-06 (S7 steps 4–6: reconnect banner; signed updates; per-user installer); before: 2026-11-05 (S7 steps 1–3)
+Last session: 2026-12-01 (phase 3 finished; webcam 1:1 and in groups, picture-in-picture, RNNoise «Изоляция голоса»; final 2.x acceptance: regression 13/13, idle 37.7 MiB, camera load, version 2.0.0, public release v2.0.0 and personal installer); before: 2026-11-30, later (2.x full interface of phases 2, 4, 5 and phase 6: Friends page, search, viewer, voice messages, albums, avatars, statuses, toasts with actions, autostart, quiet hours, export; budget PASS); before: 2026-11-30 (2.x phases 2, 4, 5: migration 0005, server with a test per function, client core with offline search, minimal interface, performance budget PASS); before: 2026-11-29, night (phase 1 UI to the approved mockup, performance gate, server package for friends); before: 2026-11-29, evening (full-window settings, approved mockup, embedded stickers); before: 2026-11-29, later (2.x phase 1 foundation: service lines, leave/clear, features, bubble feed, Discord-like sidebar; branch feat/phase1-foundation); before: 2026-11-29 (final verification of 1.0.0: regression 13/13 PASS, profile 33 MiB idle; release built for the owner server); before: 2026-11-28 (minimalist 1.0.0 implementation, attachments/history; final acceptance, performance and release in progress); before: 2026-11-20, second part (call and chat made obvious at a glance: labelled call controls, call stage line, mute / share strips); before: 2026-11-20 (product polish: redesign, notifications and sounds, ADR 0021); before: 2026-11-16 (owner-server release 0.1.4 built; server redeployed with it); before: 2026-11-15, second part (the open items of the audit: repair window, listeners' loss feedback, stereo share audio, pitch-period delay correction, GPU presentation in the share window, SFU worker process, session module split; ADR 0019, 0020); before: 2026-11-15 (owner-requested audit and fixes: opaque windows, audio-class scheduling, adaptive voice resilience, delay correction without cuts, share restart; ADR 0018); before: 2026-11-09 (S8 on the target server: 3 Linux defects found and fixed, all steps PASS, reboot PASS); before: 2026-11-09 (S8 step 7: release build with checksums, server procedures, ADMIN.md; S8 DONE (Windows)); before: 2026-11-09 (S8 steps 2–6: groups of 100 under load; media load with accounts; hardening; backup/restore; regression suite); before: 2026-11-06 (S8 plan; S8 step 1: messenger sessions/presence load tool); before: 2026-11-06 (S7 step 7: profiles, renderer decision, Windows E2E; S7 DONE (Windows)); before: 2026-11-06 (S7 steps 4–6: reconnect banner; signed updates; per-user installer); before: 2026-11-05 (S7 steps 1–3)
+
+## Session log 2026-12-01 — phase 3 finished; webcam (3.5), picture-in-picture (3.6), RNNoise (3.9); final 2.x acceptance (owner request)
+
+Branch `feat/phase1-foundation` (PR #3).
+
+### Phase 3 (commit 974eabd of the previous session): what was missing
+
+That session ended before its own last steps: CI failed on `cargo fmt` only (one test
+file; fixed in f8d1ed1, CI then green incl. the desktop binary), `PROJECT_STATE.md` had no
+phase 3 entry and the performance budget was not measured (done below). Phase 3 as
+implemented there (server migration 0006, ADR 0022): group voice as a voice channel (no
+ringing, «Голосовой чат» history line, participants with mute / deafen / sharing state in
+the snapshot and event 37); push-to-talk on a low-level keyboard / mouse hook installed
+only while PTT is on (release delay by thread timer, no polling); global hotkeys through
+`RegisterHotKey`; window / game share (WGC) with live picker thumbnails and only that
+application's sound (process loopback include mode; honest «звук недоступен» + the whole
+computer's sound as the user's choice); connection test (SFU echo room, 1.5 s); an
+incoming call during a call; «Сейчас играет» (off by default).
+
+### Webcam (FEATURES_PLAN 3.5, ADR 0023)
+
+* **Capture** (`media-video/src/win/camera.rs`): Media Foundation source reader on the
+  share pipeline's D3D11 device (`MF_SOURCE_READER_D3D_MANAGER`, advanced video
+  processing, hardware transforms), asked for NV12 in the native mode closest to
+  720p30 (fluent rate first, then size, then the cheapest format); a reader thread copies
+  each D3D11 sample on the GPU into the pipeline's NV12 texture (system-memory samples:
+  one upload). `ShareSource::Camera(i)`: the share pipeline scales on the GPU (video
+  processor now takes NV12 input as studio-range YCbCr) and encodes with the OS H.264
+  encoder — high layer ≤ 1280×720 at the camera's rate (≤ 30) ≈ 1.5 Mbit/s, low layer
+  320 px / 15 fps / 150 kbit/s. `CameraPreview`: live small picture for the settings.
+* **Transport**: two more H.264 m-lines (camera high / low), offered only to a server
+  with the `camera` feature (an older SFU would take extra video m-lines for its preview
+  line). Per-layer keyframe requests (`CallEvent::CameraKeyframeRequested`).
+* **SFU**: track kinds `Camera` / `CameraLow` (announced only between sessions that both
+  carry cameras), `Sfu::camera` (on / off, told to the room), `Sfu::cameras(high, low)`
+  per viewer: only listed cameras are forwarded (invisible tiles cost nothing), at most
+  `MAX_HIGH_CAMERAS` = 4 high per viewer, keyframe requests coalesced per layer; worker
+  process protocol and statistics (`camera_in/out`, `camera_*_subscriptions`).
+* **Protocol** (additions only, `phase_3_5_camera_fields_are_additive_and_pinned`):
+  `CameraState` (client 21), `SubscribeCameras` (client 22), `PeerCamera` (server 38),
+  `TRACK_KIND_CAMERA(4)/_LOW(5)`, `CallParticipant.camera` (7), `CallVoiceState.camera`
+  (5); feature `camera`. No migration.
+* **Client**: session `camera.rs` (own camera, others' cameras decoded only for visible
+  tiles on the preview decoder thread, own tile = own low layer decoded locally so the
+  device opens once); UI: «Камера» in the call bar and the voice panel, video in member
+  tiles (cover), camera choice + «Проверить камеру» live preview in «Голос и видео»
+  (remembered by device id), visible-tiles policy (`x35::camera_view`: nothing while the
+  call screen is hidden, large up to 4 people, small for more or under a watched share,
+  large for the camera over other windows), camera flag in the voice state.
+
+### Picture-in-picture (3.6)
+
+The share window (ADR 0019) in a small frameless topmost mode (400×225 in the corner of
+the main window's monitor, draggable by its picture, double click = normal window):
+«Поверх окон» on the watched share (GPU path as before) and «Камера — картинка в
+картинке» in a member's menu (CPU pictures of that camera, its stream kept high).
+
+### RNNoise for «Изоляция голоса» (3.9)
+
+`tools/rnnoise-eval`: 0.43 % of one core (frame p99 66.5 µs), noise in pauses −8.7 dB,
+speech −0.3 dB → PASS (≤ 2 %), `benchmarks/results/rnnoise-windows-2026-12-01.md`. Enabled
+in the «Изоляция голоса» profile after APM (`DspConfig::voice_isolation`, `nnnoiseless`).
+
+### Checks
+
+**Local (Windows):** `cargo fmt --check` PASS; workspace Clippy `-D warnings` PASS (`-j 1`:
+this machine has little commit memory, the page file sits on an almost full system drive;
+builds use TEMP on the build drive). Full workspace tests on real PostgreSQL
+(`cargo test --workspace --no-fail-fast -j 1`, minus the two tests that play sound on the
+speakers): **376 PASS, 0 FAIL** in 68 test binaries. New tests: media-video camera
+(mode choice ×3, NV12 → GPU converter colours on a real adapter, camera share / preview —
+skip without a camera), SFU `camera` (layers per viewer, invisible tile gets nothing, older
+session hears nothing, keyframe per layer, cap of 4 high), protocol contract
+`phase_3_5_camera_fields_are_additive_and_pinned`, server phase 3 voice state with the
+camera flag, client sync with the camera flag, `x35::camera_view` policy ×3, RNNoise
+effect in the DSP path. **CI:** the phase 3 commit after the rustfmt fix was green
+(run 46669342542, incl. the desktop binary); the camera commit failed once on the NV12 test
+on CI's WARP adapter (no D3D11 video device → now skipped there) and once on a Clippy
+lint in that test (fixed); see "Exact next task" for the last run.
+Offscreen snapshots (new): `call-cameras` (dark/light), `settings-voice-camera`
+(dark/light), `pip-window` — reviewed.
+
+### Final 2.x acceptance (FEATURES_PLAN part 6)
+
+| Item (FEATURES_PLAN part 6) | Result | Evidence |
+|---|---|---|
+| CI green, tests per server function on PostgreSQL, snapshots | PASS (local 376/0; CI: see next task) | above |
+| `regression.ps1` build + load + native | **PASS 13/13** | `benchmarks/results/regression-windows-2026-12-01-2x-final.md` |
+| Idle ≤ 50 MiB, idle CPU 0 %, window < 1 s | **PASS**: WS p50 37.7 MiB, private 10.7 MiB, CPU 0 %, first frame 68–81 ms | `s7-profile-windows-2026-12-01-2x-final.md` |
+| Feed of 1000 messages without stutter | **PASS**: frame p50 4.67 / p95 5.46 / max 9.38 ms, 0 over 16.7 ms | `ui_snapshot --scroll-bench` |
+| Server load not worse than 1.0.0 | **PASS**: messenger 100 users, group of 100, SFU 10 members with accounts (0.999 / 0.998), screen publishers / grid / fanout with budget, login burst — the same verdicts as 1.0.0 (screen grid 10: server 8 % of a core) | regression load items |
+| Load with cameras before merge | **PASS**: 4 members large: 12 streams, delivered 0.994 / voice 1.0, server 5.6 % of a core, ≈ 20 Mbit/s; 10 members small: 90 streams, 0.993 / voice 1.0, 8.7 %, ≈ 21 Mbit/s; unasked layer 0 | `sfu-camera-cameras-{4,10}-*.json` |
+| Share / call without FPS loss | share pipeline unchanged except the camera source; regression native call PASS; real 1440p120 on hardware: owner-assisted (as in S4) | — |
+| Native check on an invisible desktop (chat, call, reconnect) | **PASS** (tray, instance, layout, S6 chat+call, reconnect) | regression native items |
+| RNNoise ≤ 2 % of a core | **PASS** 0.43 % | `rnnoise-windows-2026-12-01.md` |
+| Personal installer (server address inside, local stickers) | **built** 2.0.0 (32e1523): 19.7 MiB, default server + private CA built in, embedded stickers; local only (not committed, not published) | local release folder on the build drive |
+| Public GitHub release without address, CA, stickers | **published** [v2.0.0](https://github.com/slvx666/turbo-pancake/releases/tag/v2.0.0): installer 18.5 MiB, server package, SHA256SUMS; checked: no address, no CA, no stickers in the client, no `assets/stickers` in `src.tar.gz` | `benchmarks/results/release-2.0.0-public.md` |
+| Server update package with all migrations + friend guide | in both releases (`server/`, migrations 0001–0006, guide §10) | release.json |
+
+### Owner-assisted (two machines, real devices, real games)
+
+* Webcam with a real camera (the dev machine has none): capture, the settings preview,
+  the picture at a friend's, 1:1 and in a group of 3–5; camera latency.
+* Two real machines: voice + camera + window share together; picture-in-picture over a
+  game (borderless topmost; exclusive fullscreen may hide it).
+* Games with anti-cheat: push-to-talk hook, hotkeys, window share and its own sound
+  (some games play sound from another process: honest «звук недоступен» expected).
+* «Изоляция голоса» by ear with real keyboard / fan noise (RNNoise).
+* Friend's server update to 2.0.0 by `SERVER_FRIEND_GUIDE.md` §10 (`features` lists
+  `camera`), then a camera call through it; real uplink budget for cameras.
+* Older items stay: Authenticode, update release key, toasts with actions on a real
+  desktop, voice messages on real devices.
+
+## Session log 2026-11-30, later — 2.x full interface of phases 2, 4, 5 and phase 6 (owner request)
+
+Branch `feat/phase1-foundation` (PR #3). Interface to the owner's mockup on top of the
+existing client core; **no protocol, server or migration change** (one client-side
+service command added: `ExportHistory` → `Update::Export`, reads the cache, works
+offline). Old servers: every new control is hidden or explained by the server's
+`features` (new `X2.can-*` flags).
+
+* **Slint:** new `ui/x2.slint` — one global `X2` (state and callbacks of the new
+  functions, no pass-through of properties) and the new screens: Friends page (tabs
+  «В сети / Все / Добавить друга», «Сейчас в голосе» with «Войти», missed calls with
+  «Перезвонить»), forward dialog (one or several chats incl. «Избранное»), photo viewer
+  (one decoded picture, ← →, zoom by wheel / ± and drag, save / copy / forward / show in
+  chat), avatar crop (drag the circle, size slider), profile card, pins list, search in
+  the chat (Enter, ↑ ↓, «1 из N», `@имя` = from whom) and in every chat (kind and period
+  filters, offline marker, more pages), @ suggestions, multi-select bar, voice recording
+  bar, status menu, mute choices. Feed (`feed.slint`): quick reactions beside the bubble
+  on hover (colour pictures) + «+» for any emoji, «who reacted» on chip hover, context
+  menu «Реакции ›», «Переслать», «Закрепить», «Выбрать», «Удалить у меня», «✓✓
+  Прочитали: …»; Shift+click selects (range), a click toggles while selecting;
+  formatted text through Slint's `StyledText` (markup built in Rust), mentions
+  highlighted (own in bold accent), links clickable, `||spoiler||` hidden until clicked;
+  voice player (play/pause, waveform with progress and seek, 1× / 1.5× / 2×, autoplay of
+  the next voice message); albums (two columns, blurred tiny preview until the server
+  thumbnail arrives); link preview cards; avatars everywhere (Avatar takes a picture,
+  cut round in Rust; DND dot). Header: 📌 pins, 🔍 search, click on avatar/name = profile
+  card (direct) or members (group); «печатает…» in the header too. Sidebar: «Друзья»
+  (missed-call badge) and «Избранное» rows, «Искать «…» в сообщениях», right-click on a
+  chat (read, «Без звука» submenu, pin, profile, clear / delete / leave with
+  confirmation), user panel: picture, status line, status menu (В сети / Не беспокоить
+  / Невидимка + text with expiry 1 ч / 4 ч / сегодня). Right panel: media / files /
+  links from the server lists (`LoadMedia`), «Без звука ›» menu, «О себе», group
+  avatar change. Settings: new «Профиль» (avatar, «О себе», status), «был(а) в сети»
+  privacy, quiet hours (Уведомления), «Запускать вместе с Windows» (Расширенные).
+* **Rust (desktop):** `messenger_ui/x2.rs` (all callbacks and models; heavy work off the
+  UI thread), `rich.rs` (formatting → StyledText markup, everything else escaped;
+  mention at cursor; Ctrl+B / Ctrl+I wrapping), `pictures.rs` (round avatars, crop,
+  photo compression to ≤ 2560 px JPEG when it helps, bounded decoding), `export.rs`
+  (TXT / self-contained HTML, escaped, CSP `default-src 'none'`), `quiet.rs` (quiet
+  hours across midnight), `autostart.rs` (HKCU Run value with `--background`: starts in
+  the tray), `toast.rs` (WinRT toasts with reply / «Прочитано» and «Принять» /
+  «Отклонить», own AUMID under HKCU, tray balloon fallback). Alerts: `set_quiet`
+  («Не беспокоить» status or schedule silences messages and the ringtone; the card still
+  shows a call); muted chats stay quiet except mentions of the user or everyone;
+  notification text without formatting marks. Settings keys `quiet_hours`, `quiet_from`,
+  `quiet_to`, `compress_photos`, `voice_speed`.
+* **media-audio:** `voice_note.rs` — recording into Ogg Opus 24 kbit/s (own RFC 7845
+  writer with page CRC), reader that stops at a damaged page, waveform ≤ 100 bars,
+  playback with WSOLA time stretching (pitch kept at 1.5× / 2×).
+
+**Checks (local, Windows):** `cargo fmt --check` PASS; workspace Clippy `-D warnings` PASS.
+Full workspace test run on real PostgreSQL (`cargo test --workspace --no-fail-fast -j 4`
+through `apm-env.ps1`; `-j 4` because the default parallelism ran out of memory
+compiling the larger generated UI): 340 PASS, 3 FAIL under the load of the whole run —
+`hardening::pool_exhaustion…` (known, see the previous log), `signaling::media_runs_in_a_
+worker_process` (server, untouched) and `sync::phase2…`; re-runs alone: hardening 7/7,
+signaling 16/16, `sync` 13/13 twice in a row (one other `sync` test timed out once on
+the first re-run, then passed — waits on time). New tests: `rich` (markup parses in
+StyledText, escaping, spoilers, code blocks, mentions, links, mention at cursor,
+Ctrl+B wrapping), `voice_note` (Ogg round trip with CRC and damage, Opus through the
+container, waveform, WSOLA keeps 440 Hz at 1.5× / 2×), `pictures` (round corners, crop,
+compression only when it helps), `export` (escaping, no remote resources, file names),
+`quiet` (hours across midnight), `toast` (XML escaping, actions, activation parsing),
+`autostart` (command line), alerts `do_not_disturb_silences_messages_and_the_ringtone`,
+settings round trip with the new keys, client `sync` phase 2 with `ExportHistory`.
+Offscreen snapshots (`ui_snapshot`, dark and light, plus the 760 px window for friends
+and the feed): new scenes friends, feed-2x (hover: quick reactions), multi-select,
+mention-popup, forward-dialog, photo-viewer, avatar-crop, profile-card, search-all,
+search-chat, voice-recording, pins, status-menu, settings-profile, settings-advanced —
+reviewed against the mockup; found and fixed: overlays placed in the share window
+instead of the main window, check circles of own messages in the middle, "▸" not in the
+font, monochrome emoji in reactions (now colour pictures).
+**Performance budget (FEATURES_PLAN part 6): PASS** — 1000-message feed
+(`ui_snapshot --scroll-bench`, release): frame p50 4.15 ms, p95 4.73 ms, max 7.74 ms, 0
+over 16.7 ms; idle profile (`s7-profile-trial.ps1`, software, 3 runs): working set p50
+36.2 MiB (≤ 50; before this work 35.3), private 10.3 MiB, idle CPU 0 %, first frame
+65–68 ms (`benchmarks/results/s7-profile-windows-2026-11-30-2x-ui.md`). The first
+profile showed 47.9 MiB / private 23 MiB: the quick reactions' colour emoji were drawn
+at start-up, loading Direct2D / DirectWrite and the emoji font — now drawn when the bar
+first shows. `regression.ps1 -Only build,load,native`: load 7/7 PASS with the same
+verdict values as before (`benchmarks/results/regression-windows-2026-11-30-2x-ui.md`);
+native/instance failed in the trial script itself (a log file still locked ~100 ms
+after its process exited, no child process — checked with the process list), fixed by a
+3 s retry in `s7-instance-trial.ps1`; native re-run 5/5 PASS
+(`regression-windows-2026-11-30-2x-ui-native.md`).
+
+**Not verified:** real voice recording / playback on the owner's devices (unit tests use
+synthetic signals; the recorder uses the system default microphone, not the call's
+chosen device); Windows toasts with actions on a real desktop (clicks are not sent in
+trials; the XML and activation parsing are unit-tested); autostart after a real
+reboot; the photo viewer and crop with real photos; two real machines (owner).
+
+## Session log 2026-11-30 — 2.x phases 2, 4, 5: server, client core, minimal interface (owner request)
+
+Branch `feat/phase1-foundation` (PR #3, continues phase 1). One PostgreSQL migration
+`0005_messaging_search_media_profile.sql` for phases 2, 4 and 5 (the plan named 0005 /
+0007 / 0008; the owner asked for one). Protocol only by additions; new field numbers
+pinned by `phases_2_4_5_fields_are_additive_and_pinned` (crates/protocol/tests/contract.rs).
+
+* **Server (apps/app-server):** reactions (`message_reactions`, ≤ 3 per member / 20 per
+  message, a change moves the message's `change_seq` → change feed + `message_edited`);
+  typing (`POST …/typing`, event `TypingChanged` = envelope field 36, nothing stored,
+  ≤ 1 per 4 s and member); @mentions and @все/@all (shared parser
+  `turbo_pancake_protocol::mentions`, members only, unread count per member in
+  `Conversation.unread_mentions`); pins (any member, `MESSAGE_PINNED` line, `GET …/pins`);
+  forward without re-upload (`forward_from_id`, original author kept, same files linked,
+  readable through the forward); per-member mute (-1 = for ever) and pin of chats,
+  synced by `ConversationUpdated`; who read (members' `read_sequence`); delete for me
+  (`message_hidden`, tombstone to the caller's devices only); "Saved messages"
+  (`kind = 'saved'`, one member). Phase 4: full-text search (generated tsvector Russian +
+  simple over `search_text`, GIN; prefix matching; cursor paging; filters conversation /
+  author / kind / dates), media / files / voice / links lists by page, albums up to 10
+  files (`message_attachments`), thumbnails ≤ 320 px + 24 px blurred preview at upload,
+  voice messages (Ogg, duration, waveform ≤ 100 bars), link previews (http/https only,
+  public addresses only for every resolved address and redirect, ≤ 1 MiB, 3 s, cached
+  with failures, `--no-link-previews` / `TURBO_PANCAKE_NO_LINK_PREVIEWS`). Phase 5:
+  avatars 64/256 px JPEG by SHA-256 (users and groups, `GROUP_AVATAR` line with the new
+  hash in `text`), statuses DND / invisible + text with expiry, "last seen" with
+  privacy, "about me", friends (partners + added − removed − blocks). New `features`
+  in `/v1/version`. Hourly cleanup of old previews and unused avatars.
+* **Defects found by the new tests and fixed:** albums hit the 0003 index
+  `attachments_message_unique` (dropped in 0005); "delete for me" was sent to every
+  member (now only the caller's devices); search did not find Cyrillic prefixes on a
+  database created with the C locale (the server now stores `search_text` lower-cased
+  by Rust and lower-cases the query).
+* **Client core (crates/messenger-client):** api for every endpoint; cache schema 6
+  (2.x message fields as an encoded `ChatMessage` in `messages.extra`, hidden
+  tombstones, chat settings, member presence/status/last seen, friends, pending albums
+  / forwards, FTS5 index `messages_fts` with `secure-delete`, unicode61 folding; old
+  history indexed by the migration, feeds re-fetched once); engine: reactions, pins,
+  pins list, hide, typing with the 4 s client limit and 6 s expiry timer in the worker,
+  chat settings, saved messages, forward queue, albums and voice uploads (resumable per
+  file), online search with offline FTS5 fallback, media pages, link previews (session
+  cache), friends, group avatar; views: reaction chips, pinned, forwarded, mentions_me,
+  read_by, typing names, muted, pinned chats first, peer presence / status / last seen,
+  "Альбом · N" / "Голосовое сообщение" previews; service: new `Command` / `Update`
+  variants, avatars cached on disk by hash, thumbnails cached by id.
+* **Minimal interface (desktop, to the owner's mockup):** reaction chips "👍 2" under
+  bubbles (click puts / takes back), "Переслано от: …", 📌 in the bubble meta, accent
+  edge on a bubble that mentions the user, bubble menu "Реакция 👍 / Закрепить /
+  Переслать в «Избранное» / Удалить у меня" and a disabled "Прочитали: …" line; list:
+  "печатает…" in green instead of the last message, 🔕 and 📌 next to the time, "@"
+  badge; header: "@bob · в сети / не беспокоить / был(а) в сети … · status"; "Борис
+  печатает…" above the composer; right panel "Без звука / Включить звук". Everything
+  appears only when the server lists `reactions` (old servers: nothing changes). Full
+  interface (Friends page, search, media tabs, viewer, voice recording, avatars on
+  screen, status editor) is the next chat.
+* Docs: `docs/API.md` (endpoints and the 2.x section), `api.proto` comment of
+  `SERVICE_CODE_GROUP_AVATAR`, `docs/SERVER_FRIEND_GUIDE.md` §8 (update to migration 0005,
+  switching link previews off).
+
+**Checks (local, Windows):** `cargo fmt --check` PASS; workspace Clippy `-D warnings` PASS.
+Full workspace test run on real PostgreSQL (`cargo test --workspace --no-fail-fast`
+through `apm-env.ps1`): 320 PASS in 64 test binaries; under the load of the whole run
+`hardening::pool_exhaustion_and_slow_requests_answer_503_then_recover` once and three
+`sync` tests timed out — re-runs alone PASS (hardening 7/7 twice). One of the `sync`
+timeouts was a real defect, fixed (c2399ec): the client reused a pooled connection the
+server had just closed (keep-alive header timeout 10 s) and the request was lost
+silently; now idle connections are dropped after 5 s and idempotent requests are sent
+once more on a send error; client test waits 30 s; `sync` 13/13 three times in a row.
+New tests: server `tests/features_2x.rs` — 16 tests, one per function (reactions,
+typing, mentions, pins, forward, chat settings, who read, delete for me, saved,
+search, albums / thumbnails / voice / media lists, link previews incl. private
+addresses and the switch, avatars, statuses / invisible / last seen / privacy / about,
+friends, features); contract test of every new field number; client
+`tests/sync.rs` — `phase2_messaging_through_the_service`,
+`phase4_search_media_albums_and_voice_through_the_service` (offline FTS search with
+the server stopped), `phase5_profile_and_friends_through_the_service`; cache unit test
+`schema_6_keeps_extras_hides_tombstones_and_searches_offline`; desktop
+`typing_status_and_extras_of_2x`; service line texts.
+Offscreen snapshots (`ui_snapshot`): new scene `messaging-2x` (dark and light) reviewed
+against the mockup; earlier scenes unchanged (the 16 px typing line above the composer
+is in the mockup).
+**Performance budget (FEATURES_PLAN part 6): PASS** — 1000-message feed
+(`ui_snapshot --scroll-bench`, release): frame p50 4.27 ms, p95 4.68 ms, max 8.94 ms,
+0 over 16.7 ms (phase 1: 3.9 / 4.5 / 7.8); idle profile (`s7-profile-trial.ps1`,
+software, 3 runs): working set p50 35.3 MiB (≤ 50; phase 1 34.8), idle CPU 0 %, first
+frame 54–188 ms (`benchmarks/results/s7-profile-windows-2026-11-30-2x.md`);
+`regression.ps1 -Only load,native`: 12/12 PASS — server load scenarios with the same
+verdict values as 1.0.0 / phase 1 (messenger-100u took 99 s against 42 s, the
+machine was in use; presence / fan-out missed 0), native tray, instance, layout,
+S6 chat + call, reconnect on the invisible desktop
+(`benchmarks/results/regression-windows-2026-11-30-2x.md`).
+
+**Not verified:** real link previews of public sites (only the refusal of private
+addresses and a loopback page with the test switch are tested); recording of voice
+messages (the client sends a given Ogg file; recording comes with the full interface);
+avatars and statuses on screen; the server package for friends (`SERVER_FRIEND_GUIDE`
+§8) not built yet; two real machines (owner).
+
+**GitHub CI:** the first two runs of this work failed once each in tests that wait on
+time: `history_tokens_and_offline_state_survive_a_server_restart` (the test expected
+the closing frame first; since 2.x the user's own presence may come before it — test
+fixed) and the known `two_sessions_call_through_the_server` (the runner chose the TCP
+tunnel instead of UDP; no media code changed, the next run passed it).
+
+## Session log 2026-11-29, night — phase 1 UI to the approved mockup (owner request)
+
+Branch `feat/phase1-foundation` (PR #3). Layout built strictly to the owner's approved
+mockup (private design canvas, not in the repo).
+
+* **Shell (FEATURES_PLAN 1.1):** right panel toggled by 👤/👥 in the header — direct chat:
+  banner, avatar, @username · status, common groups (client-side from members), tabs
+  Медиа / Файлы / Ссылки from the loaded part of the chat, "Заблокировать"; group: members
+  in blocks "В голосе / В сети / Не в сети" (sorted and titled in `chat::panel_members`),
+  speaking ring in our own call, rename, "Добавить участника", "Покинуть группу". User
+  panel: ▾ menus on the microphone and headphones (device, volume 0–200 %, input profile,
+  "Настройки голоса"). The column edge drags between 240 and 360 px; further left (or a
+  narrow window) gives the avatar column; width / narrow / panel saved in the profile.
+  Header: 📞, 👤+ (direct chat: new group with that person, name defaults to "Борис, Вера"
+  like Discord; group: add members), 👤, ⋮. New group dialog: tick friends (people with a
+  direct chat), optional name, extra @username.
+* **Call screen (1.9):** opens in place of the feed from the voice panel or 📞; header
+  with the link badge "32 мс · потерь 0 %" (`view::quality_text`), tiles with a green
+  speaking ring, right click on a member: volume for me 0–200 %, mute for me, "Написать";
+  round controls with captions Микрофон▾ / Звук▾ / Экран / Чат / Выйти. Incoming call:
+  its own borderless always-on-top window (incoming.slint), never activated (winit
+  `with_active(false)` + skip taskbar, Win32 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`), in the
+  bottom-right corner of the work area of the monitor with the main window
+  (`float_window`); "Принять", "Без микрофона", "Отклонить", "Ответить сообщением" (two
+  quick replies: declines and sends the text); in a call "Завершить и принять".
+* **Composer / feed (1.2–1.4):** emoji panel with tabs "Эмодзи / Стикеры", search
+  (Russian + English words, `emoji.rs`), recent emoji (profile), category bar,
+  `:shortcode:` replacement. Colour emoji: the software renderer draws Segoe UI Emoji in
+  one colour, so pictures are drawn by Direct2D/DirectWrite from the system font
+  (`emoji_render.rs`, no third-party art in the repo), only when the panel opens, cached;
+  emoji-only messages show such a picture too. Attachment preview with a caption before
+  sending (paste, drop, 📎; the scripted trial file still goes at once). ↑ in the empty
+  composer edits the last own message. A click on the quote jumps to the original and
+  marks it; a chat opens at its "НОВОЕ" line. Animated stickers: frames decoded off the
+  UI thread on first sight, played by a 40 ms timer only while the row exists and the
+  window is not occluded, at most 6 kept, dropped 3 s after the last frame.
+* **Settings 1.5 rest:** voice page to the mockup (devices with volumes side by side,
+  microphone check with a live segment meter, input profiles Изоляция голоса / Студия /
+  Пользовательский with NS/AEC/AGC switches for the custom one, threshold dragged on the
+  live meter, "Сбросить настройки голоса"); notifications: list of interface sounds with
+  "Послушать" and a switch each (`alerts::CUE_GROUPS`, muted cues in the profile);
+  interface scale applied live (`WindowEvent::ScaleFactorChanged`).
+* **Audio engine (additive):** `AudioEngine::set_input_gain` (0–2) and `set_monitor`
+  (microphone check: processed mic mixed into the output, latency bound 200 ms);
+  session `SetInputGain`, `MicTest` (outside a call opens the devices only for the check),
+  `SetShareVolume` (1.11: the watched share's own sound volume, slider in the share bar).
+* **Keys (1.12):** Ctrl+K (search), Esc (dialogs, narrow overlay, back from the call
+  screen), Alt+↑/↓ and Ctrl+Tab / Ctrl+Shift+Tab (neighbouring conversation), via the
+  window's `capture-key-pressed`. **Window (1.13):** place and size remembered and restored
+  through the winit attributes hook; a place on a monitor that is gone falls back to
+  1280×800 centred.
+* **Bug found by the regression run and fixed:** the client crashed at exit
+  (0xC0000409): a thread-local `Rc<Service>` dropped the service after the process began
+  to exit; now a `Weak`, and `Messenger::stop` closes the card and drops animations.
+* **Trial expectations updated** for the service lines of migration 4 (previous session):
+  `group_load` history counts the server's own lines apart from sends; `s6-trial.ps1`
+  accepts at least two messages in the feed.
+* **Server package for friends:** `docs/SERVER_FRIEND_GUIDE.md` §7 "Обновление до 2.x,
+  фаза 1 (миграция 0004)" (backup first, same address, checks of migration 4 and
+  `features`, rollback through the dump). The package itself (install-server.sh +
+  src.tar.gz of this commit + SHA256SUMS) is built locally, not committed.
+
+**Checks (local, Windows):** `cargo fmt --check` PASS; workspace Clippy `-D warnings` PASS.
+Tests on real PostgreSQL for desktop, app-server, messenger-client, protocol, media-audio:
+all PASS; in one parallel run `media_runs_in_a_worker_process`,
+`two_sessions_call_through_the_server` and two engine timing tests failed under load and
+passed on a serial re-run (timing, not product). New tests: engine
+`microphone_check_plays_the_microphone_back_and_input_gain_scales_it`; unit tests for
+settings (layout keys, window place on unplugged monitors), emoji search/shortcodes,
+colour emoji drawing, panel members, group titles, conversation steps, sound list,
+card corner, link badge, sticker frame timing. Offscreen snapshots (`ui_snapshot`, new
+scenes: group-voice, emoji-panel, mic-menu, call-member-menu, attachment-preview,
+new-group, narrow-column, incoming-card; dark and light) reviewed against the mockup.
+**Performance gate (FEATURES_PLAN part 6): PASS** — 1000-message feed scroll
+(`ui_snapshot --scroll-bench`): frame p50 3.9 ms, max 7.8 ms, none over 16.7 ms; idle
+profile (`s7-profile-trial.ps1`, software, 3 runs): WS p50 34.8 MiB, idle CPU 0 %, first
+frame 125–156 ms; `regression.ps1 -Only build,load,native`: 12 PASS + s6 re-run PASS after
+the expectation fix = 13/13 (`benchmarks/results/regression-windows-2026-11-29-phase1.md`).
+**Not verified (owner-assisted):** live sound of the microphone check and of profiles on
+real devices, the incoming card above a full-screen game, two real machines.
+**Not in phase 1 by design** (later phases of the plan; no dead buttons): 🎥, 📌, 🔍 in the
+header, "Без звука ▸", "О себе", the Friends page, camera, push-to-talk.
+
+## Session log 2026-11-29, evening — settings page, mockup, stickers (owner request)
+
+* **Mockup approved by the owner** ("в целом норм, делай"): six target screens (direct chat
+  with profile panel, group with voice, call screen, Friends, full-window settings,
+  incoming card + emoji panel) on a design canvas (owner's private artifact, not in the
+  repo). Build the remaining layout to it.
+* **Settings on the whole window (1.5):** User (account: name, password; privacy:
+  blocked list + unblock; devices: sessions, end, end all others) and App (voice, notifications,
+  appearance with the bubble-feed switch saved in `feed_bubbles`, advanced, about with the
+  server version and features). Client core: `LoadAccount`, `SetDisplayName`,
+  `ChangePassword` (new token stored via `SignedIn`), `RevokeSession`, `RevokeOtherSessions`;
+  updates `Account`, `Saved`.
+* **Stickers (owner request, Telegram-like):** sent by id, pictures embedded in the exe.
+  The owner's pack (59 WebP, 10 animated) is copied to the **git-ignored**
+  `assets/stickers/` — third-party art must not reach the public repo or the public release;
+  `build.rs` embeds it when present (`TURBO_PANCAKE_STICKERS_DIR` overrides), otherwise the
+  build has no stickers and received ones show a "Стикер" placeholder. Protocol:
+  `SendMessageRequest.sticker` = 5, `ChatMessage.sticker` = 15 (migration 0004 extended
+  — still unreleased), server fallback body `[стикер]`, no edits, feature `stickers`.
+  Client: `Command::SendSticker`, cache/pending column (cache migration 5 extended).
+  UI: sticker without a bubble (≤ 160 px, decoded lazily, cache of 48), sticker panel
+  (☺ in the composer, search by name, 4 per row, thumbnails only while open). Animated
+  stickers show their first frame (animation: next step).
+* **Checks:** fmt PASS, workspace Clippy `-D warnings` PASS; app-server + messenger-client +
+  protocol + desktop tests on real PostgreSQL **168 PASS, 0 FAIL** (new: server
+  `stickers_are_ids_with_a_text_fallback_and_cannot_be_edited`, contract sticker fields,
+  `stickers::tests` decoding every embedded sticker). Offscreen snapshot with a sticker
+  reviewed. Not run: full workspace, native window trials, performance profile.
+
+## Session log 2026-11-29, later — 2.x phase 1 foundation (owner request: start the approved plan, most important and hardest first)
+
+Plan: `docs/FEATURES_PLAN.md` (approved by the owner 2026-11-29). Branch
+`feat/phase1-foundation`. No stage number changes (S9 stays next for macOS/Linux).
+
+* **Server + protocol (PostgreSQL migration 4, additive only):** service lines in the feed
+  (`ChatMessage.service` = 14, `ServiceEvent`, `ServiceCode` 1–8) for group created /
+  member added / removed / left / renamed and call history (ended with duration, missed,
+  declined; written in the background when a call ends); `POST /v1/conversations/{id}/leave`
+  (creator hands the group over); `POST /v1/conversations/{id}/clear` with `hide` ("delete
+  chat" until a new message) and `Conversation.cleared_sequence` = 10; any member renames
+  and adds (removal stays with the creator); `/v1/version` → `features`. Service lines
+  cannot be edited/deleted. Docs: `docs/API.md` "Server features, service lines…".
+* **Client core:** `Update::Server(ServerInfo)` (old servers: 1.x = files, 0.1.x = nothing),
+  `Command::LeaveGroup` / `ClearHistory`, SQLite migration 5 (service column, cleared
+  boundary; feeds refetched once), Russian line texts in `lines.rs` (neutral "(а)" forms),
+  `missed_calls` per conversation, missed-call notification cue.
+* **Desktop UI (FEATURES_PLAN 1.1, 1.2, 1.4, 1.6, 1.10, part of 1.13):** Telegram-style bubble
+  feed (`ui/feed.slint`): own right / others left, time + ✓/✓✓/clock/❗ inside, "изменено"
+  inline, reply inside the bubble, series with tails, coloured names and avatars in groups,
+  date pills, centred service lines (call lines call back), "НОВОЕ" line, big 1–3 emoji,
+  "Открыть ссылку" for the first http(s) link, right-click menu (reply, copy text/link,
+  save file, edit, delete, retry), double click = reply; the old list stays behind
+  `feed-bubbles`. Header: quiet icons; "⋮" menu with clear history / delete chat /
+  block / leave group (+ confirmation), hidden when the server lacks the feature.
+  Discord-like sidebar: "Найти или начать беседу" (filters chats, Enter starts one),
+  "ЛИЧНЫЕ СООБЩЕНИЯ +", "Черновик: …" in accent, 🔊 N for conversations in voice, missed
+  call mark; "Голос подключён" panel (open call, share screen, disconnect); user panel with
+  microphone and headphones toggles (work before a call; the engine keeps the state).
+  The call strip above the chat is gone. Files on a server without them: explained.
+  Default window height 800.
+* **Checks (local, Windows):** `cargo fmt --check` PASS; workspace Clippy `-D warnings` PASS;
+  full workspace run (real PostgreSQL, `own_sound_is_excluded` filtered) 275 PASS, 4 FAIL →
+  all four fixed and their packages re-run: app-server + messenger-client + protocol +
+  desktop **166 PASS, 0 FAIL**. New tests: server `phase1_group_lines_leave_clear_and_call_history`,
+  client `phase1_server_features_clear_leave_and_missed_call`, contract
+  `phase1_service_lines_and_clear_are_additive_and_pinned`, unit tests for lines, feed rows,
+  emoji/links, call outcomes, server features. Found and fixed a real server race: an
+  event (presence) could reach a new WebSocket before `Welcome`; `Welcome` is now queued
+  before the connection is registered for events. Offscreen snapshots of the new feed and
+  sidebar reviewed (dark/light). Not run: `regression.ps1`, native window trials, profile.
+* **Not done yet (next):** ▾ device menus on mic/headphones, right profile/members panel,
+  full-page settings (1.5), emoji panel and composer (1.3), call screen tiles + incoming
+  card (1.9), Ctrl+K etc. (1.12), remembering window size (1.13), group from a direct chat
+  (1.14 UI), jump to the replied message, opening the chat at the "НОВОЕ" line. Colour emoji:
+  the software renderer draws Segoe UI Emoji glyphs monochrome (risk from the plan,
+  confirmed in snapshots) — PNG sprite fallback still to do. Performance budget
+  (1000-message scroll, idle profile) not yet measured for the new feed: **UNVERIFIED**.
 
 ## Session log 2026-11-29 — final verification of 1.0.0 (owner request: finish the previous session's work)
 
@@ -1711,7 +2180,37 @@ audit green; macOS runner not acquired (cancelled, 0 steps).
 * Local checks need the APM environment (see the 2026-11-03 log): fmt, clippy -D warnings,
   `cargo test --workspace --locked --no-fail-fast` all green.
 
-## Exact next task — after S8 (Windows done)
+## Exact next task — after 2.x (2.0.0 released)
+
+All plan phases 1–6 of `docs/FEATURES_PLAN.md` are implemented, incl. webcam (3.5),
+picture-in-picture (3.6) and RNNoise (3.9); 2.0.0 is released (public v2.0.0 on GitHub;
+personal installer built locally). Next chat:
+1. Check the last CI run of PR #3 (`gh run list -R slvx666/turbo-pancake`); when green and
+   the owner agrees, merge PR #3 into `main` (the v2.0.0 tag points at branch commit
+   32e1523).
+2. Owner-assisted list of the 2026-12-01 session (real camera, two machines, games with
+   anti-cheat, friend's server update by guide §10).
+3. Then by ADR 0012: S9 (macOS + Linux) — only with the owner's go-ahead and hardware.
+
+## Previous next task — after the 2.x full interface (phases 2, 4, 5, 6)
+
+Phases 1, 2, 4, 5 and 6 are done on the server, in the client core and in the interface
+(branch `feat/phase1-foundation`, PR #3; no server change in the last session).
+Next chat:
+1. **Phase 3 — voice and screen like Discord** (FEATURES_PLAN part 3): group voice as a
+   voice channel (silent join, `0006`), push-to-talk on a global key, global hotkeys,
+   window/game share with app-only sound, webcam, picture-in-picture, connection test,
+   call waiting. Start with 3.1–3.4 (P1).
+2. Server package for friends with `docs/SERVER_FRIEND_GUIDE.md` §8 (migration 0005) —
+   still not built.
+3. Owner-assisted: voice messages recorded and played on real devices (the recorder uses
+   the default microphone), Windows toasts with reply / accept on a real desktop,
+   autostart after a reboot, previews of real sites, two real machines; after merge the
+   personal installer + public release.
+
+S9 (macOS + Linux) stays after S8 per ADR 0012 and needs the owner's go-ahead.
+
+## Earlier next task — after S8 (Windows done)
 
 S0–S8 are DONE on Windows. Next by ADR 0012 is **S9 (macOS + Linux port)**; it needs the
 owner's decision to start and their Mac / Linux machines — ask before planning it. Until

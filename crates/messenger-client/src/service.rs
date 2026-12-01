@@ -16,9 +16,10 @@ use turbo_pancake_protocol::{self as proto, v1};
 use v1::client_envelope::Body as C;
 use v1::server_envelope::Body as S;
 
+use crate::api::SearchQuery;
 use crate::api::{Api, ApiError};
 use crate::cache::Cache;
-use crate::engine::{Changes, ConversationView, Engine, Error, MessageView};
+use crate::engine::{Changes, ConversationView, Engine, Error, MessageView, PinView, SearchHit};
 
 #[derive(Clone, Debug)]
 pub struct ServiceConfig {
@@ -74,6 +75,23 @@ pub enum Command {
     DeclineCall {
         call_id: String,
     },
+    /// 2.x phase 3: our voice state in the call (muted, deafened, sharing), feature
+    /// "voice_state". Fire and forget: the next change sends the whole state again.
+    SetVoiceState {
+        call_id: String,
+        participation_id: String,
+        muted: bool,
+        deafened: bool,
+        sharing: bool,
+        /// 2.x phase 3.5 (feature "camera").
+        camera: bool,
+    },
+    /// A private connection test (feature "echo_test"); answered by `Update::EchoReady`.
+    StartEchoTest,
+    /// "Now playing" ("" clears it), feature "activity". Fire and forget.
+    SetActivity {
+        text: String,
+    },
     /// Find a user by exact username and open the direct conversation with them.
     StartDirect {
         username: String,
@@ -94,6 +112,15 @@ pub enum Command {
         conversation_id: String,
         user_id: String,
     },
+    LeaveGroup {
+        conversation_id: String,
+    },
+    /// Clears the history for this user; `hide` also removes the chat from the list
+    /// until something new arrives ("delete chat").
+    ClearHistory {
+        conversation_id: String,
+        hide: bool,
+    },
     /// The conversation on screen (`None` = none): its messages are marked read.
     Open {
         conversation_id: Option<String>,
@@ -101,6 +128,12 @@ pub enum Command {
     Send {
         conversation_id: String,
         body: String,
+        reply_to_id: String,
+    },
+    /// A sticker from the app's pack, by id.
+    SendSticker {
+        conversation_id: String,
+        sticker: String,
         reply_to_id: String,
     },
     SendFile {
@@ -140,6 +173,138 @@ pub enum Command {
         user_id: String,
         blocked: bool,
     },
+    // ---- Account settings (FEATURES_PLAN 1.5) ----
+    /// Load the account page: sessions and blocked users (answered by `Account`).
+    LoadAccount,
+    SetDisplayName {
+        display_name: String,
+    },
+    /// Other devices are signed out by the server; this one gets a new token
+    /// (`SignedIn` again, so it is stored).
+    ChangePassword {
+        old_password: String,
+        new_password: String,
+    },
+    RevokeSession {
+        session_id: String,
+    },
+    RevokeOtherSessions,
+    // ---- 2.x phase 2: messaging ----
+    React {
+        conversation_id: String,
+        message_id: String,
+        emoji: String,
+        remove: bool,
+    },
+    Pin {
+        conversation_id: String,
+        message_id: String,
+        pinned: bool,
+    },
+    /// Answered by `Pins`.
+    LoadPins {
+        conversation_id: String,
+    },
+    /// "Delete for me".
+    Hide {
+        conversation_id: String,
+        message_ids: Vec<String>,
+    },
+    /// The user is typing in this conversation (sent at most every 4 s).
+    Typing {
+        conversation_id: String,
+    },
+    /// `muted_until_ms`: `Some(0)` unmutes, `Some(-1)` for ever; `None` = unchanged.
+    ChatSettings {
+        conversation_id: String,
+        muted_until_ms: Option<i64>,
+        pinned: Option<bool>,
+    },
+    /// Opens "Saved messages" (answered by `Opened`).
+    OpenSaved,
+    /// Forwards one message to each of these conversations (files are not uploaded
+    /// again).
+    Forward {
+        message_id: String,
+        conversation_ids: Vec<String>,
+    },
+    /// Forwards one message to "Saved messages" (created on first use).
+    ForwardToSaved {
+        message_id: String,
+    },
+    // ---- 2.x phase 4: search and media ----
+    /// Up to 10 files as one message (album).
+    SendFiles {
+        conversation_id: String,
+        paths: Vec<PathBuf>,
+        body: String,
+        reply_to_id: String,
+    },
+    /// A recorded voice message (Ogg Opus) with its waveform (0..=255, ≤ 100 bars).
+    SendVoice {
+        conversation_id: String,
+        path: PathBuf,
+        duration_ms: u32,
+        waveform: Vec<u8>,
+    },
+    /// Answered by `SearchResults`.
+    Search {
+        query: SearchQuery,
+    },
+    /// kind: media | file | voice | link; `before` = server_sequence (0 = newest).
+    /// Answered by `Media`.
+    LoadMedia {
+        conversation_id: String,
+        kind: String,
+        before: i64,
+    },
+    /// Answered by `LinkPreview`.
+    LinkPreview {
+        url: String,
+    },
+    /// Answered by `ThumbnailReady`.
+    FetchThumbnail {
+        attachment_id: String,
+    },
+    // ---- 2.x phase 5: profile and friends ----
+    /// Answered by `AvatarReady` (from the disk cache when it has this hash).
+    FetchAvatar {
+        hash: String,
+        size: u32,
+    },
+    /// A picture file as this user's avatar (`None` removes it).
+    SetAvatar {
+        path: Option<PathBuf>,
+    },
+    SetGroupAvatar {
+        conversation_id: String,
+        path: Option<PathBuf>,
+    },
+    SetStatus {
+        presence: v1::UserPresence,
+        text: String,
+        expires_at_ms: i64,
+    },
+    SetAbout {
+        about: String,
+    },
+    SetLastSeenHidden {
+        hidden: bool,
+    },
+    /// Answered by `Friends`.
+    LoadFriends,
+    AddFriend {
+        username: String,
+    },
+    RemoveFriend {
+        user_id: String,
+    },
+    // ---- 2.x phase 6 ----
+    /// Every cached message of a conversation, for the history export (answered by
+    /// `Export`; works offline).
+    ExportHistory {
+        conversation_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +325,11 @@ pub enum Update {
     CallEvent(v1::ConversationCall),
     /// The media Session consumes the token directly; never pass it to UI models/logs.
     CallReady {
+        participation: v1::CallParticipation,
+        token: String,
+    },
+    /// The connection test may start its media (same rules for the token).
+    EchoReady {
         participation: v1::CallParticipation,
         token: String,
     },
@@ -201,10 +371,60 @@ pub enum Update {
         path: PathBuf,
         image: bool,
     },
+    /// What the server can do (after every connect).
+    Server(crate::api::ServerInfo),
+    /// The account page: active sessions (this one marked) and blocked users.
+    Account {
+        sessions: Vec<v1::SessionInfo>,
+        blocked: Vec<v1::User>,
+    },
+    /// An account setting was saved (shown as a short confirmation).
+    Saved(String),
     /// A live new message from someone else (not from this account, not an edit or a
     /// deletion, not loaded by a resync): the cue for notifications and sounds. Sent
     /// after the views it changed.
     Incoming(IncomingMessage),
+    // ---- 2.x ----
+    Pins {
+        conversation_id: String,
+        pins: Vec<PinView>,
+    },
+    SearchResults {
+        query: SearchQuery,
+        hits: Vec<SearchHit>,
+        next_cursor: String,
+        /// Found in the local cache (the server could not be asked).
+        offline: bool,
+    },
+    Media {
+        conversation_id: String,
+        kind: String,
+        messages: Vec<v1::ChatMessage>,
+        has_more: bool,
+    },
+    LinkPreview {
+        url: String,
+        preview: Option<v1::LinkPreview>,
+    },
+    ThumbnailReady {
+        id: String,
+        path: PathBuf,
+    },
+    AvatarReady {
+        hash: String,
+        size: u32,
+        path: PathBuf,
+    },
+    Friends(Vec<v1::User>),
+    /// "Last seen" privacy of this user (after `SetLastSeenHidden` and every connect).
+    Privacy {
+        last_seen_hidden: bool,
+    },
+    /// The cached history of a conversation, oldest first (`ExportHistory`).
+    Export {
+        conversation_id: String,
+        messages: Vec<MessageView>,
+    },
 }
 
 /// See [`Update::Incoming`].
@@ -304,13 +524,17 @@ impl Worker {
             if self.engine.is_some() && self.ws.is_none() && Instant::now() >= self.next_connect {
                 self.connect().await;
             }
-            let wake = if self.ws.is_some() {
+            let mut wake = if self.ws.is_some() {
                 self.next_ping
             } else if self.engine.is_some() {
                 self.next_connect
             } else {
                 Instant::now() + Duration::from_secs(3600)
             };
+            // "Typing…" goes away on time even when nothing else happens.
+            if let Some(t) = self.engine.as_ref().and_then(Engine::next_typing_expiry) {
+                wake = wake.min(Instant::from_std(t));
+            }
             let ws = &mut self.ws;
             let frame = async {
                 match ws {
@@ -326,7 +550,13 @@ impl Worker {
                 },
                 f = frame => self.frame(f).await,
                 _ = tokio::time::sleep_until(wake) => {
-                    if self.ws.is_some() {
+                    if let Some(e) = self.engine.as_mut() {
+                        let ch = e.expire_typing();
+                        if !ch.is_empty() {
+                            self.push(&ch);
+                        }
+                    }
+                    if self.ws.is_some() && Instant::now() >= self.next_ping {
                         self.ping().await;
                     }
                 }
@@ -350,6 +580,12 @@ impl Worker {
         let Some(engine) = &self.engine else { return };
         if ch.calls {
             self.emit(Update::Calls(engine.calls.clone()));
+        }
+        if ch.friends {
+            match engine.friends() {
+                Ok(f) => self.emit(Update::Friends(f)),
+                Err(e) => self.error(&e),
+            }
         }
         if let Some(id) = &ch.closed {
             self.emit(Update::Closed {
@@ -616,6 +852,47 @@ impl Worker {
                 }
                 self.sign_out("signed out", true);
             }
+            Command::SetVoiceState {
+                call_id,
+                participation_id,
+                muted,
+                deafened,
+                sharing,
+                camera,
+            } => {
+                if let Some(engine) = &self.engine {
+                    let _ = engine
+                        .api
+                        .set_voice_state(
+                            &call_id,
+                            &participation_id,
+                            muted,
+                            deafened,
+                            sharing,
+                            camera,
+                        )
+                        .await;
+                }
+            }
+            Command::SetActivity { text } => {
+                if let Some(engine) = &self.engine {
+                    let _ = engine.api.set_activity(&text).await;
+                }
+            }
+            Command::StartEchoTest => {
+                let Some(engine) = self.engine.as_ref() else {
+                    self.emit(Update::Error("sign in first".into()));
+                    return;
+                };
+                let token = engine.api.token().unwrap_or_default().to_owned();
+                match engine.api.echo_test().await {
+                    Ok(participation) => self.emit(Update::EchoReady {
+                        participation,
+                        token,
+                    }),
+                    Err(e) => self.emit(Update::Error(e.to_string())),
+                }
+            }
             cmd @ (Command::StartCall { .. }
             | Command::JoinCall { .. }
             | Command::LeaveCall { .. }
@@ -677,6 +954,23 @@ impl Worker {
             } => {
                 self.fetch_attachment(attachment, save_as).await;
             }
+            cmd @ (Command::LoadAccount
+            | Command::SetDisplayName { .. }
+            | Command::ChangePassword { .. }
+            | Command::RevokeSession { .. }
+            | Command::RevokeOtherSessions) => self.account(cmd).await,
+            cmd @ (Command::LoadPins { .. }
+            | Command::Search { .. }
+            | Command::LoadMedia { .. }
+            | Command::LinkPreview { .. }
+            | Command::FetchThumbnail { .. }
+            | Command::FetchAvatar { .. }
+            | Command::SetAvatar { .. }
+            | Command::SetStatus { .. }
+            | Command::SetAbout { .. }
+            | Command::SetLastSeenHidden { .. }
+            | Command::ExportHistory { .. }
+            | Command::Typing { .. }) => self.queries(cmd).await,
             other => {
                 let flush = self.ws.is_some();
                 let Some(engine) = self.engine.as_mut() else {
@@ -704,9 +998,7 @@ impl Worker {
         let conv_changed = |id: &str| Changes {
             list: true,
             conversations: [id.to_owned()].into(),
-            signed_out: false,
-            closed: None,
-            calls: false,
+            ..Default::default()
         };
         match cmd {
             Command::StartDirect { username } => {
@@ -755,6 +1047,15 @@ impl Worker {
                         .await?,
                 );
             }
+            Command::LeaveGroup { conversation_id } => {
+                ch.merge(engine.leave_group(&conversation_id).await?);
+            }
+            Command::ClearHistory {
+                conversation_id,
+                hide,
+            } => {
+                ch.merge(engine.clear_history(&conversation_id, hide).await?);
+            }
             Command::Open { conversation_id } => {
                 ch.merge(
                     engine
@@ -772,6 +1073,17 @@ impl Worker {
                 reply_to_id,
             } => {
                 engine.queue_send(&conversation_id, &body, &reply_to_id)?;
+                ch.merge(conv_changed(&conversation_id));
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
+            }
+            Command::SendSticker {
+                conversation_id,
+                sticker,
+                reply_to_id,
+            } => {
+                engine.queue_sticker(&conversation_id, &sticker, &reply_to_id)?;
                 ch.merge(conv_changed(&conversation_id));
                 if flush {
                     ch.merge(engine.flush_pending().await?);
@@ -835,6 +1147,123 @@ impl Worker {
             Command::Block { user_id, blocked } => {
                 ch.merge(engine.set_blocked(&user_id, blocked).await?);
             }
+            Command::React {
+                conversation_id,
+                message_id,
+                emoji,
+                remove,
+            } => {
+                ch.merge(
+                    engine
+                        .react(&conversation_id, &message_id, &emoji, remove)
+                        .await?,
+                );
+            }
+            Command::Pin {
+                conversation_id,
+                message_id,
+                pinned,
+            } => {
+                ch.merge(engine.pin(&conversation_id, &message_id, pinned).await?);
+            }
+            Command::Hide {
+                conversation_id,
+                message_ids,
+            } => {
+                ch.merge(engine.hide(&conversation_id, &message_ids).await?);
+            }
+            Command::ChatSettings {
+                conversation_id,
+                muted_until_ms,
+                pinned,
+            } => {
+                ch.merge(
+                    engine
+                        .chat_settings(&conversation_id, muted_until_ms, pinned)
+                        .await?,
+                );
+            }
+            Command::OpenSaved => {
+                let (id, c) = engine.open_saved().await?;
+                ch.merge(c);
+                ch.merge(engine.open(Some(&id)).await?);
+                ch.merge(conv_changed(&id));
+                return Ok((Some(id), ch));
+            }
+            Command::Forward {
+                message_id,
+                conversation_ids,
+            } => {
+                for conv in &conversation_ids {
+                    engine.queue_forward(conv, &message_id)?;
+                    ch.merge(conv_changed(conv));
+                }
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
+            }
+            Command::ForwardToSaved { message_id } => {
+                let (saved, c) = engine.open_saved().await?;
+                ch.merge(c);
+                engine.queue_forward(&saved, &message_id)?;
+                ch.merge(conv_changed(&saved));
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
+            }
+            Command::SendFiles {
+                conversation_id,
+                paths,
+                body,
+                reply_to_id,
+            } => {
+                engine.queue_files(&conversation_id, &body, &reply_to_id, &paths, None)?;
+                ch.merge(conv_changed(&conversation_id));
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
+            }
+            Command::SendVoice {
+                conversation_id,
+                path,
+                duration_ms,
+                waveform,
+            } => {
+                engine.queue_files(
+                    &conversation_id,
+                    "",
+                    "",
+                    &[path],
+                    Some((duration_ms, waveform)),
+                )?;
+                ch.merge(conv_changed(&conversation_id));
+                if flush {
+                    ch.merge(engine.flush_pending().await?);
+                }
+            }
+            Command::SetGroupAvatar {
+                conversation_id,
+                path,
+            } => {
+                ch.merge(
+                    engine
+                        .set_group_avatar(&conversation_id, path.as_deref())
+                        .await?,
+                );
+            }
+            Command::LoadFriends => {
+                ch.merge(engine.refresh_friends().await?);
+            }
+            Command::AddFriend { username } => {
+                ch.merge(
+                    engine
+                        .add_friend(username.trim().trim_start_matches('@'))
+                        .await?,
+                );
+            }
+            Command::RemoveFriend { user_id } => {
+                ch.merge(engine.remove_friend(&user_id).await?);
+            }
             Command::Register { .. }
             | Command::Login { .. }
             | Command::Resume { .. }
@@ -843,10 +1272,285 @@ impl Worker {
             | Command::JoinCall { .. }
             | Command::LeaveCall { .. }
             | Command::DeclineCall { .. }
+            | Command::SetVoiceState { .. }
+            | Command::StartEchoTest
+            | Command::SetActivity { .. }
             | Command::LoadOlder { .. }
-            | Command::FetchAttachment { .. } => unreachable!("handled by worker"),
+            | Command::FetchAttachment { .. }
+            | Command::LoadAccount
+            | Command::SetDisplayName { .. }
+            | Command::ChangePassword { .. }
+            | Command::RevokeSession { .. }
+            | Command::RevokeOtherSessions
+            | Command::LoadPins { .. }
+            | Command::Search { .. }
+            | Command::LoadMedia { .. }
+            | Command::LinkPreview { .. }
+            | Command::FetchThumbnail { .. }
+            | Command::FetchAvatar { .. }
+            | Command::SetAvatar { .. }
+            | Command::SetStatus { .. }
+            | Command::SetAbout { .. }
+            | Command::SetLastSeenHidden { .. }
+            | Command::ExportHistory { .. }
+            | Command::Typing { .. } => unreachable!("handled by worker"),
         }
         Ok((None, ch))
+    }
+
+    /// Directory of the files kept for this user (attachments, thumbnails, avatars).
+    fn files_dir(&self, user_id: &str, what: &str) -> PathBuf {
+        self.attachment_dir(user_id)
+            .parent()
+            .map(|p| p.join(what))
+            .unwrap_or_else(|| std::env::temp_dir().join("turbo-pancake-files").join(what))
+    }
+
+    /// 2.x commands answered with data (or changing this user's profile).
+    async fn queries(&mut self, cmd: Command) {
+        let Some(engine) = self.engine.as_mut() else {
+            self.emit(Update::Error("sign in first".into()));
+            return;
+        };
+        let me_id = engine.me.user_id.clone();
+        let result: Result<Option<Update>, Error> = match cmd {
+            Command::LoadPins { conversation_id } => {
+                engine.pins(&conversation_id).await.map(|pins| {
+                    Some(Update::Pins {
+                        conversation_id,
+                        pins,
+                    })
+                })
+            }
+            Command::Search { query } => {
+                engine
+                    .search(&query)
+                    .await
+                    .map(|(hits, next_cursor, offline)| {
+                        Some(Update::SearchResults {
+                            query,
+                            hits,
+                            next_cursor,
+                            offline,
+                        })
+                    })
+            }
+            Command::LoadMedia {
+                conversation_id,
+                kind,
+                before,
+            } => engine
+                .media(&conversation_id, &kind, before)
+                .await
+                .map(|(messages, has_more)| {
+                    Some(Update::Media {
+                        conversation_id,
+                        kind,
+                        messages,
+                        has_more,
+                    })
+                }),
+            Command::LinkPreview { url } => engine
+                .link_preview(&url)
+                .await
+                .map(|preview| Some(Update::LinkPreview { url, preview })),
+            Command::Typing { conversation_id } => {
+                engine.typing(&conversation_id).await.map(|_| None)
+            }
+            Command::ExportHistory { conversation_id } => engine
+                .message_views(&conversation_id, 1_000_000)
+                .map(|messages| {
+                    Some(Update::Export {
+                        conversation_id,
+                        messages,
+                    })
+                }),
+            Command::FetchThumbnail { attachment_id } => {
+                let path = self
+                    .files_dir(&me_id, "thumbnails")
+                    .join(format!("{attachment_id}.jpg"));
+                let engine = self.engine.as_ref().unwrap();
+                if path.is_file() {
+                    Ok(Some(Update::ThumbnailReady {
+                        id: attachment_id,
+                        path,
+                    }))
+                } else {
+                    engine
+                        .api
+                        .download_thumbnail(&attachment_id, &path)
+                        .await
+                        .map(|path| {
+                            Some(Update::ThumbnailReady {
+                                id: attachment_id,
+                                path,
+                            })
+                        })
+                        .map_err(Error::from)
+                }
+            }
+            Command::FetchAvatar { hash, size } => {
+                let size = if size <= proto::AVATAR_SMALL {
+                    proto::AVATAR_SMALL
+                } else {
+                    proto::AVATAR_LARGE
+                };
+                // Avatars are immutable by hash: a cached file is always right.
+                let path = self
+                    .files_dir(&me_id, "avatars")
+                    .join(format!("{hash}-{size}.jpg"));
+                let engine = self.engine.as_ref().unwrap();
+                if !crate::api::valid_hash(&hash) {
+                    Err(Error::Invalid("malformed avatar hash".into()))
+                } else if path.is_file() {
+                    Ok(Some(Update::AvatarReady { hash, size, path }))
+                } else {
+                    engine
+                        .api
+                        .download_avatar(&hash, size, &path)
+                        .await
+                        .map(|path| Some(Update::AvatarReady { hash, size, path }))
+                        .map_err(Error::from)
+                }
+            }
+            Command::SetAvatar { path } => {
+                let r = match &path {
+                    Some(p) => engine.api.set_avatar(p).await,
+                    None => engine.api.remove_avatar().await,
+                };
+                r.map(|user| self.profile_saved(user, "Фото профиля сохранено"))
+                    .map_err(Error::from)
+            }
+            Command::SetStatus {
+                presence,
+                text,
+                expires_at_ms,
+            } => engine
+                .api
+                .set_status(presence, text.trim(), expires_at_ms)
+                .await
+                .map(|user| self.profile_saved(user, "Статус сохранён"))
+                .map_err(Error::from),
+            Command::SetAbout { about } => engine
+                .api
+                .set_about(about.trim())
+                .await
+                .map(|user| self.profile_saved(user, "«О себе» сохранено"))
+                .map_err(Error::from),
+            Command::SetLastSeenHidden { hidden } => engine
+                .api
+                .set_privacy(hidden)
+                .await
+                .map(|p| {
+                    Some(Update::Privacy {
+                        last_seen_hidden: p.last_seen_hidden,
+                    })
+                })
+                .map_err(Error::from),
+            _ => Ok(None),
+        };
+        match result {
+            Ok(Some(u)) => self.emit(u),
+            Ok(None) => {}
+            Err(e) => {
+                self.settle(Err(e));
+            }
+        }
+    }
+
+    /// This user's profile changed: remember it, tell the UI (as `SignedIn`, which
+    /// carries the user) and confirm.
+    fn profile_saved(&mut self, user: v1::User, text: &str) -> Option<Update> {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.me = user.clone();
+            let token = engine.api.token().unwrap_or_default().to_owned();
+            self.emit(Update::SignedIn { user, token });
+        }
+        Some(Update::Saved(text.into()))
+    }
+
+    /// Account settings: each change is followed by a fresh account page.
+    async fn account(&mut self, cmd: Command) {
+        let Some(engine) = self.engine.as_mut() else {
+            self.emit(Update::Error("sign in first".into()));
+            return;
+        };
+        let done: Result<Option<&str>, ApiError> = match cmd {
+            Command::LoadAccount => Ok(None),
+            Command::SetDisplayName { display_name } => {
+                let name = display_name.trim().to_owned();
+                match engine.api.update_profile(&name).await {
+                    Ok(user) => {
+                        engine.me = user.clone();
+                        let token = engine.api.token().unwrap_or_default().to_owned();
+                        self.emit(Update::SignedIn { user, token });
+                        Ok(Some("Имя сохранено"))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Command::ChangePassword {
+                old_password,
+                new_password,
+            } => {
+                let req = v1::ChangePasswordRequest {
+                    old_password,
+                    new_password,
+                };
+                match engine.api.change_password(&req).await {
+                    Ok(auth) => {
+                        engine.api.set_token(Some(auth.token.clone()));
+                        let user = auth.user.clone().unwrap_or_else(|| engine.me.clone());
+                        self.emit(Update::SignedIn {
+                            user,
+                            token: auth.token,
+                        });
+                        Ok(Some("Пароль изменён, другие устройства вышли из аккаунта"))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Command::RevokeSession { session_id } => engine
+                .api
+                .revoke_session(&session_id)
+                .await
+                .map(|_| Some("Сеанс завершён")),
+            Command::RevokeOtherSessions => match engine.api.sessions().await {
+                Ok(list) => {
+                    let mut r = Ok(Some("Остальные сеансы завершены"));
+                    for s in list.sessions.iter().filter(|s| !s.current) {
+                        if let Err(e) = engine.api.revoke_session(&s.session_id).await {
+                            r = Err(e);
+                            break;
+                        }
+                    }
+                    r
+                }
+                Err(e) => Err(e),
+            },
+            _ => Ok(None),
+        };
+        match done {
+            Ok(Some(text)) => self.emit(Update::Saved(text.into())),
+            Ok(None) => {}
+            Err(e) if e.is_unauthenticated() => {
+                self.sign_out("session ended, sign in again", true);
+                return;
+            }
+            Err(e) => {
+                self.emit(Update::Error(e.to_string()));
+            }
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let (sessions, blocked) = (engine.api.sessions().await, engine.api.blocked().await);
+        if let (Ok(s), Ok(b)) = (sessions, blocked) {
+            self.emit(Update::Account {
+                sessions: s.sessions,
+                blocked: b.users,
+            });
+        }
     }
 
     async fn connect(&mut self) {
@@ -907,6 +1611,22 @@ impl Worker {
                 self.ws = Some(ws);
                 self.backoff = MIN_BACKOFF;
                 self.emit(Update::Status(Status::Online));
+                if let Some(e) = self.engine.as_mut()
+                    && let Ok(info) = e.api.server_info().await
+                {
+                    e.server = info.clone();
+                    let privacy = if info.has("last_seen") {
+                        e.api.privacy().await.ok()
+                    } else {
+                        None
+                    };
+                    self.emit(Update::Server(info));
+                    if let Some(p) = privacy {
+                        self.emit(Update::Privacy {
+                            last_seen_hidden: p.last_seen_hidden,
+                        });
+                    }
+                }
                 // Resync after every connect: whatever happened while away.
                 let r = match self.engine.as_mut() {
                     Some(e) => e.sync().await,
@@ -949,6 +1669,7 @@ impl Worker {
                 if let S::CallStarted(c)
                 | S::CallParticipantJoined(c)
                 | S::CallParticipantLeft(c)
+                | S::CallParticipantUpdated(c)
                 | S::CallEnded(c) = &body
                 {
                     self.emit(Update::CallEvent(c.clone()));
@@ -992,6 +1713,11 @@ fn incoming(engine: &Engine, body: &S) -> Option<IncomingMessage> {
     if m.author_id == engine.me.user_id || m.deleted {
         return None;
     }
+    if let Some(e) = &m.service
+        && !crate::lines::is_missed_call(e, false)
+    {
+        return None;
+    }
     // At or below the applied cursor: a duplicate or already fetched by a resync.
     let known = engine
         .cache
@@ -1003,7 +1729,11 @@ fn incoming(engine: &Engine, body: &S) -> Option<IncomingMessage> {
         conversation_id: m.conversation_id.clone(),
         message_id: m.message_id.clone(),
         author_name: m.author_display_name.clone(),
-        body: if m.body.is_empty() {
+        body: if m.service.is_some() {
+            "Пропущенный звонок".into()
+        } else if !m.sticker.is_empty() {
+            "Стикер".into()
+        } else if m.body.is_empty() {
             m.attachment.as_ref().map_or("Файл".into(), |a| {
                 if a.image {
                     "Фото".into()

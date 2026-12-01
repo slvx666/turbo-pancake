@@ -44,7 +44,13 @@
 //! on one thread ([`PreviewDecoder`]); the rest is not received at all. The watched share
 //! asks for a layer (`WatchLayer`); the server says which one flows and why
 //! (`ScreenSubscription`).
+//!
+//! Cameras (2.x phase 3.5, [`camera`]): with a server that routes them the media session
+//! offers two more video m-lines; our camera runs the share pipeline with a camera source,
+//! and the others' cameras are received and decoded only for the tiles the UI reports as
+//! visible (`SetCameraView`).
 
+mod camera;
 mod events;
 mod media;
 mod share;
@@ -62,7 +68,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::Message;
-use turbo_pancake_media_audio::system::{SystemAudioCapture, SystemAudioStats};
+use turbo_pancake_media_audio::system::{SystemAudioCapture, SystemAudioSource, SystemAudioStats};
 use turbo_pancake_media_audio::{
     AudioEngine, AudioError, AudioIo, DspConfig, EngineConfig, EngineStatus, IncomingPacket,
     LossAdapter, PacketSink, PeerId, PeerStatus, VoiceLink,
@@ -83,6 +89,8 @@ use turbo_pancake_protocol::{self as proto, v1};
 use v1::{client_envelope::Body as C, server_envelope::Body as S};
 
 use share::RestartBudget;
+
+pub use camera::{CameraView, SELF_CAMERA};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -192,11 +200,27 @@ pub enum Command {
     SetMemberVolume(String, f32),
     /// Voice activation threshold in dBFS; `None` = always send.
     SetVoiceGate(Option<f32>),
+    /// Microphone gain before processing, 0.0–2.0 (FEATURES_PLAN 1.5).
+    SetInputGain(f32),
+    /// Microphone check: hear the own processed microphone. Outside a call it opens the
+    /// devices for the check only (no network) and closes them when it ends.
+    MicTest(bool),
+    /// Local volume of the watched share's sound, 0.0–2.0, on top of the member's
+    /// volume (FEATURES_PLAN 1.11).
+    SetShareVolume(f32),
+    /// Push-to-talk mode (FEATURES_PLAN 3.2): the microphone sends only while the key is
+    /// held ([`Command::PushToTalk`]); off = voice activation or always.
+    SetPushToTalkMode(bool),
+    /// The push-to-talk key is held (`true`) or released (after its release delay).
+    PushToTalk(bool),
     /// Start sharing (or switch monitor / quality: the running share is replaced).
     StartShare(ShareConfig),
     StopShare,
     /// Send the computer's sound with the share (takes effect at once while sharing).
     SetShareAudio(bool),
+    /// Whose sound the share carries (2.x phase 3): the whole computer except us, or
+    /// only the shared window's application. Send before `StartShare`.
+    SetShareAudioSource(SystemAudioSource),
     /// Watch this member's share (`None` = none).
     Watch(Option<String>),
     /// The layer to ask for as the watched picture.
@@ -206,6 +230,20 @@ pub enum Command {
         visible: bool,
         first: usize,
     },
+    /// The server routes cameras (feature "camera"): the next media session offers the
+    /// camera m-lines. Off for older servers (their SFU would misread them).
+    SetCameraSupport(bool),
+    /// Turn our camera on (camera index in `media_video::cameras`) or switch camera.
+    StartCamera(usize),
+    StopCamera,
+    /// The camera tiles the UI shows: `high` large, `low` small (peer ids). Others are
+    /// not received.
+    SetCameraView {
+        high: Vec<String>,
+        low: Vec<String>,
+    },
+    /// Decode our own camera's picture for our tile.
+    SetCameraSelfView(bool),
     Quit,
 }
 
@@ -319,6 +357,17 @@ pub struct Snapshot {
     pub preview_first: usize,
     pub max_previews: usize,
     pub previews: Option<PreviewStats>,
+    /// The microphone check runs.
+    pub mic_test: bool,
+    /// Push-to-talk: `None` = off, `Some(true)` while the key is held.
+    pub ptt: Option<bool>,
+    /// Our camera while it is on.
+    pub camera: Option<ShareStats>,
+    /// The media session can carry cameras (the server routes them).
+    pub camera_supported: bool,
+    /// The others' cameras that are on, in member order.
+    pub cameras: Vec<CameraView>,
+    pub camera_decoder: Option<PreviewStats>,
 }
 
 impl Snapshot {
@@ -345,6 +394,7 @@ pub struct Session {
     picture: PictureSlot,
     present: Arc<PresentTarget>,
     previews: PreviewSlots,
+    cameras: PreviewSlots,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -367,6 +417,8 @@ impl Session {
         let core_present = present.clone();
         let previews = PreviewSlots::default();
         let core_previews = previews.clone();
+        let cameras = PreviewSlots::default();
+        let core_cameras = cameras.clone();
         let thread = std::thread::Builder::new()
             .name("tp-session".into())
             .spawn(move || {
@@ -374,6 +426,7 @@ impl Session {
                 core.picture = core_picture;
                 core.present = core_present;
                 core.preview_slots = core_previews;
+                core.camera_slots = core_cameras;
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -390,8 +443,15 @@ impl Session {
             picture,
             present,
             previews,
+            cameras,
             thread: Some(thread),
         })
+    }
+
+    /// The newest camera pictures, by stream (`CameraView::ssrc`; ours at
+    /// [`SELF_CAMERA`]).
+    pub fn cameras(&self) -> PreviewSlots {
+        self.cameras.clone()
     }
 
     /// The newest preview pictures, by preview SSRC (`ShareView::preview_ssrc`).
@@ -534,6 +594,13 @@ struct Core {
     tracks: HashMap<String, u32>,
     /// Per-member playback gain set by the user: peer id → gain.
     member_volumes: HashMap<String, f32>,
+    input_gain: f32,
+    mic_test: bool,
+    share_audio_source: SystemAudioSource,
+    /// Push-to-talk mode and whether the key is held.
+    ptt_mode: bool,
+    ptt_open: bool,
+    share_volume: f32,
     audio: Option<Audio>,
     media: Option<Media>,
     /// Transport of the next media session.
@@ -584,11 +651,38 @@ struct Core {
     keyframes: Arc<Mutex<Option<KeyframeRequester>>>,
     present: Arc<PresentTarget>,
     picture: PictureSlot,
+    // ---- cameras (2.x phase 3.5) ----
+    camera_supported: bool,
+    camera: Option<camera::OwnCamera>,
+    camera_route: Arc<Mutex<Option<SyncSender<VideoOut>>>>,
+    camera_low_route: Arc<Mutex<Option<SyncSender<VideoOut>>>>,
+    /// Others' camera streams: peer → ((high SSRC, RTX), (low SSRC, RTX)); 0 = none.
+    camera_tracks: HashMap<String, CameraTracks>,
+    cameras_on: HashMap<String, camera::CameraState>,
+    /// What the UI shows (high, low) and what the server was told.
+    camera_view: (Vec<String>, Vec<String>),
+    camera_told: (Vec<String>, Vec<String>),
+    /// Peer → (decoded SSRC, high layer).
+    camera_shown: HashMap<String, (u32, bool)>,
+    camera_self_view: bool,
+    camera_decoder: Option<PreviewDecoder>,
+    camera_ssrcs: Arc<Mutex<HashSet<u32>>>,
+    camera_decoder_route: Arc<Mutex<Option<SyncSender<VideoIn>>>>,
+    camera_slots: PreviewSlots,
 }
+
+/// A member's camera streams on our session: (high SSRC, RTX), (low SSRC, RTX); 0 = none.
+type CameraTracks = ((u32, Option<u32>), (u32, Option<u32>));
 
 type Ws = tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 impl Core {
+    /// What the engine is told: the user's mute, or push-to-talk with the key up. The
+    /// user's own mute (`cfg.engine.muted`) stays what the UI and the others see.
+    fn engine_muted(&self) -> bool {
+        self.cfg.engine.muted || (self.ptt_mode && !self.ptt_open)
+    }
+
     fn new(
         cfg: SessionConfig,
         start_engine: EngineStarter,
@@ -621,6 +715,12 @@ impl Core {
             member_order: 0,
             tracks: HashMap::new(),
             member_volumes: HashMap::new(),
+            input_gain: 1.0,
+            mic_test: false,
+            share_audio_source: SystemAudioSource::AllExceptSelf,
+            ptt_mode: false,
+            ptt_open: false,
+            share_volume: 1.0,
             audio: None,
             media: None,
             next_transport,
@@ -661,6 +761,20 @@ impl Core {
             keyframes: Arc::default(),
             present: Arc::default(),
             picture: PictureSlot::default(),
+            camera_supported: false,
+            camera: None,
+            camera_route: Arc::default(),
+            camera_low_route: Arc::default(),
+            camera_tracks: HashMap::new(),
+            cameras_on: HashMap::new(),
+            camera_view: (Vec::new(), Vec::new()),
+            camera_told: (Vec::new(), Vec::new()),
+            camera_shown: HashMap::new(),
+            camera_self_view: true,
+            camera_decoder: None,
+            camera_ssrcs: Arc::default(),
+            camera_decoder_route: Arc::default(),
+            camera_slots: PreviewSlots::default(),
         }
     }
 
@@ -722,6 +836,7 @@ impl Core {
             }
         }
         self.stop_share();
+        self.stop_camera();
         self.flush_leaves().await;
         self.unwatch();
         self.stop_audio();
@@ -910,6 +1025,10 @@ impl Core {
         self.screen_tracks.clear();
         self.screen_audio_tracks.clear();
         self.shares.clear();
+        self.camera_tracks.clear();
+        self.cameras_on.clear();
+        self.camera_told = Default::default();
+        self.sync_cameras();
         // Peer ids are per connection (accounts arrive in S5): the volumes and the
         // watched share cannot follow. Our own share keeps running and is announced again.
         self.unwatch();
@@ -1007,14 +1126,58 @@ impl Core {
                 self.leave_room();
                 self.want_room = None;
                 self.stop_audio();
+                self.mic_test = false;
                 self.auth_changed = true;
+            }
+            Command::SetInputGain(g) => {
+                self.input_gain = if g.is_finite() {
+                    g.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
+                let g = self.input_gain;
+                self.with_engine(|e| e.set_input_gain(g));
+            }
+            Command::MicTest(on) => {
+                if on && self.audio.is_none() {
+                    self.start_audio();
+                }
+                self.mic_test = on && self.audio.is_some();
+                self.with_engine(|e| e.set_monitor(on));
+                // Outside a call the devices were opened for the check only.
+                if !on && self.want_room.is_none() && self.audio.is_some() {
+                    self.stop_audio();
+                }
+                self.dirty = true;
+            }
+            Command::SetShareVolume(v) => {
+                self.share_volume = if v.is_finite() {
+                    v.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
+                self.sync_playback_volume();
             }
             Command::SetMuted(m) => {
                 if m != self.cfg.engine.muted {
                     crate::alerts::with(|a| a.mute_changed(m));
                 }
                 self.cfg.engine.muted = m;
-                self.with_engine(|e| e.set_muted(m));
+                let muted = self.engine_muted();
+                self.with_engine(|e| e.set_muted(muted));
+            }
+            Command::SetPushToTalkMode(on) => {
+                self.ptt_mode = on;
+                self.ptt_open = false;
+                let muted = self.engine_muted();
+                self.with_engine(|e| e.set_muted(muted));
+            }
+            Command::PushToTalk(held) => {
+                if self.ptt_mode && held != self.ptt_open {
+                    self.ptt_open = held;
+                    let muted = self.engine_muted();
+                    self.with_engine(|e| e.set_muted(muted));
+                }
             }
             Command::SetDsp(d) => {
                 self.cfg.engine.dsp = d;
@@ -1065,6 +1228,19 @@ impl Core {
                     self.sync_system_audio();
                 }
             }
+            Command::SetShareAudioSource(source) => {
+                if source != self.share_audio_source {
+                    self.share_audio_source = source;
+                    // A running capture of the other source stops; the next sync (now or
+                    // with the share) starts the right one.
+                    if let Some(c) = self.system_audio.take() {
+                        c.stop();
+                    }
+                    if self.share.is_some() {
+                        self.sync_system_audio();
+                    }
+                }
+            }
             Command::Watch(peer) => self.watch(peer),
             Command::SetWatchLayer(layer) => {
                 self.watch_layer = layer;
@@ -1076,6 +1252,23 @@ impl Core {
                 self.previews_visible = visible;
                 self.preview_first = first;
                 self.sync_previews();
+            }
+            Command::SetCameraSupport(on) => {
+                // Takes effect with the next media session.
+                self.camera_supported = on;
+                if !on {
+                    self.stop_camera();
+                }
+            }
+            Command::StartCamera(index) => self.start_camera(index),
+            Command::StopCamera => self.stop_camera(),
+            Command::SetCameraView { high, low } => {
+                self.camera_view = (high, low);
+                self.sync_cameras();
+            }
+            Command::SetCameraSelfView(on) => {
+                self.camera_self_view = on;
+                self.sync_cameras();
             }
             Command::Quit => {
                 self.leave_room();
@@ -1094,6 +1287,12 @@ impl Core {
         (self.remote_volume * own).clamp(0.0, 4.0)
     }
 
+    /// Engine gain of the watched share's sound: the member's gain × the share volume.
+    pub(super) fn share_gain(&self) -> f32 {
+        let member = self.watching.as_deref().map_or(0.0, |p| self.gain(p));
+        (member * self.share_volume).clamp(0.0, 4.0)
+    }
+
     fn sync_playback_volume(&mut self) {
         let mut peers: Vec<(PeerId, f32)> = self
             .tracks
@@ -1101,7 +1300,7 @@ impl Core {
             .map(|(peer, ssrc)| (PeerId::from(*ssrc), self.gain(peer)))
             .collect();
         if let Some(ssrc) = self.watched_audio {
-            let volume = self.watching.as_deref().map_or(0.0, |p| self.gain(p));
+            let volume = self.share_gain();
             peers.push((PeerId::from(ssrc), volume));
         }
         self.with_engine(|e| {
@@ -1129,7 +1328,12 @@ impl Core {
         }
         self.end_media();
         self.stop_share();
+        self.stop_camera();
         self.unwatch();
+        self.camera_tracks.clear();
+        self.cameras_on.clear();
+        self.camera_told = Default::default();
+        self.sync_cameras();
         self.screen_tracks.clear();
         self.screen_audio_tracks.clear();
         self.preview_tracks.clear();
@@ -1171,6 +1375,7 @@ impl Core {
         }
         self.adapt_share();
         self.adapt_voice();
+        self.publish_cameras();
         // The size, rate or bitrate the server knows is behind (adaptation, fitting).
         if let Some(s) = &self.share {
             let st = s.share.stats();
@@ -1220,6 +1425,8 @@ impl Core {
         self.snap.room = self.want_room.clone();
         self.snap.joined = self.joined.is_some();
         self.snap.engine = self.audio.as_ref().map(|a| a.engine.status());
+        self.snap.mic_test = self.mic_test;
+        self.snap.ptt = self.ptt_mode.then_some(self.ptt_open);
         let mut members: Vec<(&u64, &String, &String)> = self
             .members
             .iter()

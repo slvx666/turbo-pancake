@@ -599,6 +599,9 @@ fn chat_message_field_numbers_are_pinned() {
         edited_at_ms: 10,
         deleted: true,
         attachment: None,
+        service: None,
+        sticker: String::new(),
+        ..Default::default()
     };
     assert_eq!(
         m.encode_to_vec(),
@@ -612,6 +615,8 @@ fn chat_message_field_numbers_are_pinned() {
         body: "b".into(),
         reply_to_id: "r".into(),
         attachment_id: String::new(),
+        sticker: String::new(),
+        ..Default::default()
     };
     assert_eq!(
         send.encode_to_vec(),
@@ -800,4 +805,563 @@ fn conversation_call_contracts_are_additive_and_pinned() {
         .encode_to_vec(),
         vec![24, 7, 32, 2]
     );
+}
+
+#[test]
+fn phase1_service_lines_and_clear_are_additive_and_pinned() {
+    // ChatMessage.service = 14 { code = 1, target_user_id = 2, target_display_name = 3,
+    // text = 4, duration_ms = 5 }.
+    let m = v1::ChatMessage {
+        service: Some(v1::ServiceEvent {
+            code: v1::ServiceCode::CallEnded as i32,
+            target_user_id: "u".into(),
+            target_display_name: "n".into(),
+            text: "t".into(),
+            duration_ms: 7,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        m.encode_to_vec(),
+        vec![
+            0x72, 13, 0x08, 6, 0x12, 1, b'u', 0x1A, 1, b'n', 0x22, 1, b't', 0x28, 7
+        ]
+    );
+    use v1::ServiceCode as C;
+    let codes = [
+        (C::GroupCreated, 1),
+        (C::MemberAdded, 2),
+        (C::MemberRemoved, 3),
+        (C::MemberLeft, 4),
+        (C::GroupRenamed, 5),
+        (C::CallEnded, 6),
+        (C::CallMissed, 7),
+        (C::CallDeclined, 8),
+    ];
+    for (c, n) in codes {
+        assert_eq!(c as i32, n);
+    }
+    let conv = v1::Conversation {
+        cleared_sequence: 3,
+        ..Default::default()
+    };
+    assert_eq!(conv.encode_to_vec(), vec![0x50, 3]);
+    assert_eq!(
+        v1::ClearHistoryRequest { hide: true }.encode_to_vec(),
+        vec![0x08, 1]
+    );
+    // Stickers: ChatMessage.sticker = 15, SendMessageRequest.sticker = 5.
+    let m = v1::ChatMessage {
+        sticker: "aga".into(),
+        ..Default::default()
+    };
+    assert_eq!(m.encode_to_vec(), vec![0x7A, 3, b'a', b'g', b'a']);
+    let send = v1::SendMessageRequest {
+        sticker: "aga".into(),
+        ..Default::default()
+    };
+    assert_eq!(send.encode_to_vec(), vec![0x2A, 3, b'a', b'g', b'a']);
+    assert!(turbo_pancake_protocol::valid_sticker("sad_smile"));
+    assert!(!turbo_pancake_protocol::valid_sticker("Sad"));
+    // An old message without the field still decodes (and the other way round).
+    let old = v1::ChatMessage::decode(&[0x3A, 1, b'b'][..]).unwrap();
+    assert!(old.service.is_none());
+}
+
+/// Key of a field: `(number << 3) | wire type` as a varint (0 = varint, 2 = bytes).
+fn key(field: u32, wire: u32) -> Vec<u8> {
+    let mut v = u64::from((field << 3) | wire);
+    let mut out = Vec::new();
+    loop {
+        let b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return out;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// One varint field.
+fn int(field: u32, value: u8) -> Vec<u8> {
+    let mut v = key(field, 0);
+    v.push(value);
+    v
+}
+
+/// One length-delimited field.
+fn bytes(field: u32, value: &[u8]) -> Vec<u8> {
+    let mut v = key(field, 2);
+    v.push(value.len() as u8);
+    v.extend_from_slice(value);
+    v
+}
+
+#[test]
+fn phases_2_4_5_fields_are_additive_and_pinned() {
+    // User 5..=10 and the presence enum.
+    let u = v1::User {
+        avatar: "h".into(),
+        presence: v1::UserPresence::Dnd as i32,
+        status_text: "s".into(),
+        status_expires_at_ms: 3,
+        last_seen_at_ms: 4,
+        about: "a".into(),
+        ..Default::default()
+    };
+    let want = [
+        bytes(5, b"h"),
+        int(6, 2),
+        bytes(7, b"s"),
+        int(8, 3),
+        int(9, 4),
+        bytes(10, b"a"),
+    ]
+    .concat();
+    assert_eq!(u.encode_to_vec(), want);
+    use v1::UserPresence as P;
+    for (p, n) in [
+        (P::Unspecified, 0),
+        (P::Online, 1),
+        (P::Dnd, 2),
+        (P::Invisible, 3),
+    ] {
+        assert_eq!(p as i32, n);
+    }
+    assert_eq!(
+        v1::UpdateProfileRequest {
+            display_name: String::new(),
+            about: Some(String::new())
+        }
+        .encode_to_vec(),
+        bytes(2, b""),
+        "an explicitly empty `about` is sent (optional)"
+    );
+    assert_eq!(
+        v1::SetStatusRequest {
+            presence: 3,
+            text: "t".into(),
+            expires_at_ms: 5
+        }
+        .encode_to_vec(),
+        [int(1, 3), bytes(2, b"t"), int(3, 5)].concat()
+    );
+    assert_eq!(
+        v1::PrivacySettings {
+            last_seen_hidden: true
+        }
+        .encode_to_vec(),
+        int(1, 1)
+    );
+
+    // Conversation 11..=15 and its settings.
+    let c = v1::Conversation {
+        unread_mentions: 1,
+        muted_until_ms: 2,
+        pinned_at_ms: 3,
+        saved: true,
+        avatar: "h".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        c.encode_to_vec(),
+        [
+            int(11, 1),
+            int(12, 2),
+            int(13, 3),
+            int(14, 1),
+            bytes(15, b"h")
+        ]
+        .concat()
+    );
+    assert_eq!(
+        v1::ConversationSettings {
+            muted_until_ms: Some(0),
+            pinned: Some(false)
+        }
+        .encode_to_vec(),
+        [int(1, 0), int(2, 0)].concat(),
+        "explicit values (optional) go on the wire even when zero"
+    );
+    assert_eq!(turbo_pancake_protocol::MUTED_FOREVER, -1);
+
+    // Attachment 7..=13.
+    let a = v1::Attachment {
+        width: 1,
+        height: 2,
+        thumbnail: true,
+        preview: vec![9],
+        voice: true,
+        duration_ms: 4,
+        waveform: vec![8],
+        ..Default::default()
+    };
+    assert_eq!(
+        a.encode_to_vec(),
+        [
+            int(7, 1),
+            int(8, 2),
+            int(9, 1),
+            bytes(10, &[9]),
+            int(11, 1),
+            int(12, 4),
+            bytes(13, &[8])
+        ]
+        .concat()
+    );
+
+    // ChatMessage 16..=23 with ForwardInfo and Reaction.
+    let m = v1::ChatMessage {
+        attachments: vec![v1::Attachment {
+            width: 1,
+            ..Default::default()
+        }],
+        forwarded_from: Some(v1::ForwardInfo {
+            user_id: "u".into(),
+            display_name: "n".into(),
+        }),
+        reactions: vec![v1::Reaction {
+            emoji: "e".into(),
+            user_ids: vec!["x".into()],
+        }],
+        pinned_at_ms: 5,
+        pinned_by: "p".into(),
+        mentions: vec!["m".into()],
+        mention_all: true,
+        hidden: true,
+        ..Default::default()
+    };
+    let want = [
+        bytes(16, &int(7, 1)),
+        bytes(17, &[bytes(1, b"u"), bytes(2, b"n")].concat()),
+        bytes(18, &[bytes(1, b"e"), bytes(2, b"x")].concat()),
+        int(19, 5),
+        bytes(20, b"p"),
+        bytes(21, b"m"),
+        int(22, 1),
+        int(23, 1),
+    ]
+    .concat();
+    assert_eq!(m.encode_to_vec(), want);
+    // Service lines: two new codes and ServiceEvent.message_id = 6.
+    assert_eq!(v1::ServiceCode::MessagePinned as i32, 9);
+    assert_eq!(v1::ServiceCode::GroupAvatar as i32, 10);
+    assert_eq!(
+        v1::ServiceEvent {
+            message_id: "i".into(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        bytes(6, b"i")
+    );
+
+    // Requests.
+    assert_eq!(
+        v1::SendMessageRequest {
+            attachment_ids: vec!["a".into()],
+            forward_from_id: "f".into(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        [bytes(6, b"a"), bytes(7, b"f")].concat()
+    );
+    assert_eq!(
+        v1::ReactRequest {
+            emoji: "e".into(),
+            remove: true
+        }
+        .encode_to_vec(),
+        [bytes(1, b"e"), int(2, 1)].concat()
+    );
+    assert_eq!(v1::PinRequest { pinned: true }.encode_to_vec(), int(1, 1));
+    assert_eq!(
+        v1::HideMessagesRequest {
+            message_ids: vec!["i".into()]
+        }
+        .encode_to_vec(),
+        bytes(1, b"i")
+    );
+    assert_eq!(
+        v1::SearchResult {
+            messages: vec![v1::ChatMessage {
+                body: "b".into(),
+                ..Default::default()
+            }],
+            next_cursor: "c".into()
+        }
+        .encode_to_vec(),
+        [bytes(1, &bytes(7, b"b")), bytes(2, b"c")].concat()
+    );
+    assert_eq!(
+        v1::LinkPreview {
+            url: "u".into(),
+            title: "t".into(),
+            description: "d".into(),
+            site_name: "s".into()
+        }
+        .encode_to_vec(),
+        [
+            bytes(1, b"u"),
+            bytes(2, b"t"),
+            bytes(3, b"d"),
+            bytes(4, b"s")
+        ]
+        .concat()
+    );
+
+    // Events: TypingChanged = envelope field 36, PresenceChanged 3..=6.
+    let env = v1::ServerEnvelope {
+        protocol_version: 0,
+        request_id: 0,
+        event_id: 0,
+        body: Some(S::Typing(v1::TypingChanged {
+            conversation_id: "c".into(),
+            user_id: "u".into(),
+        })),
+    };
+    assert_eq!(
+        env.encode_to_vec(),
+        bytes(36, &[bytes(1, b"c"), bytes(2, b"u")].concat())
+    );
+    let p = v1::PresenceChanged {
+        user_id: String::new(),
+        online: false,
+        presence: 2,
+        status_text: "s".into(),
+        status_expires_at_ms: 7,
+        last_seen_at_ms: 9,
+        activity: String::new(),
+    };
+    assert_eq!(
+        p.encode_to_vec(),
+        [int(3, 2), bytes(4, b"s"), int(5, 7), int(6, 9)].concat()
+    );
+
+    // Limits shared by server and clients.
+    use turbo_pancake_protocol as pr;
+    assert_eq!(
+        (
+            pr::MAX_ALBUM,
+            pr::MAX_REACTIONS_PER_MEMBER,
+            pr::MAX_REACTIONS_PER_MESSAGE
+        ),
+        (10, 3, 20)
+    );
+    assert_eq!((pr::TYPING_INTERVAL_MS, pr::TYPING_TTL_MS), (4_000, 6_000));
+    assert_eq!((pr::AVATAR_SMALL, pr::AVATAR_LARGE), (64, 256));
+
+    // Old messages (no new fields) still decode, new ones decode on old layouts.
+    let old = v1::ChatMessage::decode(&[0x3A, 1, b'b'][..]).unwrap();
+    assert!(old.attachments.is_empty() && old.reactions.is_empty() && !old.hidden);
+    let old_user = v1::User::decode(&bytes(1, b"id")[..]).unwrap();
+    assert_eq!(old_user.presence, 0, "older servers mean online");
+}
+
+#[test]
+fn phase_3_fields_are_additive_and_pinned() {
+    // "Now playing": User 11, PresenceChanged 7, the request body.
+    let u = v1::User {
+        activity: "g".into(),
+        ..Default::default()
+    };
+    assert_eq!(u.encode_to_vec(), bytes(11, b"g"));
+    let p = v1::PresenceChanged {
+        activity: "g".into(),
+        ..Default::default()
+    };
+    assert_eq!(p.encode_to_vec(), bytes(7, b"g"));
+    assert_eq!(
+        v1::ActivityRequest {
+            activity: "g".into()
+        }
+        .encode_to_vec(),
+        bytes(1, b"g")
+    );
+
+    // Voice state of a participant: CallParticipant 3..=6.
+    let part = v1::CallParticipant {
+        user_id: String::new(),
+        peer_id: String::new(),
+        muted: true,
+        deafened: true,
+        sharing: true,
+        joined_at_ms: 5,
+        camera: false,
+    };
+    let part_bytes = [int(3, 1), int(4, 1), int(5, 1), int(6, 5)].concat();
+    assert_eq!(part.encode_to_vec(), part_bytes);
+    // ConversationCall 8..=10.
+    let call = v1::ConversationCall {
+        voice_channel: true,
+        started_at_ms: 7,
+        echo: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        call.encode_to_vec(),
+        [int(8, 1), int(9, 7), int(10, 1)].concat()
+    );
+    // Conversation 16: the call in the snapshot.
+    let c = v1::Conversation {
+        voice: Some(v1::ConversationCall {
+            voice_channel: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(c.encode_to_vec(), bytes(16, &int(8, 1)));
+    // The state request.
+    assert_eq!(
+        v1::CallVoiceState {
+            participation_id: "p".into(),
+            muted: true,
+            deafened: true,
+            sharing: true,
+            camera: false,
+        }
+        .encode_to_vec(),
+        [bytes(1, b"p"), int(2, 1), int(3, 1), int(4, 1)].concat()
+    );
+    // The new event: envelope field 37.
+    let env = v1::ServerEnvelope {
+        protocol_version: 0,
+        request_id: 0,
+        event_id: 0,
+        body: Some(S::CallParticipantUpdated(v1::ConversationCall {
+            echo: true,
+            ..Default::default()
+        })),
+    };
+    assert_eq!(env.encode_to_vec(), bytes(37, &int(10, 1)));
+    // The voice chat's history line.
+    assert_eq!(v1::ServiceCode::VoiceStarted as i32, 11);
+
+    use turbo_pancake_protocol as pr;
+    assert_eq!((pr::ECHO_DELAY_MS, pr::ECHO_MAX_MS), (1_500, 60_000));
+    assert_eq!(pr::ECHO_ROOM_PREFIX, "call_echo_");
+    assert!(pr::validate_activity("Dota 2").is_ok());
+    assert!(
+        pr::validate_activity(
+            "a
+b"
+        )
+        .is_err()
+    );
+    assert!(pr::validate_activity(&"x".repeat(65)).is_err());
+
+    // Old peers: a call without the new fields is a plain call; a participant without
+    // them is unmuted.
+    let old = v1::ConversationCall::decode(&bytes(1, b"c")[..]).unwrap();
+    assert!(!old.voice_channel && !old.echo && old.started_at_ms == 0);
+    let old_part = v1::CallParticipant::decode(&bytes(1, b"u")[..]).unwrap();
+    assert!(!old_part.muted && !old_part.deafened && !old_part.sharing);
+}
+
+#[test]
+fn phase_3_5_camera_fields_are_additive_and_pinned() {
+    use turbo_pancake_protocol as pr;
+    // Voice state: CallParticipant 7, CallVoiceState 5.
+    let part = v1::CallParticipant {
+        camera: true,
+        ..Default::default()
+    };
+    assert_eq!(part.encode_to_vec(), int(7, 1));
+    let st = v1::CallVoiceState {
+        camera: true,
+        ..Default::default()
+    };
+    assert_eq!(st.encode_to_vec(), int(5, 1));
+    // Track kinds 4 and 5.
+    assert_eq!(v1::TrackKind::Camera as i32, 4);
+    assert_eq!(v1::TrackKind::CameraLow as i32, 5);
+    // Client envelope 21 / 22, server envelope 38.
+    let cam = v1::CameraState {
+        room_id: "r".into(),
+        active: true,
+        width: 2,
+        height: 3,
+        fps: 4,
+        low: true,
+    };
+    let cam_bytes = [
+        bytes(1, b"r"),
+        int(2, 1),
+        int(3, 2),
+        int(4, 3),
+        int(5, 4),
+        int(6, 1),
+    ]
+    .concat();
+    assert_eq!(cam.encode_to_vec(), cam_bytes);
+    let env = v1::ClientEnvelope {
+        protocol_version: 0,
+        request_id: 0,
+        body: Some(v1::client_envelope::Body::Camera(cam.clone())),
+    };
+    assert_eq!(env.encode_to_vec(), bytes(21, &cam_bytes));
+    let sub = v1::SubscribeCameras {
+        room_id: "r".into(),
+        high: vec!["a".into()],
+        low: vec!["b".into()],
+    };
+    let sub_bytes = [bytes(1, b"r"), bytes(2, b"a"), bytes(3, b"b")].concat();
+    assert_eq!(sub.encode_to_vec(), sub_bytes);
+    let env = v1::ClientEnvelope {
+        protocol_version: 0,
+        request_id: 0,
+        body: Some(v1::client_envelope::Body::SubscribeCameras(sub.clone())),
+    };
+    assert_eq!(env.encode_to_vec(), bytes(22, &sub_bytes));
+    let peer = v1::PeerCamera {
+        room_id: "r".into(),
+        peer_id: "p".into(),
+        active: true,
+        ..Default::default()
+    };
+    let env = v1::ServerEnvelope {
+        protocol_version: 0,
+        request_id: 0,
+        event_id: 0,
+        body: Some(S::PeerCamera(peer)),
+    };
+    assert_eq!(
+        env.encode_to_vec(),
+        bytes(38, &[bytes(1, b"r"), bytes(2, b"p"), int(3, 1)].concat())
+    );
+    // Validation.
+    assert!(pr::validate_camera_state(&cam).is_ok());
+    assert!(
+        pr::validate_camera_state(&v1::CameraState {
+            room_id: "r".into(),
+            ..Default::default()
+        })
+        .is_ok(),
+        "off needs no size"
+    );
+    assert!(
+        pr::validate_camera_state(&v1::CameraState {
+            width: 4000,
+            ..cam.clone()
+        })
+        .is_err()
+    );
+    assert!(pr::validate_subscribe_cameras(&sub).is_ok());
+    assert!(
+        pr::validate_subscribe_cameras(&v1::SubscribeCameras {
+            low: vec!["a".into()],
+            ..sub.clone()
+        })
+        .is_err(),
+        "one peer in both lists"
+    );
+    assert_eq!(
+        pr::MAX_HIGH_CAMERAS,
+        4,
+        "equal to media-sfu MAX_HIGH_CAMERAS"
+    );
+    // Old peers: a participant without the field has no camera.
+    let old = v1::CallParticipant::decode(&bytes(1, b"u")[..]).unwrap();
+    assert!(!old.camera);
 }

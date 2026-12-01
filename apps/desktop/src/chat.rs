@@ -73,6 +73,23 @@ pub struct ConversationRowData {
     pub avatar: i32,
     /// When the last message came: "14:05", "вчера", "12.11" ("" without messages).
     pub last_time: String,
+    /// The unsent draft (first line), shown as "Черновик: …".
+    pub draft: String,
+    /// Unanswered calls to this user since the last read.
+    pub missed: i32,
+    /// 2.x: "печатает…" ("" = nobody), muted, unread mentions, pinned by this user.
+    pub typing: String,
+    pub muted: bool,
+    pub mentions: i32,
+    pub pinned: bool,
+}
+
+/// Does the conversation match the sidebar search ("" matches everything)? Case- and
+/// "ё"-insensitive, by title and @username.
+pub fn matches_search(row: &ConversationRowData, query: &str) -> bool {
+    let norm = |s: &str| s.to_lowercase().replace('ё', "е");
+    let q = norm(query.trim().trim_start_matches('@'));
+    q.is_empty() || norm(&row.title).contains(&q) || norm(&row.username).contains(&q)
 }
 
 pub fn conversation_rows(
@@ -107,9 +124,86 @@ pub fn conversation_rows(
                 } else {
                     String::new()
                 },
+                draft: c
+                    .draft
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(80)
+                    .collect(),
+                missed: c.missed_calls.min(i64::from(i32::MAX)) as i32,
+                typing: typing_text(&c.typing, group),
+                muted: c.muted,
+                mentions: c.unread_mentions.min(i64::from(i32::MAX)) as i32,
+                pinned: c.pinned_at_ms > 0,
             }
         })
         .collect()
+}
+
+/// "печатает…" in a direct chat; in a group "Вера печатает…", "Вера и Борис печатают…",
+/// "3 человека печатают…". "" when nobody types.
+pub fn typing_text(names: &[String], group: bool) -> String {
+    match names {
+        [] => String::new(),
+        [_] if !group => "печатает…".into(),
+        [a] => format!("{a} печатает…"),
+        [a, b] => format!("{a} и {b} печатают…"),
+        more => format!("{} человека печатают…", more.len()),
+    }
+}
+
+/// "был(а) в сети только что / 5 мин назад / сегодня в 14:05 / вчера в 21:30 /
+/// 12 ноября 2026 в 09:00" (the gender is unknown, like the service lines).
+pub fn last_seen_text(ms: i64, utc_offset_s: i32, now_ms: i64) -> String {
+    let ago = now_ms - ms;
+    if ago < 60_000 {
+        return "был(а) в сети только что".into();
+    }
+    if ago < 3_600_000 {
+        return format!("был(а) в сети {} мин назад", ago / 60_000);
+    }
+    format!(
+        "был(а) в сети {} в {}",
+        day_label(ms, utc_offset_s, now_ms).to_lowercase(),
+        clock(ms, utc_offset_s)
+    )
+}
+
+/// The header line under the name of a direct chat (2.x): "@bob · в сети · в отпуске" /
+/// "@bob · не беспокоить" / "@bob · был(а) в сети …". "" keeps the default line (group
+/// member count). Typing is shown in the list and above the composer, as in the mockup.
+pub fn status_line(c: &ConversationView, online: bool, utc_offset_s: i32, now_ms: i64) -> String {
+    let group = c.kind == turbo_pancake_protocol::v1::ConversationKind::Group;
+    if group || c.peer_username.is_empty() {
+        return String::new();
+    }
+    let presence = if online {
+        if c.peer_presence == turbo_pancake_protocol::v1::UserPresence::Dnd as i32 {
+            "не беспокоить".to_owned()
+        } else {
+            "в сети".to_owned()
+        }
+    } else if c.peer_last_seen_ms > 0 {
+        last_seen_text(c.peer_last_seen_ms, utc_offset_s, now_ms)
+    } else {
+        "не в сети".to_owned()
+    };
+    let mut line = format!("@{} · {presence}", c.peer_username);
+    if !c.peer_status_text.is_empty() {
+        line.push_str(" · ");
+        line.push_str(&c.peer_status_text);
+    }
+    line
+}
+
+/// "Борис печатает…" above the composer ("" when nobody types).
+pub fn typing_line(c: &ConversationView) -> String {
+    match c.typing.as_slice() {
+        [] => String::new(),
+        names => typing_text(names, true),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -121,6 +215,8 @@ pub struct MessageRowData {
     pub mine: bool,
     pub grouped: bool,
     pub has_reply: bool,
+    /// Id of the replied message (the jump target), "" when none.
+    pub reply_key: String,
     pub reply_author: String,
     pub reply_text: String,
     pub edited: bool,
@@ -136,23 +232,96 @@ pub struct MessageRowData {
     /// is the first one of its local day, else "".
     pub day: String,
     pub attachment: Option<turbo_pancake_protocol::v1::Attachment>,
+    // ---- Bubble feed (FEATURES_PLAN 2.3) ----
+    /// A line written by the server (group event, call): centred, no bubble.
+    pub service: bool,
+    /// A call line (handset icon; a click calls back).
+    pub call_line: bool,
+    /// A call to this user nobody answered (shown in the danger colour).
+    pub missed: bool,
+    /// The next message continues this series (no tail, no avatar under this one).
+    pub series_last: bool,
+    /// 0 none, 1 sending (clock), 2 sent ✓, 3 delivered ✓✓, 4 read ✓✓ accent, 5 failed.
+    pub ticks: i32,
+    /// The first message that was unread when the chat was opened ("НОВОЕ" above it).
+    pub new_divider: bool,
+    /// Only one to three emoji: shown large without a bubble.
+    pub emoji_only: bool,
+    /// The first http(s) link in the text ("" when none), opened on click.
+    pub link: String,
+    /// A sticker id from the app's pack ("" = none): drawn as a picture, no bubble.
+    pub sticker: String,
+    // ---- 2.x ----
+    /// (emoji, count, mine, "Борис, Вера").
+    pub reactions: Vec<(String, i32, bool, String)>,
+    /// "Переслано от Веры" ("" = not a forward).
+    pub forwarded: String,
+    pub pinned: bool,
+    /// Mentions this user (accent edge on the bubble).
+    pub mention: bool,
+    /// Own messages: "Прочитали: Борис, Вера" ("" = nobody yet or not own).
+    pub read_by: String,
+    /// Further files of an album (the first is shown).
+    pub more_files: i32,
 }
 
 /// Messages from one author within this window are shown without a new header.
 const GROUP_MS: i64 = 7 * 60 * 1000;
 
 pub fn message_rows(list: &[MessageView], utc_offset_s: i32, now_ms: i64) -> Vec<MessageRowData> {
+    message_rows_since(list, utc_offset_s, now_ms, None)
+}
+
+/// Two messages belong to one series (one header, one tail).
+fn same_series(p: &MessageView, m: &MessageView, utc_offset_s: i32) -> bool {
+    m.reply.is_none()
+        && p.service.is_none()
+        && m.service.is_none()
+        && local_day(p.created_at_ms, utc_offset_s) == local_day(m.created_at_ms, utc_offset_s)
+        && p.author_id == m.author_id
+        && (m.created_at_ms - p.created_at_ms).abs() < GROUP_MS
+}
+
+/// Like [`message_rows`]; `read_before`: the user's read position when the chat was
+/// opened, so the first newer message from someone else gets the "НОВОЕ" line.
+pub fn message_rows_since(
+    list: &[MessageView],
+    utc_offset_s: i32,
+    now_ms: i64,
+    read_before: Option<i64>,
+) -> Vec<MessageRowData> {
     let mut out: Vec<MessageRowData> = Vec::with_capacity(list.len());
+    let first_new = read_before.and_then(|read| {
+        list.iter()
+            .position(|m| !m.mine && m.server_sequence > read && m.server_sequence > 0)
+    });
     for (i, m) in list.iter().enumerate() {
         let prev = i.checked_sub(1).map(|p| &list[p]);
+        let next = list.get(i + 1);
         let new_day = prev.is_none_or(|p| {
             local_day(p.created_at_ms, utc_offset_s) != local_day(m.created_at_ms, utc_offset_s)
         });
-        let grouped = m.reply.is_none()
-            && !new_day
-            && prev.is_some_and(|p| {
-                p.author_id == m.author_id && (m.created_at_ms - p.created_at_ms).abs() < GROUP_MS
-            });
+        let new_divider = first_new == Some(i);
+        let grouped = !new_divider && prev.is_some_and(|p| same_series(p, m, utc_offset_s));
+        let series_last =
+            !next.is_some_and(|n| first_new != Some(i + 1) && same_series(m, n, utc_offset_s));
+        let ticks = match &m.state {
+            _ if m.service.is_some() => 0,
+            MessageState::Received => 0,
+            MessageState::Pending => 1,
+            MessageState::Sent => 2,
+            MessageState::Delivered => 3,
+            MessageState::Read => 4,
+            MessageState::Failed(_) => 5,
+        };
+        let (service, call_line, missed) = match &m.service {
+            Some(e) => (
+                true,
+                turbo_pancake_messenger_client::lines::is_call(e),
+                turbo_pancake_messenger_client::lines::is_missed_call(e, m.mine),
+            ),
+            None => (false, false, false),
+        };
         let (state, failed, error) = match &m.state {
             MessageState::Received => (String::new(), false, String::new()),
             MessageState::Pending => ("отправляется…".to_owned(), false, String::new()),
@@ -194,6 +363,11 @@ pub fn message_rows(list: &[MessageView], utc_offset_s: i32, now_ms: i64) -> Vec
         };
         out.push(MessageRowData {
             key: m.key.clone(),
+            reply_key: m
+                .reply
+                .as_ref()
+                .map(|r| r.message_id.clone())
+                .unwrap_or_default(),
             author: m.author_name.clone(),
             time: format_time(m.created_at_ms, utc_offset_s, now_ms),
             body: m.body.clone(),
@@ -220,9 +394,184 @@ pub fn message_rows(list: &[MessageView], utc_offset_s: i32, now_ms: i64) -> Vec
                 String::new()
             },
             attachment: m.attachment.clone(),
+            service,
+            call_line,
+            missed,
+            series_last,
+            ticks,
+            new_divider,
+            emoji_only: !service
+                && !m.deleted
+                && m.sticker.is_empty()
+                && m.attachment.is_none()
+                && emoji_only(&m.body),
+            sticker: if m.deleted {
+                String::new()
+            } else {
+                m.sticker.clone()
+            },
+            link: if service || m.deleted || !m.sticker.is_empty() {
+                String::new()
+            } else {
+                first_link(&m.body)
+            },
+            reactions: m
+                .reactions
+                .iter()
+                .map(|r| {
+                    (
+                        r.emoji.clone(),
+                        r.count.min(i32::MAX as usize) as i32,
+                        r.mine,
+                        r.names.join(", "),
+                    )
+                })
+                .collect(),
+            forwarded: m
+                .forwarded_from
+                .as_ref()
+                .map(|f| format!("Переслано от: {}", f.display_name))
+                .unwrap_or_default(),
+            pinned: m.pinned,
+            mention: m.mentions_me,
+            read_by: if m.read_by.is_empty() {
+                String::new()
+            } else {
+                format!("Прочитали: {}", m.read_by.join(", "))
+            },
+            more_files: m.attachments.len().saturating_sub(1).min(9) as i32,
         });
     }
     out
+}
+
+/// One to three emoji and nothing else (whitespace allowed between them).
+/// A member of the right panel's list (FEATURES_PLAN 2.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelMember {
+    pub user_id: String,
+    pub name: String,
+    pub online: bool,
+    pub in_voice: bool,
+}
+
+/// The right panel's order: in voice, then online, then the rest, each by name; the
+/// first member of each block carries its title ("В ГОЛОСЕ — 2"), the others "".
+pub fn panel_members(mut list: Vec<PanelMember>) -> Vec<(PanelMember, String)> {
+    let rank = |m: &PanelMember| {
+        if m.in_voice {
+            0
+        } else if m.online {
+            1
+        } else {
+            2
+        }
+    };
+    list.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    let count = |r| list.iter().filter(|m| rank(m) == r).count();
+    let counts = [count(0), count(1), count(2)];
+    let mut last = None;
+    list.iter()
+        .map(|m| {
+            let r = rank(m);
+            let header = if last == Some(r) {
+                String::new()
+            } else {
+                let title = ["В ГОЛОСЕ", "В СЕТИ", "НЕ В СЕТИ"][r];
+                format!("{title} — {}", counts[r])
+            };
+            last = Some(r);
+            (m.clone(), header)
+        })
+        .collect()
+}
+
+/// The default name of a new group from its members' names, like Discord:
+/// "Борис, Вера, Глеб" (more than three: "Борис, Вера, Глеб и ещё 2").
+pub fn default_group_title(names: &[String]) -> String {
+    let names: Vec<&str> = names
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    match names.len() {
+        0 => "Новая группа".to_owned(),
+        1..=3 => names.join(", "),
+        n => format!("{} и ещё {}", names[..3].join(", "), n - 3),
+    }
+}
+
+/// The conversation `delta` steps away from `current` in a list of `len` (wraps around;
+/// none open: the first or the last one).
+pub fn step_index(len: usize, current: Option<usize>, delta: i32) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let len = len as i64;
+    let next = match current {
+        Some(i) => (i as i64 + i64::from(delta)).rem_euclid(len),
+        None if delta >= 0 => 0,
+        None => len - 1,
+    };
+    Some(next as usize)
+}
+
+pub fn emoji_only(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let mut count = 0;
+    let mut joined = false;
+    for c in t.chars() {
+        let u = c as u32;
+        match u {
+            // Zero-width joiner: the next pictograph is part of the same emoji.
+            0x200D => joined = true,
+            // Variation selector, skin tones, keycap, tags: modifiers of the previous one.
+            0xFE0F | 0x1F3FB..=0x1F3FF | 0x20E3 | 0xE0020..=0xE007F => {}
+            _ if c.is_whitespace() => {}
+            0x1F000..=0x1FAFF
+            | 0x2600..=0x27BF
+            | 0x2B00..=0x2BFF
+            | 0x2300..=0x23FF
+            | 0x3030
+            | 0x303D
+            | 0x2190..=0x21FF
+            | 0x00A9
+            | 0x00AE
+            | 0x2122
+            | 0x2934
+            | 0x2935 => {
+                if !std::mem::take(&mut joined) {
+                    count += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    (1..=3).contains(&count)
+}
+
+/// The first `http://` or `https://` link in `text`, without trailing punctuation.
+pub fn first_link(text: &str) -> String {
+    let Some(start) = text.find("https://").or_else(|| text.find("http://")) else {
+        return String::new();
+    };
+    let rest = &text[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '«' | '»'))
+        .unwrap_or(rest.len());
+    let link = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '\'']);
+    if link.len() > "https://".len() && link.len() <= 2048 {
+        link.to_owned()
+    } else {
+        String::new()
+    }
 }
 
 fn local_day(ms: i64, utc_offset_s: i32) -> i64 {
@@ -352,6 +701,44 @@ impl Compose {
     }
 }
 
+/// What the server can do, in words (Settings → About).
+pub fn features_text(features: &[String]) -> String {
+    let has = |f: &str| features.iter().any(|x| x == f);
+    let mut can = Vec::new();
+    if has("attachments") {
+        can.push("файлы и фото");
+    }
+    if has("call_history") {
+        can.push("история звонков");
+    }
+    if has("leave_group") {
+        can.push("выход из групп");
+    }
+    if has("clear_history") {
+        can.push("очистка истории");
+    }
+    if has("reactions") {
+        can.push("реакции и закрепы");
+    }
+    if has("search") {
+        can.push("поиск");
+    }
+    if has("albums") {
+        can.push("альбомы и голосовые");
+    }
+    if has("avatars") {
+        can.push("аватарки и статусы");
+    }
+    if has("friends") {
+        can.push("друзья");
+    }
+    if can.is_empty() {
+        "Старый сервер: новые возможности появятся после его обновления.".to_owned()
+    } else {
+        format!("Поддерживает: {}.", can.join(", "))
+    }
+}
+
 /// Russian text for client errors coming from the server or the network.
 pub fn error_text(e: &str) -> String {
     match e {
@@ -362,6 +749,9 @@ pub fn error_text(e: &str) -> String {
         "you cannot call this user" => "Вы не можете позвонить этому пользователю".into(),
         "user is busy" => "Собеседник занят другим звонком".into(),
         "only the group creator can manage it" => "Только создатель может изменять группу".into(),
+        "only groups can be managed" => "Это действие доступно только в группе".into(),
+        "service messages cannot be changed" => "Служебные сообщения нельзя изменить".into(),
+        "current password is wrong" => "Текущий пароль неверный".into(),
         "group is full (100 members)" => "В группе уже 100 участников".into(),
         "cannot remove the group creator" => "Создателя группы удалить нельзя".into(),
         e if e.starts_with("group title must be") => {
@@ -401,6 +791,54 @@ pub fn error_text(e: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_panel_members_are_grouped_and_titled() {
+        let m = |name: &str, online, in_voice| PanelMember {
+            user_id: name.to_lowercase(),
+            name: name.into(),
+            online,
+            in_voice,
+        };
+        let rows = panel_members(vec![
+            m("Вера", true, false),
+            m("Глеб", false, false),
+            m("борис", true, true),
+            m("Алиса", true, true),
+            m("Дина", false, false),
+        ]);
+        let names: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(m, h)| (m.name.as_str(), h.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("Алиса", "В ГОЛОСЕ — 2"),
+                ("борис", ""),
+                ("Вера", "В СЕТИ — 1"),
+                ("Глеб", "НЕ В СЕТИ — 2"),
+                ("Дина", ""),
+            ]
+        );
+        assert!(panel_members(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn group_titles_and_conversation_steps() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(default_group_title(&n(&["Борис", "Вера"])), "Борис, Вера");
+        assert_eq!(
+            default_group_title(&n(&["Борис", "Вера", "Глеб", "Дина", "Ева"])),
+            "Борис, Вера, Глеб и ещё 2"
+        );
+        assert_eq!(default_group_title(&n(&[" "])), "Новая группа");
+        assert_eq!(step_index(3, Some(2), 1), Some(0));
+        assert_eq!(step_index(3, Some(0), -1), Some(2));
+        assert_eq!(step_index(3, None, 1), Some(0));
+        assert_eq!(step_index(3, None, -1), Some(2));
+        assert_eq!(step_index(0, None, 1), None);
+    }
     use turbo_pancake_messenger_client::ReplyView;
 
     #[test]
@@ -498,7 +936,140 @@ mod tests {
             server_sequence: 1,
             pending_nonce: String::new(),
             attachment: None,
+            service: None,
+            sticker: String::new(),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn bubble_series_ticks_new_line_and_service_rows() {
+        let mut list = vec![
+            msg("a", "bob", 0, MessageState::Received),
+            msg("b", "bob", 60_000, MessageState::Received),
+            msg("c", "bob", 90_000, MessageState::Received),
+            msg("d", "me", 120_000, MessageState::Read),
+            msg("e", "me", 130_000, MessageState::Pending),
+            msg("f", "bob", 140_000, MessageState::Received),
+        ];
+        for (i, m) in list.iter_mut().enumerate() {
+            m.server_sequence = i as i64 + 1;
+        }
+        list[5].service = Some(turbo_pancake_protocol::v1::ServiceEvent {
+            code: turbo_pancake_protocol::v1::ServiceCode::CallMissed as i32,
+            ..Default::default()
+        });
+        // Read up to "b" when opened: "c" is the first new one and starts a series.
+        let rows = message_rows_since(&list, 0, 0, Some(2));
+        assert!(!rows[0].grouped && !rows[0].series_last);
+        assert!(
+            rows[1].grouped && rows[1].series_last,
+            "the new line breaks the series"
+        );
+        assert!(rows[2].new_divider && !rows[2].grouped && rows[2].series_last);
+        assert_eq!(rows.iter().filter(|r| r.new_divider).count(), 1);
+        assert_eq!((rows[3].ticks, rows[4].ticks), (4, 1));
+        assert!(!rows[3].series_last && rows[4].series_last);
+        assert!(rows[5].service && rows[5].call_line && rows[5].missed);
+        assert_eq!(rows[5].ticks, 0);
+        assert!(!rows[5].grouped, "service lines stand alone");
+        assert!(message_rows(&list, 0, 0).iter().all(|r| !r.new_divider));
+    }
+
+    #[test]
+    fn typing_status_and_extras_of_2x() {
+        let names = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(typing_text(&[], false), "");
+        assert_eq!(typing_text(&names(&["Вера"]), false), "печатает…");
+        assert_eq!(typing_text(&names(&["Вера"]), true), "Вера печатает…");
+        assert_eq!(
+            typing_text(&names(&["Вера", "Борис"]), true),
+            "Вера и Борис печатают…"
+        );
+        assert_eq!(
+            typing_text(&names(&["a", "b", "c"]), true),
+            "3 человека печатают…"
+        );
+        let now = 86_400_000 * 20_000 + 12 * 3_600_000;
+        assert_eq!(
+            last_seen_text(now - 30_000, 0, now),
+            "был(а) в сети только что"
+        );
+        assert_eq!(
+            last_seen_text(now - 5 * 60_000, 0, now),
+            "был(а) в сети 5 мин назад"
+        );
+        assert_eq!(
+            last_seen_text(now - 2 * 3_600_000, 0, now),
+            "был(а) в сети сегодня в 10:00"
+        );
+        assert_eq!(
+            last_seen_text(now - 24 * 3_600_000, 0, now),
+            "был(а) в сети вчера в 12:00"
+        );
+        let mut c = ConversationView {
+            peer_username: "bob".into(),
+            ..Default::default()
+        };
+        assert_eq!(status_line(&c, true, 0, now), "@bob · в сети");
+        c.peer_presence = turbo_pancake_protocol::v1::UserPresence::Dnd as i32;
+        c.peer_status_text = "в отпуске".into();
+        assert_eq!(
+            status_line(&c, true, 0, now),
+            "@bob · не беспокоить · в отпуске"
+        );
+        c.peer_last_seen_ms = now - 120_000;
+        assert_eq!(
+            status_line(&c, false, 0, now),
+            "@bob · был(а) в сети 2 мин назад · в отпуске"
+        );
+        c.typing = names(&["Борис"]);
+        assert!(
+            status_line(&c, true, 0, now).starts_with("@bob"),
+            "typing is not in the header"
+        );
+        assert_eq!(typing_line(&c), "Борис печатает…");
+
+        let mut m = msg("a", "me", 0, MessageState::Read);
+        m.reactions = vec![turbo_pancake_messenger_client::ReactionView {
+            emoji: "👍".into(),
+            count: 2,
+            mine: true,
+            names: names(&["Я", "Борис"]),
+        }];
+        m.forwarded_from = Some(turbo_pancake_protocol::v1::ForwardInfo {
+            user_id: "v".into(),
+            display_name: "Вера".into(),
+        });
+        m.pinned = true;
+        m.read_by = names(&["Борис", "Вера"]);
+        m.attachments = vec![Default::default(), Default::default(), Default::default()];
+        let row = &message_rows(&[m], 0, 0)[0];
+        assert_eq!(
+            row.reactions,
+            vec![("👍".into(), 2, true, "Я, Борис".into())]
+        );
+        assert_eq!(row.forwarded, "Переслано от: Вера");
+        assert!(row.pinned);
+        assert_eq!(row.read_by, "Прочитали: Борис, Вера");
+        assert_eq!(row.more_files, 2);
+    }
+
+    #[test]
+    fn big_emoji_and_links() {
+        for yes in ["👍", "😂😂", " 🔥 ❤️ 🎉 ", "👨‍👩‍👧", "👍🏽"] {
+            assert!(emoji_only(yes), "{yes}");
+        }
+        for no in ["", "ок 👍", "👍👍👍👍", "1", "hi"] {
+            assert!(!emoji_only(no), "{no}");
+        }
+        assert_eq!(
+            first_link("смотри https://example.com/a?b=1, круто"),
+            "https://example.com/a?b=1"
+        );
+        assert_eq!(first_link("(http://x.test/path)."), "http://x.test/path");
+        assert_eq!(first_link("нет ссылки https://"), "");
+        assert_eq!(first_link("просто текст"), "");
     }
 
     #[test]

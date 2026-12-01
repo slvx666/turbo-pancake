@@ -44,6 +44,7 @@ fn client(role: Role, mic_on: bool, send_loss: f32) -> Client {
             noise_suppression: false,
             echo_cancellation: false,
             auto_gain: false,
+            voice_isolation: false,
         },
         ..EngineConfig::default()
     };
@@ -90,7 +91,9 @@ fn relay(from: &mut Client, to: &Client) {
             CallEvent::Signal(LocalSignal::Answer(s)) => to.driver.remote_answer(s).unwrap(),
             CallEvent::Signal(LocalSignal::Candidate(c)) => to.driver.remote_candidate(c).unwrap(),
             CallEvent::State(s) => from.states.push(s),
-            CallEvent::KeyframeRequested | CallEvent::PreviewKeyframeRequested => {}
+            CallEvent::KeyframeRequested
+            | CallEvent::PreviewKeyframeRequested
+            | CallEvent::CameraKeyframeRequested { .. } => {}
         }
     }
 }

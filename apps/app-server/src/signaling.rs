@@ -24,7 +24,8 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use turbo_pancake_media_sfu::{
-    Layer, LayerChoice, LayerReason, Link, PeerSink, ShareInfo, Subscription, Track, TrackKind,
+    CameraOn, Layer, LayerChoice, LayerReason, Link, PeerSink, ShareInfo, Subscription, Track,
+    TrackKind,
 };
 use turbo_pancake_protocol::{self as proto, DecodeError, v1};
 use v1::client_envelope::Body as C;
@@ -111,6 +112,8 @@ impl PeerSink for WsSink {
             TrackKind::Screen => v1::TrackKind::Screen,
             TrackKind::ScreenAudio => v1::TrackKind::ScreenAudio,
             TrackKind::ScreenPreview => v1::TrackKind::ScreenPreview,
+            TrackKind::Camera => v1::TrackKind::Camera,
+            TrackKind::CameraLow => v1::TrackKind::CameraLow,
         } as i32;
         let body = if published {
             S::TrackPublished(v1::TrackPublished {
@@ -145,6 +148,22 @@ impl PeerSink for WsSink {
                 fps: s.fps,
                 bitrate_kbps: s.bitrate_kbps,
                 preview: s.preview,
+            }),
+        );
+    }
+
+    fn camera(&mut self, peer: &str, camera: Option<CameraOn>) {
+        let c = camera.unwrap_or_default();
+        self.handle.send(
+            0,
+            S::PeerCamera(v1::PeerCamera {
+                room_id: self.room.clone(),
+                peer_id: peer.to_owned(),
+                active: camera.is_some(),
+                width: c.width,
+                height: c.height,
+                fps: c.fps,
+                low: c.low,
             }),
         );
     }
@@ -474,6 +493,7 @@ async fn connection(socket: WebSocket, state: AppState, _permit: OwnedSemaphoreP
         && state.registry.unregister(u.user_id, u.conn_id)
         && let Some(pool) = &state.db
     {
+        crate::events::touch_last_seen(pool, &state.registry, u.user_id).await;
         crate::events::announce_presence(pool.clone(), state.registry.clone(), u.user_id);
     }
     tracing::debug!(peer = ?session.peer_id, ?reason, "connection closed");
@@ -538,6 +558,7 @@ async fn handle_frame(bytes: &[u8], s: &mut Session, state: &AppState) -> Flow {
         }
         let id = hub.new_peer_id();
         let mut user = None;
+        let mut signed = None;
         if hello.auth_token.is_empty() {
             if !cfg.anonymous_calls {
                 s.reply_error(rid, ErrorCode::Unauthenticated, "sign in first");
@@ -571,19 +592,11 @@ async fn handle_frame(bytes: &[u8], s: &mut Session, state: &AppState) -> Flow {
                 return Flow::Close;
             };
             s.display_name = row.display_name.clone();
-            let (conn_id, first) =
-                state
-                    .registry
-                    .register(auth.user_id, auth.session_id, s.handle());
-            s.user = Some(SignedIn {
-                user_id: auth.user_id,
-                session_id: auth.session_id,
-                conn_id,
-            });
-            if first {
-                crate::events::announce_presence(pool, state.registry.clone(), auth.user_id);
-            }
-            user = Some(row.to_proto(true));
+            state
+                .registry
+                .set_invisible(row.id, row.presence == "invisible");
+            user = Some(row.to_self());
+            signed = Some((auth, pool));
         }
         s.peer_id = Some(id.clone());
         tracing::debug!(peer = %id, client = %hello.client_version, signed_in = user.is_some(), "hello");
@@ -597,6 +610,23 @@ async fn handle_frame(bytes: &[u8], s: &mut Session, state: &AppState) -> Flow {
                 user,
             }),
         );
+        // Only after Welcome is queued: events (presence of others, messages) may go to
+        // this connection from now on, so Welcome stays the first frame it receives.
+        if let Some((auth, pool)) = signed {
+            let (conn_id, first) =
+                state
+                    .registry
+                    .register(auth.user_id, auth.session_id, s.handle());
+            s.user = Some(SignedIn {
+                user_id: auth.user_id,
+                session_id: auth.session_id,
+                conn_id,
+            });
+            if first {
+                crate::events::touch_last_seen(&pool, &state.registry, auth.user_id).await;
+                crate::events::announce_presence(pool, state.registry.clone(), auth.user_id);
+            }
+        }
         return Flow::Continue;
     };
 
@@ -766,6 +796,34 @@ async fn handle_frame(bytes: &[u8], s: &mut Session, state: &AppState) -> Flow {
                 s.reply_error(rid, ErrorCode::NotInRoom, "join the room with media first");
             } else if let Some(sfu) = &state.sfu
                 && !sfu.previews(&peer_id, m.peer_ids)
+            {
+                s.reply_error(rid, ErrorCode::Internal, "media server busy");
+            }
+        }
+        C::Camera(m) => {
+            if let Err(e) = proto::validate_camera_state(&m) {
+                s.reply_error(rid, ErrorCode::BadRequest, &e.to_string());
+            } else if s.room.as_deref() != Some(m.room_id.as_str()) || !s.media {
+                s.reply_error(rid, ErrorCode::NotInRoom, "join the room with media first");
+            } else if let Some(sfu) = &state.sfu {
+                let camera = m.active.then_some(CameraOn {
+                    width: m.width,
+                    height: m.height,
+                    fps: m.fps,
+                    low: m.low,
+                });
+                if !sfu.camera(&peer_id, camera) {
+                    s.reply_error(rid, ErrorCode::Internal, "media server busy");
+                }
+            }
+        }
+        C::SubscribeCameras(m) => {
+            if let Err(e) = proto::validate_subscribe_cameras(&m) {
+                s.reply_error(rid, ErrorCode::BadRequest, &e.to_string());
+            } else if s.room.as_deref() != Some(m.room_id.as_str()) || !s.media {
+                s.reply_error(rid, ErrorCode::NotInRoom, "join the room with media first");
+            } else if let Some(sfu) = &state.sfu
+                && !sfu.cameras(&peer_id, m.high, m.low)
             {
                 s.reply_error(rid, ErrorCode::Internal, "media server busy");
             }

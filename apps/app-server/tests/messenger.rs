@@ -1,356 +1,9 @@
 //! Messenger integration and security tests (S5, ADR 0013): a real server over TCP,
 //! HTTP + WebSocket, against a real PostgreSQL (crates/pg-test).
 
-use std::net::SocketAddr;
-use std::time::Duration;
+mod harness;
 
-use futures_util::{SinkExt, StreamExt};
-use prost::Message as _;
-use reqwest::{Method, StatusCode};
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
-use turbo_pancake_app_server::Config;
-use turbo_pancake_app_server::ratelimit::{Limits, Rate};
-use turbo_pancake_protocol::v1::{
-    self, ApiErrorCode, ErrorCode, client_envelope::Body as C, server_envelope::Body as S,
-};
-use turbo_pancake_protocol::{API_CONTENT_TYPE, client, decode_server, encode};
-
-const STEP: Duration = Duration::from_secs(10);
-
-struct Server {
-    addr: SocketAddr,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<std::io::Result<()>>,
-}
-
-impl Server {
-    async fn start(db: &str, tweak: impl FnOnce(&mut Config)) -> Self {
-        let _ = tracing_subscriber::fmt()
-            .with_test_writer()
-            .with_env_filter("warn")
-            .try_init();
-        let mut config = Config {
-            database_url: Some(db.to_owned()),
-            database_pool: 8,
-            limits: Limits::relaxed(),
-            media_udp: false,
-            ..Default::default()
-        };
-        tweak(&mut config);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(turbo_pancake_app_server::serve(listener, config, async {
-            let _ = rx.await;
-        }));
-        // Ready once the version endpoint answers (migrations ran before listening).
-        let api = Api::new(addr);
-        for _ in 0..200 {
-            if api.http.get(api.url("/v1/version")).send().await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        Self {
-            addr,
-            stop: Some(tx),
-            task,
-        }
-    }
-
-    async fn stop(mut self) {
-        let _ = self.stop.take().unwrap().send(());
-        let _ = tokio::time::timeout(STEP, self.task).await;
-    }
-
-    fn api(&self) -> Api {
-        Api::new(self.addr)
-    }
-}
-
-fn database() -> Option<String> {
-    let url = turbo_pancake_pg_test::database_url();
-    if url.is_none() {
-        eprintln!("skipped: no PostgreSQL");
-    }
-    url
-}
-
-#[derive(Clone)]
-struct Api {
-    http: reqwest::Client,
-    base: String,
-}
-
-type Failure = (StatusCode, v1::ApiError);
-
-impl Api {
-    fn new(addr: SocketAddr) -> Self {
-        Self {
-            // reqwest is built without a default crypto provider (ADR 0014): give it the
-            // same rustls config the clients use.
-            http: reqwest::Client::builder()
-                .use_preconfigured_tls((*turbo_pancake_tls::client_config(None).unwrap()).clone())
-                .build()
-                .unwrap(),
-            base: format!("http://{addr}"),
-        }
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
-    }
-
-    async fn raw(
-        &self,
-        method: Method,
-        path: &str,
-        token: Option<&str>,
-        body: Option<Vec<u8>>,
-    ) -> (StatusCode, Vec<u8>) {
-        let mut req = self.http.request(method, self.url(path));
-        if let Some(t) = token {
-            req = req.header("authorization", format!("Bearer {t}"));
-        }
-        if let Some(b) = body {
-            req = req.header("content-type", API_CONTENT_TYPE).body(b);
-        }
-        let resp = req.send().await.unwrap();
-        let status = resp.status();
-        (status, resp.bytes().await.unwrap().to_vec())
-    }
-
-    async fn call<R: prost::Message + Default>(
-        &self,
-        method: Method,
-        path: &str,
-        token: Option<&str>,
-        body: Option<&(dyn ErasedMessage + Sync)>,
-    ) -> Result<R, Failure> {
-        let (status, bytes) = self
-            .raw(method, path, token, body.map(ErasedMessage::bytes))
-            .await;
-        if status.is_success() {
-            Ok(R::decode(bytes.as_slice()).expect("response body"))
-        } else {
-            Err((
-                status,
-                v1::ApiError::decode(bytes.as_slice()).expect("ApiError body"),
-            ))
-        }
-    }
-
-    async fn register(&self, name: &str) -> v1::AuthResponse {
-        self.call(
-            Method::POST,
-            "/v1/auth/register",
-            None,
-            Some(&v1::RegisterRequest {
-                username: name.into(),
-                password: "correct horse".into(),
-                display_name: format!("{name} display"),
-                device_name: "test".into(),
-            }),
-        )
-        .await
-        .expect("register")
-    }
-
-    async fn login(&self, name: &str, password: &str) -> Result<v1::AuthResponse, Failure> {
-        self.call(
-            Method::POST,
-            "/v1/auth/login",
-            None,
-            Some(&v1::LoginRequest {
-                username: name.into(),
-                password: password.into(),
-                device_name: "test 2".into(),
-            }),
-        )
-        .await
-    }
-
-    async fn direct(&self, token: &str, user_id: &str) -> v1::Conversation {
-        self.call(
-            Method::POST,
-            "/v1/conversations/direct",
-            Some(token),
-            Some(&v1::CreateDirectRequest {
-                user_id: user_id.into(),
-            }),
-        )
-        .await
-        .expect("create direct")
-    }
-
-    async fn send(
-        &self,
-        token: &str,
-        conv: &str,
-        nonce: &str,
-        body: &str,
-    ) -> Result<v1::ChatMessage, Failure> {
-        self.call(
-            Method::POST,
-            &format!("/v1/conversations/{conv}/messages"),
-            Some(token),
-            Some(&v1::SendMessageRequest {
-                client_nonce: nonce.into(),
-                body: body.into(),
-                reply_to_id: String::new(),
-                attachment_id: String::new(),
-            }),
-        )
-        .await
-    }
-
-    async fn changes(&self, token: &str, conv: &str, after: i64) -> v1::MessagePage {
-        self.call(
-            Method::GET,
-            &format!("/v1/conversations/{conv}/changes?after={after}"),
-            Some(token),
-            None,
-        )
-        .await
-        .expect("changes")
-    }
-
-    async fn conversations(&self, token: &str) -> Vec<v1::Conversation> {
-        self.call::<v1::ConversationList>(Method::GET, "/v1/conversations", Some(token), None)
-            .await
-            .expect("conversations")
-            .conversations
-    }
-}
-
-/// `&dyn` over prost messages for the helper above.
-trait ErasedMessage {
-    fn bytes(&self) -> Vec<u8>;
-}
-impl<M: prost::Message> ErasedMessage for M {
-    fn bytes(&self) -> Vec<u8> {
-        self.encode_to_vec()
-    }
-}
-
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-struct Live {
-    ws: Ws,
-    welcome: v1::Welcome,
-}
-
-impl Live {
-    async fn attach_call(&mut self, call: &v1::CallParticipation) -> bool {
-        let req = client(
-            900,
-            C::JoinCallMedia(v1::JoinCallMedia {
-                call_id: call.call.as_ref().unwrap().call_id.clone(),
-                participation_id: call.participation_id.clone(),
-            }),
-        );
-        self.ws
-            .send(Message::Binary(encode(&req).into()))
-            .await
-            .unwrap();
-        self.expect(|body| match body {
-            S::RoomJoined(_) => Some(true),
-            S::Error(_) => Some(false),
-            _ => None,
-        })
-        .await
-    }
-    async fn connect(addr: SocketAddr, token: &str) -> Result<Self, v1::Error> {
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/signal"))
-            .await
-            .unwrap();
-        let hello = client(
-            1,
-            C::Hello(v1::Hello {
-                client_version: "test".into(),
-                display_name: if token.is_empty() {
-                    "anon".into()
-                } else {
-                    String::new()
-                },
-                auth_token: token.into(),
-            }),
-        );
-        ws.send(Message::Binary(encode(&hello).into()))
-            .await
-            .unwrap();
-        let mut live = Self {
-            ws,
-            welcome: Default::default(),
-        };
-        match live.next().await {
-            Some(S::Welcome(w)) => {
-                live.welcome = w;
-                Ok(live)
-            }
-            Some(S::Error(e)) => Err(e),
-            other => panic!("expected Welcome, got {other:?}"),
-        }
-    }
-
-    /// Next server frame body before `deadline`: `Err(())` on timeout, `Ok(None)` when
-    /// the server closed the connection. Pings while waiting, like a real client.
-    async fn next_until(&mut self, deadline: tokio::time::Instant) -> Result<Option<S>, ()> {
-        loop {
-            let tick = tokio::time::sleep(Duration::from_millis(200));
-            tokio::select! {
-                msg = self.ws.next() => match msg {
-                    Some(Ok(Message::Binary(b))) => {
-                        let body = decode_server(&b).unwrap().body.unwrap();
-                        if !matches!(body, S::Pong(_)) {
-                            return Ok(Some(body));
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(None),
-                    Some(Ok(_)) => {}
-                },
-                _ = tokio::time::sleep_until(deadline) => return Err(()),
-                _ = tick => {
-                    let ping = client(0, C::Ping(v1::Ping { client_time_us: 1 }));
-                    let _ = self.ws.send(Message::Binary(encode(&ping).into())).await;
-                }
-            }
-        }
-    }
-
-    async fn next(&mut self) -> Option<S> {
-        self.next_until(tokio::time::Instant::now() + STEP)
-            .await
-            .expect("timed out waiting for a frame")
-    }
-
-    /// Next frame matching `pick`, skipping others (presence, conversation updates).
-    async fn expect<T>(&mut self, mut pick: impl FnMut(S) -> Option<T>) -> T {
-        loop {
-            let body = self.next().await.expect("connection closed");
-            if let Some(t) = pick(body) {
-                return t;
-            }
-        }
-    }
-
-    /// Asserts that nothing matching `pick` arrives within `wait`.
-    async fn quiet<T>(&mut self, wait: Duration, mut pick: impl FnMut(&S) -> Option<T>) {
-        let end = tokio::time::Instant::now() + wait;
-        while let Ok(Some(body)) = self.next_until(end).await {
-            assert!(pick(&body).is_none(), "unexpected event {body:?}");
-        }
-    }
-}
-
-fn created(body: S) -> Option<v1::ChatMessage> {
-    match body {
-        S::MessageCreated(e) => e.message,
-        _ => None,
-    }
-}
+use harness::*;
 
 // ---- Tests ----
 
@@ -682,9 +335,9 @@ async fn conversation_calls_enforce_account_ownership_blocks_and_removal() {
     api.send(&alice.token, &cid, "after-call", "history after call")
         .await
         .unwrap();
-    let history = api.changes(&alice.token, &cid, 0).await;
-    assert_eq!(history.messages.len(), 2);
-    assert_eq!(history.messages[0].message_id, first.message_id);
+    let history = texts(api.changes(&alice.token, &cid, 0).await);
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].message_id, first.message_id);
     srv.stop().await;
 }
 
@@ -758,20 +411,35 @@ async fn calls_concurrent_devices_stale_leave_decline_busy_and_restart() {
     let direct = api
         .direct(&cara.token, &alice.user.as_ref().unwrap().user_id)
         .await;
-    assert_eq!(
-        api.call::<v1::CallParticipation>(
+    // Alice is busy in a call: since 2.x phase 3 she is rung anyway (call waiting; older
+    // servers answered 409 "user is busy").
+    let waiting = api
+        .call::<v1::CallParticipation>(
             Method::POST,
             "/v1/calls",
             Some(&cara.token),
             Some(&v1::CreateCallRequest {
-                conversation_id: direct.conversation_id.clone()
-            })
+                conversation_id: direct.conversation_id.clone(),
+            }),
         )
         .await
-        .unwrap_err()
-        .0,
-        StatusCode::CONFLICT
+        .expect("call waiting");
+    assert_eq!(
+        waiting.call.as_ref().unwrap().state,
+        v1::ConversationCallState::Inviting as i32
     );
+    let waiting_id = waiting.call.as_ref().unwrap().call_id.clone();
+    let _: v1::Empty = api
+        .call(
+            Method::POST,
+            &format!("/v1/calls/{waiting_id}/leave"),
+            Some(&cara.token),
+            Some(&v1::LeaveCallRequest {
+                participation_id: waiting.participation_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
     let winner = winners[0];
     let id = &participants[winner].call.as_ref().unwrap().call_id;
     let _: v1::Empty = api
@@ -871,7 +539,10 @@ async fn group_100_members_fanout_capacity_permissions_and_restart() {
         .await
         .unwrap();
     for ws in &mut live {
-        assert_eq!(ws.expect(created).await.message_id, first.message_id);
+        let text = ws
+            .expect(|b| created(b).filter(|m| m.service.is_none()))
+            .await;
+        assert_eq!(text.message_id, first.message_id);
     }
     // Direct blocks don't suppress shared-group messages.
     let blocked_id = &accounts[49].user.as_ref().unwrap().user_id;
@@ -890,14 +561,18 @@ async fn group_100_members_fanout_capacity_permissions_and_restart() {
         .await
         .unwrap();
     for a in &accounts[..100] {
+        // 1 = "group created", then the three texts.
         let page = api.changes(&a.token, &cid, 0).await;
-        assert_eq!(page.messages.len(), 3);
         assert_eq!(
             page.messages
                 .iter()
                 .map(|m| m.server_sequence)
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3]
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            page.messages[0].service.as_ref().unwrap().code,
+            v1::ServiceCode::GroupCreated as i32
         );
         let receipt: v1::Receipt = api
             .call(
@@ -905,19 +580,28 @@ async fn group_100_members_fanout_capacity_permissions_and_restart() {
                 &format!("{conv_path}/read"),
                 Some(&a.token),
                 Some(&v1::MarkReadRequest {
-                    delivered_sequence: 3,
-                    read_sequence: 3,
+                    delivered_sequence: 4,
+                    read_sequence: 4,
                 }),
             )
             .await
             .unwrap();
-        assert_eq!(receipt.read_sequence, 3);
+        assert_eq!(receipt.read_sequence, 4);
     }
-    // Non-creators and outsiders cannot manage; outsiders cannot read/write.
-    for (token, status) in [
-        (&accounts[1].token, StatusCode::FORBIDDEN),
-        (&accounts[100].token, StatusCode::NOT_FOUND),
-    ] {
+    // Only the creator removes members; outsiders cannot manage, read or write.
+    assert_eq!(
+        api.call::<v1::Conversation>(
+            Method::DELETE,
+            &format!("{member_path}/{blocked_id}"),
+            Some(&accounts[1].token),
+            None
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    for (token, status) in [(&accounts[100].token, StatusCode::NOT_FOUND)] {
         assert_eq!(
             api.call::<v1::Conversation>(
                 Method::PATCH,
@@ -1098,7 +782,7 @@ async fn group_100_members_fanout_capacity_permissions_and_restart() {
     let snapshot = api.conversations(owner).await;
     assert_eq!(snapshot[0].title, "После reconnect");
     assert_eq!(snapshot[0].members.len(), 100);
-    assert_eq!(api.changes(owner, &cid, 0).await.messages.len(), 3);
+    assert_eq!(texts(api.changes(owner, &cid, 0).await).len(), 3);
     assert!(api.conversations(&accounts[99].token).await.is_empty());
     // Re-add restores the same history and receipt cursors, no duplicate rows.
     let user = &accounts[100].user.as_ref().unwrap().user_id;
@@ -1140,13 +824,10 @@ async fn group_100_members_fanout_capacity_permissions_and_restart() {
             .find(|m| m.user.as_ref().unwrap().username == "member099")
             .unwrap()
             .read_sequence,
-        3
+        4
     );
     assert_eq!(
-        api.changes(&accounts[99].token, &cid, 0)
-            .await
-            .messages
-            .len(),
+        texts(api.changes(&accounts[99].token, &cid, 0).await).len(),
         3
     );
     srv.stop().await;
@@ -1330,9 +1011,10 @@ async fn group_removal_wins_against_a_message_waiting_for_the_row_lock() {
         .bind(&cid).bind(&bob.user.as_ref().unwrap().user_id).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(task.await.unwrap().unwrap_err().0, StatusCode::NOT_FOUND);
+    // Only the "group created" line: the racing message did not commit.
     let snapshot = api.conversations(&alice.token).await;
-    assert_eq!(snapshot[0].last_sequence, 0);
-    assert_eq!(snapshot[0].change_seq, 0);
+    assert_eq!(snapshot[0].last_sequence, 1);
+    assert_eq!(snapshot[0].change_seq, 1);
     pool.close().await;
     srv.stop().await;
 }
@@ -1583,6 +1265,8 @@ async fn direct_messages_receipts_edit_delete() {
                     body: "привет 👋".into(),
                     reply_to_id: String::new(),
                     attachment_id: String::new(),
+                    sticker: String::new(),
+                    ..Default::default()
                 }
                 .encode_to_vec(),
             ),
@@ -1612,6 +1296,8 @@ async fn direct_messages_receipts_edit_delete() {
                 body: "hi!".into(),
                 reply_to_id: m1.message_id.clone(),
                 attachment_id: String::new(),
+                sticker: String::new(),
+                ..Default::default()
             }),
         )
         .await
@@ -2289,10 +1975,14 @@ async fn history_tokens_and_offline_state_survive_a_server_restart() {
     }
     let mut bob_ws = Live::connect(srv.addr, &bob.token).await.unwrap();
     srv.stop().await;
-    assert!(
-        bob_ws.next().await.is_none(),
-        "connection ends with the server"
-    );
+    // Events queued before the stop (2.x: the user's own presence on connect) may come
+    // first; then the connection ends with the server (`next` panics on a timeout).
+    while let Some(body) = bob_ws.next().await {
+        assert!(
+            matches!(body, S::PresenceChanged(_)),
+            "only presence before the end, got {body:?}"
+        );
+    }
 
     // Same database, new process state: migrations are a no-op, sessions still valid,
     // nobody is online, the conversation continues where it was.
@@ -2348,4 +2038,420 @@ async fn messenger_without_database_answers_503() {
     assert_eq!(e.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(e.1.code, ApiErrorCode::Unavailable as i32);
     assert!(status.is_some());
+}
+
+/// Polls the change feed until a service line with `code` appears (call history is
+/// written in the background after the call ended).
+async fn wait_service(
+    api: &Api,
+    token: &str,
+    conv: &str,
+    code: v1::ServiceCode,
+) -> v1::ChatMessage {
+    let deadline = tokio::time::Instant::now() + STEP;
+    loop {
+        let page = api.changes(token, conv, 0).await;
+        if let Some(m) = page
+            .messages
+            .into_iter()
+            .find(|m| m.service.as_ref().is_some_and(|s| s.code == code as i32))
+        {
+            return m;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no {code:?} line");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// FEATURES_PLAN phase 1 (1.6, 1.7, 1.8, 1.10, 1.14): any member adds and renames, service
+// lines, leaving a group, clearing / hiding a chat for oneself, call history, features.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase1_group_lines_leave_clear_and_call_history() {
+    let db = database().expect("phase 1 requires PostgreSQL");
+    let srv = Server::start(&db, |_| {}).await;
+    let api = srv.api();
+    let (alice, bob, carol) = (
+        api.register("alice").await,
+        api.register("bob").await,
+        api.register("carol").await,
+    );
+    let id = |a: &v1::AuthResponse| a.user.as_ref().unwrap().user_id.clone();
+    let version: serde_json::Value = serde_json::from_str(
+        &api.http
+            .get(api.url("/v1/version"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    for f in [
+        "leave_group",
+        "clear_history",
+        "service_messages",
+        "call_history",
+        "member_manage",
+        "stickers",
+    ] {
+        assert!(
+            version["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == f),
+            "{version}"
+        );
+    }
+
+    // A member who is not the creator adds and renames; each change is one line.
+    let group: v1::Conversation = api
+        .call(
+            Method::POST,
+            "/v1/conversations/group",
+            Some(&alice.token),
+            Some(&v1::CreateGroupRequest {
+                title: "Команда".into(),
+                usernames: vec!["bob".into()],
+            }),
+        )
+        .await
+        .unwrap();
+    let cid = group.conversation_id.clone();
+    let mut bob_live = Live::connect(srv.addr, &bob.token).await.unwrap();
+    let _: v1::Conversation = api
+        .call(
+            Method::POST,
+            &format!("/v1/conversations/{cid}/members"),
+            Some(&bob.token),
+            Some(&v1::AddGroupMemberRequest {
+                username: "carol".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    let added = bob_live
+        .expect(|b| created(b).filter(|m| m.service.is_some()))
+        .await;
+    let event = added.service.clone().unwrap();
+    assert_eq!(event.code, v1::ServiceCode::MemberAdded as i32);
+    assert_eq!(event.target_user_id, id(&carol));
+    assert_eq!(event.target_display_name, "carol display");
+    assert_eq!(added.author_id, id(&bob));
+    assert!(added.body.contains("carol display"), "{}", added.body);
+    for title in ["Друзья", "Друзья"] {
+        let _: v1::Conversation = api
+            .call(
+                Method::PATCH,
+                &format!("/v1/conversations/{cid}"),
+                Some(&carol.token),
+                Some(&v1::RenameGroupRequest {
+                    title: title.into(),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    let page = api.changes(&alice.token, &cid, 0).await;
+    let codes: Vec<i32> = page
+        .messages
+        .iter()
+        .map(|m| m.service.as_ref().unwrap().code)
+        .collect();
+    use v1::ServiceCode as Code;
+    assert_eq!(
+        codes,
+        [Code::GroupCreated, Code::MemberAdded, Code::GroupRenamed].map(|c| c as i32)
+    );
+    assert_eq!(page.messages[2].service.as_ref().unwrap().text, "Друзья");
+    // Removing stays with the creator; service lines cannot be changed by anyone.
+    let removal = format!("/v1/conversations/{cid}/members/{}", id(&carol));
+    assert_eq!(
+        api.call::<v1::Conversation>(Method::DELETE, &removal, Some(&bob.token), None)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let line = &page.messages[1];
+    let line_path = format!("/v1/conversations/{cid}/messages/{}", line.message_id);
+    assert_eq!(
+        api.call::<v1::ChatMessage>(
+            Method::PATCH,
+            &line_path,
+            Some(&bob.token),
+            Some(&v1::EditMessageRequest { body: "x".into() })
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.call::<v1::ChatMessage>(Method::DELETE, &line_path, Some(&bob.token), None)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // The creator leaves: access ends, the longest member becomes the creator.
+    let _: v1::Empty = api
+        .call(
+            Method::POST,
+            &format!("/v1/conversations/{cid}/leave"),
+            Some(&alice.token),
+            Some(&v1::Empty {}),
+        )
+        .await
+        .unwrap();
+    assert!(api.conversations(&alice.token).await.is_empty());
+    assert_eq!(
+        api.call::<v1::MessagePage>(
+            Method::GET,
+            &format!("/v1/conversations/{cid}/changes"),
+            Some(&alice.token),
+            None
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let left = wait_service(&api, &bob.token, &cid, Code::MemberLeft).await;
+    assert_eq!(left.author_id, id(&alice));
+    let snapshot = &api.conversations(&bob.token).await[0];
+    assert_eq!(snapshot.members.len(), 2);
+    let role = |c: &v1::Conversation, user: &str| {
+        c.members
+            .iter()
+            .find(|m| m.user.as_ref().unwrap().user_id == user)
+            .unwrap()
+            .role
+    };
+    assert_eq!(role(snapshot, &id(&bob)), v1::MemberRole::Creator as i32);
+    let _: v1::Conversation = api
+        .call(Method::DELETE, &removal, Some(&bob.token), None)
+        .await
+        .unwrap();
+    let removed = wait_service(&api, &bob.token, &cid, Code::MemberRemoved).await;
+    assert_eq!(removed.service.unwrap().target_user_id, id(&carol));
+
+    // Direct chats cannot be left; history is cleared only for the caller.
+    let direct = api.direct(&alice.token, &id(&bob)).await;
+    let did = direct.conversation_id.clone();
+    assert_eq!(
+        api.call::<v1::Empty>(
+            Method::POST,
+            &format!("/v1/conversations/{did}/leave"),
+            Some(&alice.token),
+            Some(&v1::Empty {})
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    for n in 1..=2 {
+        api.send(&bob.token, &did, &format!("d-{n}"), "old")
+            .await
+            .unwrap();
+    }
+    let clear = |hide| {
+        let api = api.clone();
+        let (token, did) = (alice.token.clone(), did.clone());
+        async move {
+            api.call::<v1::Empty>(
+                Method::POST,
+                &format!("/v1/conversations/{did}/clear"),
+                Some(&token),
+                Some(&v1::ClearHistoryRequest { hide }),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    clear(false).await;
+    assert!(api.changes(&alice.token, &did, 0).await.messages.is_empty());
+    let history: v1::MessagePage = api
+        .call(
+            Method::GET,
+            &format!("/v1/conversations/{did}/messages"),
+            Some(&alice.token),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(history.messages.is_empty());
+    let mine = api.conversations(&alice.token).await;
+    let d = mine.iter().find(|c| c.conversation_id == did).unwrap();
+    assert_eq!(d.cleared_sequence, 2);
+    let me = d
+        .members
+        .iter()
+        .find(|m| m.user.as_ref().unwrap().user_id == id(&alice))
+        .unwrap();
+    assert_eq!(me.read_sequence, 2);
+    assert_eq!(api.changes(&bob.token, &did, 0).await.messages.len(), 2);
+    api.send(&bob.token, &did, "d-3", "new").await.unwrap();
+    let after = api.changes(&alice.token, &did, 0).await;
+    assert_eq!(after.messages.len(), 1);
+    assert_eq!(after.messages[0].body, "new");
+
+    // "Delete chat": hidden until something new arrives or the caller opens it again.
+    let listed = |list: Vec<v1::Conversation>| list.iter().any(|c| c.conversation_id == did);
+    clear(true).await;
+    assert!(!listed(api.conversations(&alice.token).await));
+    assert!(listed(api.conversations(&bob.token).await));
+    api.send(&bob.token, &did, "d-4", "back").await.unwrap();
+    assert!(listed(api.conversations(&alice.token).await));
+    clear(true).await;
+    assert!(!listed(api.conversations(&alice.token).await));
+    let reopened = api.direct(&alice.token, &id(&bob)).await;
+    assert_eq!(reopened.conversation_id, did);
+    assert!(listed(api.conversations(&alice.token).await));
+    assert!(api.changes(&alice.token, &did, 0).await.messages.is_empty());
+
+    // Call history: hung up before an answer, declined, answered.
+    let start = |token: String| {
+        let api = api.clone();
+        let did = did.clone();
+        async move {
+            api.call::<v1::CallParticipation>(
+                Method::POST,
+                "/v1/calls",
+                Some(&token),
+                Some(&v1::CreateCallRequest {
+                    conversation_id: did,
+                }),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let leave = |token: String, p: v1::CallParticipation| {
+        let api = api.clone();
+        async move {
+            let call = p.call.unwrap().call_id;
+            api.call::<v1::Empty>(
+                Method::POST,
+                &format!("/v1/calls/{call}/leave"),
+                Some(&token),
+                Some(&v1::LeaveCallRequest {
+                    participation_id: p.participation_id,
+                }),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let p = start(alice.token.clone()).await;
+    leave(alice.token.clone(), p).await;
+    let missed = wait_service(&api, &bob.token, &did, Code::CallMissed).await;
+    assert_eq!(missed.author_id, id(&alice));
+    let p = start(alice.token.clone()).await;
+    let call = p.call.as_ref().unwrap().call_id.clone();
+    let _: v1::Empty = api
+        .call(
+            Method::POST,
+            &format!("/v1/calls/{call}/decline"),
+            Some(&bob.token),
+            Some(&v1::Empty {}),
+        )
+        .await
+        .unwrap();
+    wait_service(&api, &alice.token, &did, Code::CallDeclined).await;
+    let p = start(alice.token.clone()).await;
+    let call = p.call.as_ref().unwrap().call_id.clone();
+    let joined: v1::CallParticipation = api
+        .call(
+            Method::POST,
+            &format!("/v1/calls/{call}/join"),
+            Some(&bob.token),
+            Some(&v1::Empty {}),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    leave(bob.token.clone(), joined).await;
+    leave(alice.token.clone(), p).await;
+    let ended = wait_service(&api, &bob.token, &did, Code::CallEnded).await;
+    let duration = ended.service.unwrap().duration_ms;
+    assert!((1000..10_000).contains(&duration), "{duration}");
+    assert!(ended.body.starts_with("📞 Звонок · 0:0"), "{}", ended.body);
+    srv.stop().await;
+}
+
+// Stickers travel as an id from the clients' embedded pack; the server only checks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stickers_are_ids_with_a_text_fallback_and_cannot_be_edited() {
+    let db = database().expect("stickers require PostgreSQL");
+    let srv = Server::start(&db, |_| {}).await;
+    let api = srv.api();
+    let (alice, bob) = (api.register("alice").await, api.register("bob").await);
+    let conv = api
+        .direct(&alice.token, &bob.user.as_ref().unwrap().user_id)
+        .await
+        .conversation_id;
+    let send = |sticker: &str, body: &str, nonce: &str| {
+        let api = api.clone();
+        let (token, conv) = (alice.token.clone(), conv.clone());
+        let req = v1::SendMessageRequest {
+            client_nonce: nonce.into(),
+            body: body.into(),
+            sticker: sticker.into(),
+            ..Default::default()
+        };
+        async move {
+            api.call::<v1::ChatMessage>(
+                Method::POST,
+                &format!("/v1/conversations/{conv}/messages"),
+                Some(&token),
+                Some(&req),
+            )
+            .await
+        }
+    };
+    let m = send("sad_smile", "", "s-1").await.unwrap();
+    assert_eq!(m.sticker, "sad_smile");
+    assert_eq!(m.body, "[стикер]");
+    let seen = api.changes(&bob.token, &conv, 0).await;
+    assert_eq!(seen.messages[0].sticker, "sad_smile");
+    for (sticker, body) in [
+        ("Bad-Id", ""),
+        ("ok", "with text"),
+        (&"a".repeat(33)[..], ""),
+    ] {
+        assert_eq!(
+            send(sticker, body, &format!("bad-{sticker}-{body}"))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        api.call::<v1::ChatMessage>(
+            Method::PATCH,
+            &format!("/v1/conversations/{conv}/messages/{}", m.message_id),
+            Some(&alice.token),
+            Some(&v1::EditMessageRequest { body: "x".into() })
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let gone: v1::ChatMessage = api
+        .call(
+            Method::DELETE,
+            &format!("/v1/conversations/{conv}/messages/{}", m.message_id),
+            Some(&alice.token),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(gone.deleted && gone.sticker.is_empty());
+    srv.stop().await;
 }

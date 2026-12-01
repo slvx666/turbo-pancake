@@ -4,9 +4,16 @@
 
 import { AboutSlint, ComboBox, Slider, Palette, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, IconButton, AppButton, ButtonKind, RoundButton, RoundKind, CallControl, Toggle, ToggleRow, Pill, SectionHeader, Avatar, Field, Card, Tip, TooltipLayer } from "theme.slint";
-import { ConversationRow, MessageRow, GroupMemberRow, Sidebar, AuthPanel, ChatPanel } from "chat.slint";
-import { MemberRow, ShareRow } from "models.slint";
-export { Theme, ConversationRow, MessageRow, GroupMemberRow, MemberRow, ShareRow }
+import { AttachmentPreview, NewGroupDialog, PanelAction, DeviceMenu } from "shell.slint";
+import { IncomingWindow } from "incoming.slint";
+export { IncomingWindow }
+import { X2, FriendsPage, ForwardDialog, PhotoViewer, CropDialog, ProfileCard, GlobalSearchPage, FriendRow, VoiceRoom, MissedCall, PinItem, SearchItem, ForwardTarget, MentionItem } from "x2.slint";
+export { X2, FriendRow, VoiceRoom, MissedCall, PinItem, SearchItem, ForwardTarget, MentionItem }
+import { X3, SharePicker, EchoDialog, HotkeysSection, InputModeChoice, ShareSourceRow, VoiceMemberRow, HotkeyRow } from "x3.slint";
+export { X3, ShareSourceRow, VoiceMemberRow, HotkeyRow }
+import { ConversationRow, Sidebar, AuthPanel, ChatPanel } from "chat.slint";
+import { MemberRow, ShareRow, MessageRow, SessionRow, BlockedRow, StickerItem, GroupMemberRow, MediaItem, EmojiCell, EmojiSection, CueRow, FriendPick, AlbumCell } from "models.slint";
+export { Theme, ConversationRow, MessageRow, GroupMemberRow, MemberRow, ShareRow, SessionRow, BlockedRow, StickerItem, MediaItem, EmojiCell, EmojiSection, CueRow, FriendPick, AlbumCell }
 
 // A labelled form row (label over the control).
 component FormLabel inherits Text {
@@ -45,124 +52,6 @@ component LevelMeter inherits Rectangle {
     }
 }
 
-// Devices, processing and voice activation — in the call's side panel and in the
-// settings window ("Голос"), bound to the same window properties.
-component VoiceSettings inherits VerticalLayout {
-    in property <float> mic-level;
-    in property <bool> self-speaking;
-    in property <bool> dsp-available;
-    in-out property <bool> voice-activation;
-    in-out property <float> vad-threshold: -45;
-    in-out property <bool> ns: true;
-    in-out property <bool> aec: true;
-    in property <[string]> inputs;
-    in property <[string]> outputs;
-    in-out property <int> input-index;
-    in-out property <int> output-index;
-    in-out property <float> remote-volume: 100;
-    callback dsp-changed(bool, bool);
-    callback input-selected(int);
-    callback output-selected(int);
-    callback remote-volume-changed(float);
-    callback vad-changed(bool, float);
-    spacing: 8px;
-    alignment: start;
-    SectionHeader { text: "УСТРОЙСТВА"; }
-    FormLabel { text: "Микрофон"; }
-    ComboBox {
-        model: root.inputs;
-        current-index <=> root.input-index;
-        selected => { root.input-selected(self.current-index); }
-    }
-    FormLabel { text: "Вывод звука"; }
-    ComboBox {
-        model: root.outputs;
-        current-index <=> root.output-index;
-        selected => { root.output-selected(self.current-index); }
-    }
-    FormLabel { text: "Громкость звонка"; }
-    HorizontalLayout {
-        spacing: 8px;
-        Slider {
-            minimum: 0;
-            maximum: 200;
-            value <=> root.remote-volume;
-            changed(v) => { root.remote-volume-changed(v); }
-        }
-        Text {
-            width: 48px;
-            text: round(root.remote-volume) + " %";
-            color: Theme.text-muted;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-        }
-    }
-    Rectangle { height: 6px; }
-    SectionHeader { text: "ОБРАБОТКА ЗВУКА"; }
-    ToggleRow {
-        text: "Шумоподавление";
-        description: "Убирает фоновый шум (вентилятор, клавиатура).";
-        enabled: root.dsp-available;
-        checked <=> root.ns;
-        toggled => { root.dsp-changed(root.ns, root.aec); }
-    }
-    ToggleRow {
-        text: "Эхоподавление";
-        description: "Чтобы собеседники не слышали себя из ваших колонок.";
-        enabled: root.dsp-available;
-        checked <=> root.aec;
-        toggled => { root.dsp-changed(root.ns, root.aec); }
-    }
-    if !root.dsp-available: Text {
-        text: "Обработка звука недоступна в этой сборке.";
-        color: Theme.text-faint;
-        font-size: 12px;
-        wrap: word-wrap;
-    }
-    Rectangle { height: 6px; }
-    SectionHeader { text: "РЕЖИМ ВВОДА"; }
-    ToggleRow {
-        text: "Активация голосом";
-        description: "Микрофон передаёт звук, только когда уровень выше порога.";
-        checked <=> root.voice-activation;
-        toggled => { root.vad-changed(root.voice-activation, root.vad-threshold); }
-    }
-    VerticalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 8px;
-        LevelMeter {
-            level: root.mic-level;
-            speaking: root.self-speaking;
-            show-threshold: root.voice-activation;
-            threshold: root.vad-threshold;
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            Text {
-                text: "Порог";
-                color: Theme.text-muted;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
-            Slider {
-                enabled: root.voice-activation;
-                minimum: -60;
-                maximum: 0;
-                value <=> root.vad-threshold;
-                changed(v) => { root.vad-changed(root.voice-activation, v); }
-            }
-            Text {
-                width: 52px;
-                text: round(root.vad-threshold) + " дБ";
-                color: Theme.text-muted;
-                horizontal-alignment: right;
-                vertical-alignment: center;
-            }
-        }
-    }
-}
-
 // A participant tile: big avatar, name plate, speaking ring, per-member volume on hover.
 component MemberTile inherits Rectangle {
     in property <string> name;
@@ -173,10 +62,15 @@ component MemberTile inherits Rectangle {
     in property <bool> is-self;
     in property <float> volume: 100;
     in property <string> info;
+    // 2.x phase 3.5: the member's camera.
+    in property <image> video;
+    in property <bool> has-video;
     callback volume-changed(float);
+    // Right click (FEATURES_PLAN 2.5): the member menu at this point of the tile.
+    callback context(length, length);
     border-radius: 12px;
     background: Theme.bg-tile;
-    border-width: root.speaking ? 2px : 1px;
+    border-width: root.speaking ? 3px : 1px;
     border-color: root.speaking ? Theme.success : Theme.border;
     animate border-color { duration: 150ms; }
     clip: true;
@@ -184,8 +78,22 @@ component MemberTile inherits Rectangle {
     accessible-label: root.name + (root.speaking ? ", говорит" : ", молчит") + (root.muted ? ", микрофон выключен" : "");
     property <length> av: max(28px, min(88px, root.height * 0.42));
     hover := TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.right && !root.is-self {
+                root.context(self.mouse-x, self.mouse-y);
+            }
+        }
+        // Camera picture: fills the tile (cropped like a video call), the name plate stays.
+        if root.has-video: Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.video;
+            image-fit: cover;
+            accessible-role: image;
+            accessible-label: "камера: " + root.name;
+        }
         // Speaking ring.
-        Rectangle {
+        if !root.has-video: Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2 - (root.height > 120px ? 8px : 0px);
             width: root.av + 12px;
@@ -196,7 +104,7 @@ component MemberTile inherits Rectangle {
             opacity: root.speaking ? 1 : 0;
             animate opacity { duration: 150ms; }
         }
-        Avatar {
+        if !root.has-video: Avatar {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2 - (root.height > 120px ? 8px : 0px);
             size: root.av;
@@ -383,6 +291,33 @@ component ShareCard inherits Rectangle {
     }
 }
 
+// The ▾ on a call control: the device menu.
+component CallChevron inherits Rectangle {
+    in property <string> label;
+    callback clicked;
+    x: 60px;
+    y: 36px;
+    width: 22px;
+    height: 22px;
+    border-radius: 11px;
+    background: touch.has-hover ? Theme.accent : Theme.bg-elevated;
+    border-width: 2px;
+    border-color: Theme.bg-stage;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Icon {
+        icon: Icons.chevron-down;
+        size: 11px;
+        stroke: 2.4px;
+        tint: touch.has-hover ? #ffffff : Theme.text-strong;
+    }
+}
+
 // The voice room: participant stage, screen shares, control bar, voice settings panel.
 component CallView inherits Rectangle {
     in property <bool> managed;
@@ -454,10 +389,35 @@ component CallView inherits Rectangle {
     callback open-share-window(bool);
 
     in-out property <bool> voice-panel-open;
+    // Call screen of the mockup: link badge, sound, device menus, member menu, chat.
+    in property <string> quality;
+    in-out property <bool> deafened;
+    in property <float> input-gain;
+    in property <int> input-profile;
+    in-out property <float> share-volume: 100;
+    callback deafen-changed(bool);
+    callback input-gain-changed(float);
+    callback input-profile-changed(int);
+    callback share-volume-changed(float);
+    callback open-voice-settings();
+    callback open-chat();
+    callback message-member(string);
+    property <int> menu-member: -1;
+    property <length> menu-x;
+    property <length> menu-y;
+    in property <string> show-popup;
+    changed show-popup => {
+        if root.show-popup == "member" && root.members.length > 0 {
+            root.menu-member = 0;
+            root.menu-x = root.width / 2;
+            root.menu-y = 160px;
+            member-menu.show();
+        }
+    }
     // 0 not in a call, 1 connecting, 2 waiting for the others, 3 talking,
     // 4 reconnecting, 5 failed / ended (`view::CallPhase`).
     in property <int> phase;
-    property <bool> share-menu-open;
+    in-out property <bool> share-menu-open;
     property <bool> details-open;
     property <bool> show-people: !root.compact || root.call-tab == 0;
     property <bool> show-screens: !root.compact || root.call-tab == 1;
@@ -487,28 +447,134 @@ component CallView inherits Rectangle {
         : root.phase == 5 ? Theme.danger-text
         : Theme.warning;
     background: Theme.bg-stage;
+    mic-menu := PopupWindow {
+        x: (root.width - 280px) / 2 - 120px;
+        y: root.height - 110px - call-mic.preferred-height;
+        width: 280px;
+        height: call-mic.preferred-height;
+        close-policy: close-on-click-outside;
+        call-mic := DeviceMenu {
+            input: true;
+            devices: root.inputs;
+            selected: root.input-index;
+            volume: root.input-gain;
+            profile: root.input-profile;
+            device-selected(i) => {
+                root.input-index = i;
+                root.input-selected(i);
+            }
+            volume-changed(v) => { root.input-gain-changed(v); }
+            profile-selected(i) => { root.input-profile-changed(i); }
+            open-settings => {
+                mic-menu.close();
+                root.open-voice-settings();
+            }
+        }
+    }
+    out-menu := PopupWindow {
+        x: (root.width - 280px) / 2;
+        y: root.height - 110px - call-out.preferred-height;
+        width: 280px;
+        height: call-out.preferred-height;
+        close-policy: close-on-click-outside;
+        call-out := DeviceMenu {
+            input: false;
+            devices: root.outputs;
+            selected: root.output-index;
+            volume: root.remote-volume;
+            device-selected(i) => {
+                root.output-index = i;
+                root.output-selected(i);
+            }
+            volume-changed(v) => {
+                root.remote-volume = v;
+                root.remote-volume-changed(v);
+            }
+            open-settings => {
+                out-menu.close();
+                root.open-voice-settings();
+            }
+        }
+    }
+    // Right click on a member's tile: volume for me 0–200 %, mute for me, write.
+    member-menu := PopupWindow {
+        x: min(root.width - 250px, root.menu-x);
+        y: min(root.height - 190px, root.menu-y);
+        width: 240px;
+        height: (root.managed ? 176px : 138px) + 38px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            width: 240px;
+            height: (root.managed ? 176px : 138px) + 38px;
+            border-radius: 8px;
+            background: Theme.bg-elevated;
+            border-width: 1px;
+            border-color: Theme.border;
+            TouchArea { }
+            if root.menu-member >= 0 && root.menu-member < root.members.length: mm := VerticalLayout {
+                property <MemberRow> m: root.members[root.menu-member];
+                padding: 8px;
+                spacing: 4px;
+                Text {
+                    text: mm.m.name;
+                    color: Theme.text-strong;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+                Text {
+                    text: "Громкость для меня · " + round(mm.m.volume) + " %";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                }
+                Slider {
+                    minimum: 0;
+                    maximum: 200;
+                    value: mm.m.volume;
+                    changed(v) => { root.member-volume-changed(mm.m.peer-id, v); }
+                }
+                PanelAction {
+                    text: mm.m.volume == 0 ? "Включить звук для себя" : "Заглушить для себя";
+                    icon: Icons.mic-off;
+                    clicked => {
+                        root.member-volume-changed(mm.m.peer-id, mm.m.volume == 0 ? 100 : 0);
+                        member-menu.close();
+                    }
+                }
+                if root.managed: PanelAction {
+                    text: "Написать";
+                    icon: Icons.chat;
+                    clicked => {
+                        member-menu.close();
+                        root.message-member(mm.m.name);
+                    }
+                }
+                PanelAction {
+                    text: "Камера — картинка в картинке";
+                    icon: Icons.pip;
+                    enabled: mm.m.video-ssrc != 0;
+                    clicked => {
+                        member-menu.close();
+                        X3.pip-camera(mm.m.peer-id);
+                    }
+                }
+            }
+        }
+    }
 
     VerticalLayout {
         // Header: who the call is with and, in one coloured line, where it is.
         Rectangle {
-            height: 60px;
-            background: Theme.bg-content;
+            height: 56px;
+            background: Theme.bg-stage;
             HorizontalLayout {
                 padding-left: 16px;
                 padding-right: 10px;
                 spacing: 12px;
-                Rectangle {
+                Icon {
                     y: (parent.height - self.height) / 2;
-                    width: 36px;
-                    height: 36px;
-                    border-radius: 18px;
-                    background: root.in-room ? (root.phase == 3 ? Theme.success : Theme.warning) : Theme.hover;
-                    Icon {
-                        icon: Icons.phone;
-                        filled: true;
-                        size: 19px;
-                        tint: root.in-room ? #ffffff : Theme.text-muted;
-                    }
+                    icon: Icons.volume;
+                    size: 20px;
+                    tint: root.in-room && root.phase == 3 ? Theme.success-text : Theme.text-muted;
                 }
                 VerticalLayout {
                     alignment: center;
@@ -538,6 +604,33 @@ component CallView inherits Rectangle {
                             overflow: elide;
                             horizontal-stretch: 1;
                             accessible-role: text;
+                        }
+                    }
+                }
+                // Link quality: round trip and loss (mockup "📶 32 мс · потерь 0 %").
+                if root.in-room && root.quality != "" && !root.compact: HorizontalLayout {
+                    padding-top: 16px;
+                    padding-bottom: 16px;
+                    Rectangle {
+                        border-radius: 6px;
+                        background: Theme.hover;
+                        width: q-row.preferred-width;
+                        q-row := HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                icon: Icons.signal;
+                                size: 14px;
+                                tint: Theme.success-text;
+                            }
+                            Text {
+                                text: root.quality;
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }
@@ -768,6 +861,31 @@ component CallView inherits Rectangle {
                                     overflow: elide;
                                     horizontal-stretch: 1;
                                 }
+                                // The share's own sound for me (FEATURES_PLAN 1.11).
+                                if !root.compact: HorizontalLayout {
+                                    spacing: 4px;
+                                    width: 150px;
+                                    Icon {
+                                        y: (parent.height - self.height) / 2;
+                                        icon: root.share-volume == 0 ? Icons.headphones-off : Icons.speaker;
+                                        size: 15px;
+                                        tint: #dfe1e5;
+                                    }
+                                    Slider {
+                                        minimum: 0;
+                                        maximum: 200;
+                                        value <=> root.share-volume;
+                                        changed(v) => { root.share-volume-changed(v); }
+                                        accessible-label: "Громкость звука трансляции";
+                                    }
+                                    Text {
+                                        width: 36px;
+                                        text: round(root.share-volume) + "%";
+                                        color: #dfe1e5;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
                                 if !root.compact: ComboBox {
                                     width: 150px;
                                     model: ["Качество: авто", "Высокое", "Низкое"];
@@ -786,6 +904,12 @@ component CallView inherits Rectangle {
                                     small: true;
                                     enabled: !root.share-window-open;
                                     clicked => { root.open-share-window(false); }
+                                }
+                                AppButton {
+                                    text: "Поверх окон";
+                                    icon: Icons.pip;
+                                    small: true;
+                                    clicked => { X3.pip-share(); }
                                 }
                                 AppButton {
                                     text: "Закрыть";
@@ -964,6 +1088,8 @@ component CallView inherits Rectangle {
                             speaking: root.self-speaking;
                             muted: root.muted;
                             is-self: true;
+                            video: X3.camera-self;
+                            has-video: X3.camera-on && X3.has-camera-self;
                         }
                         for m[i] in root.members: MemberTile {
                             x: tiles.ox + mod(i + 1, tiles.cols) * (tiles.tw + tiles.gap);
@@ -976,7 +1102,15 @@ component CallView inherits Rectangle {
                             speaking: m.speaking;
                             volume: m.volume;
                             info: m.info;
+                            video: m.video;
+                            has-video: m.has-video;
                             volume-changed(v) => { root.member-volume-changed(m.peer-id, v); }
+                            context(px, py) => {
+                                root.menu-member = i;
+                                root.menu-x = self.x + px + stage.x + 16px;
+                                root.menu-y = self.y + py + 60px;
+                                member-menu.show();
+                            }
                         }
                     }
                     if root.show-people && !root.in-room && root.managed: VerticalLayout {
@@ -1012,25 +1146,55 @@ component CallView inherits Rectangle {
                         }
                     }
                     if !root.in-room && !root.managed: Rectangle { vertical-stretch: 1; }
-                    // Control bar: every button has its name under it.
+                    // Control bar (mockup): every button has its name under it; ▾ opens the
+                    // device menu of the microphone / the sound.
                     HorizontalLayout {
                         alignment: center;
                         spacing: 10px;
                         padding-top: 4px;
                         vertical-stretch: 0;
-                        CallControl {
-                            icon: root.muted ? Icons.mic-off : Icons.mic;
-                            kind: root.muted ? RoundKind.off : RoundKind.neutral;
-                            text: root.muted ? "Включить микрофон" : "Выключить микрофон";
-                            clicked => {
-                                root.muted = !root.muted;
-                                root.mute-changed(root.muted);
+                        Rectangle {
+                            width: 92px;
+                            height: 92px;
+                            CallControl {
+                                x: 0px;
+                                y: 0px;
+                                icon: root.muted ? Icons.mic-off : Icons.mic;
+                                kind: root.muted ? RoundKind.off : RoundKind.neutral;
+                                text: root.muted ? "Включить микрофон" : "Микрофон";
+                                clicked => {
+                                    root.muted = !root.muted;
+                                    root.mute-changed(root.muted);
+                                }
+                            }
+                            CallChevron {
+                                label: "Микрофон: устройство и громкость";
+                                clicked => { mic-menu.show(); }
+                            }
+                        }
+                        Rectangle {
+                            width: 92px;
+                            height: 92px;
+                            CallControl {
+                                x: 0px;
+                                y: 0px;
+                                icon: root.deafened ? Icons.headphones-off : Icons.headphones;
+                                kind: root.deafened ? RoundKind.off : RoundKind.neutral;
+                                text: root.deafened ? "Включить звук" : "Звук";
+                                clicked => {
+                                    root.deafened = !root.deafened;
+                                    root.deafen-changed(root.deafened);
+                                }
+                            }
+                            CallChevron {
+                                label: "Звук: устройство и громкость";
+                                clicked => { out-menu.show(); }
                             }
                         }
                         CallControl {
                             icon: root.sharing ? Icons.screen-off : Icons.screen-share;
                             kind: root.sharing ? RoundKind.accent : RoundKind.neutral;
-                            text: root.sharing ? "Остановить показ" : "Показать экран";
+                            text: root.sharing ? "Остановить показ" : "Экран";
                             enabled: root.in-room && root.monitors.length > 0;
                             clicked => {
                                 if root.sharing {
@@ -1040,18 +1204,24 @@ component CallView inherits Rectangle {
                                 }
                             }
                         }
-                        CallControl {
-                            icon: Icons.sliders;
-                            kind: root.voice-panel-open ? RoundKind.accent : RoundKind.neutral;
-                            text: "Настройки звука";
-                            clicked => { root.voice-panel-open = !root.voice-panel-open; }
+                        if X3.can-camera: CallControl {
+                            icon: X3.camera-on ? Icons.camera : Icons.camera-off;
+                            kind: X3.camera-on ? RoundKind.accent : RoundKind.neutral;
+                            text: X3.camera-on ? "Выключить камеру" : "Камера";
+                            enabled: root.in-room && X3.cameras.length > 0;
+                            clicked => { X3.camera-toggle(); }
+                        }
+                        if root.managed: CallControl {
+                            icon: Icons.chat;
+                            text: "Чат";
+                            clicked => { root.open-chat(); }
                         }
                         CallControl {
                             icon: Icons.phone-down;
                             filled: true;
                             kind: RoundKind.danger;
                             button-width: 80px;
-                            text: root.managed ? "Выйти из звонка" : "Выйти";
+                            text: "Выйти";
                             enabled: root.managed ? root.has-participation : root.in-room;
                             clicked => { root.leave(); }
                         }
@@ -1155,89 +1325,6 @@ component CallView inherits Rectangle {
                     }
                 }
             }
-            // "Настройки голоса" side panel.
-            if root.voice-panel-open: Rectangle {
-                width: root.compact ? 270px : 320px;
-                background: Theme.bg-sidebar;
-                Rectangle {
-                    x: 0px;
-                    width: 1px;
-                    background: Theme.separator;
-                }
-                VerticalLayout {
-                    HorizontalLayout {
-                        height: 48px;
-                        padding-left: 16px;
-                        padding-right: 8px;
-                        Text {
-                            text: "Настройки звука";
-                            color: Theme.text-strong;
-                            font-size: 15px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            IconButton {
-                                icon: Icons.close;
-                                tooltip: "Закрыть";
-                                clicked => { root.voice-panel-open = false; }
-                            }
-                        }
-                    }
-                    ScrollView {
-                        VerticalLayout {
-                            padding: 16px;
-                            padding-top: 4px;
-                            spacing: 8px;
-                            alignment: start;
-                            VoiceSettings {
-                                mic-level: root.mic-level;
-                                self-speaking: root.self-speaking;
-                                dsp-available: root.dsp-available;
-                                voice-activation <=> root.voice-activation;
-                                vad-threshold <=> root.vad-threshold;
-                                ns <=> root.ns;
-                                aec <=> root.aec;
-                                inputs: root.inputs;
-                                outputs: root.outputs;
-                                input-index <=> root.input-index;
-                                output-index <=> root.output-index;
-                                remote-volume <=> root.remote-volume;
-                                dsp-changed(n, a) => { root.dsp-changed(n, a); }
-                                input-selected(i) => { root.input-selected(i); }
-                                output-selected(i) => { root.output-selected(i); }
-                                remote-volume-changed(v) => { root.remote-volume-changed(v); }
-                                vad-changed(on, t) => { root.vad-changed(on, t); }
-                            }
-                            Rectangle { height: 6px; }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                AppButton {
-                                    text: root.details-open ? "Скрыть подробности" : "Подробности соединения";
-                                    icon: root.details-open ? Icons.chevron-up : Icons.chevron-down;
-                                    kind: ButtonKind.ghost;
-                                    small: true;
-                                    clicked => { root.details-open = !root.details-open; }
-                                }
-                            }
-                            if root.details-open: Text {
-                                text: root.devices;
-                                color: Theme.text-faint;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                            if root.details-open: Text {
-                                text: root.stats;
-                                color: Theme.text-faint;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -1271,102 +1358,6 @@ component ConnectionBanner inherits Rectangle {
             font-weight: 600;
             wrap: word-wrap;
             vertical-alignment: center;
-        }
-    }
-}
-
-// Incoming call: a modal card over a dimmed window.
-component IncomingCall inherits Rectangle {
-    in property <string> caller;
-    callback accept;
-    callback decline;
-    property <bool> pulse;
-    background: Theme.backdrop;
-    accessible-role: groupbox;
-    accessible-label: "Входящий звонок: " + root.caller;
-    // The ring breathes only while this overlay exists.
-    Timer {
-        interval: 1100ms;
-        running: true;
-        triggered => { root.pulse = !root.pulse; }
-    }
-    init => { root.pulse = true; }
-    // Swallow clicks on the backdrop.
-    TouchArea { }
-    Card {
-        width: min(400px, root.width - 32px);
-        height: card-layout.preferred-height;
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2;
-        radius: 18px;
-        TouchArea { }
-        card-layout := VerticalLayout {
-            padding: 28px;
-            spacing: 6px;
-            Rectangle {
-                height: 150px;
-                for r in 2: Rectangle {
-                    property <length> d: (r == 0) == root.pulse ? 146px : 104px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    width: self.d;
-                    height: self.d;
-                    border-radius: self.d / 2;
-                    background: Theme.success.transparentize((r == 0) == root.pulse ? 0.9 : 0.7);
-                    animate d, background { duration: 1000ms; easing: ease-in-out; }
-                }
-                Rectangle {
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    width: 92px;
-                    height: 92px;
-                    border-radius: 46px;
-                    background: Theme.accent;
-                    Icon {
-                        icon: Icons.phone;
-                        filled: true;
-                        size: 40px;
-                        tint: #ffffff;
-                    }
-                }
-            }
-            Text {
-                text: "Вам звонит";
-                color: Theme.text-muted;
-                font-size: 16px;
-                font-weight: 600;
-                horizontal-alignment: center;
-            }
-            Text {
-                text: root.caller;
-                color: Theme.text-strong;
-                font-size: 28px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                overflow: elide;
-            }
-            Rectangle { height: 18px; }
-            HorizontalLayout {
-                spacing: 12px;
-                AppButton {
-                    text: "Отклонить";
-                    icon: Icons.phone-down;
-                    icon-filled: true;
-                    kind: ButtonKind.danger;
-                    large: true;
-                    horizontal-stretch: 1;
-                    clicked => { root.decline(); }
-                }
-                AppButton {
-                    text: "Принять";
-                    icon: Icons.phone;
-                    icon-filled: true;
-                    kind: ButtonKind.success;
-                    large: true;
-                    horizontal-stretch: 1;
-                    clicked => { root.accept(); }
-                }
-            }
         }
     }
 }
@@ -1409,6 +1400,15 @@ component NavItem inherits Rectangle {
 }
 
 // A theme choice drawn as a tiny window.
+// A group title in the settings section list ("ПОЛЬЗОВАТЕЛЬ", "ПРИЛОЖЕНИЕ").
+component SettingsGroup inherits HorizontalLayout {
+    in property <string> text;
+    padding-left: 10px;
+    padding-top: 10px;
+    height: 32px;
+    SectionHeader { text: root.text; }
+}
+
 component ThemeCard inherits Rectangle {
     in property <bool> dark-look;
     in property <bool> selected;
@@ -1501,8 +1501,14 @@ export component ShareWindow inherits Window {
     in property <bool> has-picture;
     in property <string> info;
     in-out property <bool> fullscreen;
+    // 2.x phase 3.6: a small frameless window above the others (picture-in-picture).
+    in-out property <bool> pip;
+    no-frame: root.pip;
     callback fullscreen-changed(bool);
     callback close-window();
+    callback pip-changed(bool);
+    // Drag the frameless window (picture-in-picture) by its picture.
+    callback start-drag();
     property <bool> repaint-flip;
     public function repaint() {
         root.repaint-flip = !root.repaint-flip;
@@ -1528,8 +1534,18 @@ export component ShareWindow inherits Window {
     }
     win-touch := TouchArea {
         double-clicked => {
-            root.fullscreen = !root.fullscreen;
-            root.fullscreen-changed(root.fullscreen);
+            if root.pip {
+                root.pip = false;
+                root.pip-changed(false);
+            } else {
+                root.fullscreen = !root.fullscreen;
+                root.fullscreen-changed(root.fullscreen);
+            }
+        }
+        pointer-event(e) => {
+            if root.pip && e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.start-drag();
+            }
         }
     }
     // Overlay bar: shown while the pointer is over the window.
@@ -1568,6 +1584,16 @@ export component ShareWindow inherits Window {
                 horizontal-stretch: 1;
             }
             IconButton {
+                icon: Icons.pip;
+                tint: root.pip ? #ffb36b : #e6e7ea;
+                tooltip: root.pip ? "Обычное окно" : "Поверх всех окон";
+                accessible-label: root.pip ? "Обычное окно" : "Картинка в картинке";
+                clicked => {
+                    root.pip = !root.pip;
+                    root.pip-changed(root.pip);
+                }
+            }
+            if !root.pip: IconButton {
                 icon: root.fullscreen ? Icons.fullscreen-exit : Icons.fullscreen;
                 tint: #e6e7ea;
                 tooltip: root.fullscreen ? "Обычное окно" : "Во весь экран";
@@ -1586,6 +1612,7 @@ export component ShareWindow inherits Window {
             }
         }
     }
+
     TooltipLayer {
         area-width: root.width;
         area-height: root.height;
@@ -1615,7 +1642,7 @@ export component MainWindow inherits Window {
     in property <int> unread-total;
     title: root.unread-total > 0 ? "(" + root.unread-total + ") turbo-pancake" : "turbo-pancake";
     preferred-width: 1280px;
-    preferred-height: 700px;
+    preferred-height: 800px;
     min-width: 640px;
     min-height: 420px;
     background: Theme.bg-content;
@@ -1665,6 +1692,17 @@ export component MainWindow inherits Window {
     callback reply-to(string);
     callback edit-message(string);
     callback delete-message(string);
+    // 2.x (minimal; the full interface comes next).
+    in property <string> chat-status-line;
+    in property <string> chat-typing-line;
+    in property <bool> chat-muted;
+    in property <bool> server-extras;
+    callback toggle-mute();
+    callback typing();
+    callback react(string, string, bool);
+    callback pin-message(string, bool);
+    callback hide-message(string);
+    callback forward-saved(string);
     callback retry-message(string);
     callback discard-message(string);
     callback cancel-compose();
@@ -1679,6 +1717,83 @@ export component MainWindow inherits Window {
     in property <bool> history-more;
     in property <int> history-tick;
     in property <string> chat-notice;
+    // FEATURES_PLAN 2.x: bubble feed (Appearance), the server's abilities (1.10).
+    in-out property <bool> feed-bubbles: true;
+    in property <bool> server-can-leave;
+    in property <bool> server-can-clear;
+    in property <bool> server-members-manage;
+    callback copy-text(string);
+    callback open-link(string);
+    callback search-changed(string);
+    in property <bool> stickers-available;
+    in property <[StickerItem]> stickers;
+    callback open-stickers();
+    callback close-stickers();
+    callback sticker-search(string);
+    callback send-sticker(string);
+    callback leave-group();
+    callback clear-history(bool);
+    // FEATURES_PLAN phase 1 (mockup): layout, panels, composer, keys.
+    in-out property <length> sidebar-width: 264px;
+    in-out property <bool> sidebar-narrow;
+    callback sidebar-changed(length, bool);
+    in-out property <bool> right-panel-open: true;
+    callback right-panel-changed(bool);
+    in property <string> chat-common-groups;
+    in property <[MediaItem]> chat-media;
+    in property <[MediaItem]> chat-files;
+    in property <[MediaItem]> chat-links;
+    in property <[EmojiSection]> emoji-sections;
+    in property <[EmojiCell]> emoji-results;
+    in property <bool> emoji-searching;
+    callback open-emoji();
+    callback emoji-search(string);
+    callback emoji-picked(string);
+    callback edit-last() -> bool;
+    in property <int> scroll-target: -1;
+    in property <int> scroll-target-tick;
+    in property <string> flash-key;
+    callback jump-to(string);
+    callback jump-to-attachment(string);
+    in property <bool> animate: true;
+    pure callback sticker-frame(string, int) -> image;
+    callback add-people();
+    // Alt+↑/↓, Ctrl+Tab: the previous / next conversation in the list.
+    callback switch-conversation(int);
+    // "Новая группа": friends to tick.
+    in-out property <bool> new-group-dialog;
+    in property <[FriendPick]> friend-picks;
+    in property <string> new-group-title;
+    callback new-group-opened();
+    callback new-group-toggle(int);
+    callback new-group-add(string);
+    callback new-group-create(string);
+    // The file waiting for "Отправить" (FEATURES_PLAN 2.4).
+    in property <bool> attachment-open;
+    in property <string> attachment-name;
+    in property <string> attachment-size;
+    in property <bool> attachment-is-image;
+    in property <image> attachment-picture;
+    in-out property <string> attachment-caption;
+    callback attachment-send(string);
+    callback attachment-cancel();
+    // Microphone: gain 0–200 %, input profile (0 isolation, 1 studio, 2 custom), check.
+    in-out property <float> input-gain: 100;
+    in-out property <int> input-profile;
+    in-out property <bool> auto-gain;
+    in-out property <bool> mic-test;
+    callback input-gain-changed(float);
+    callback input-profile-changed(int);
+    callback auto-gain-changed(bool);
+    callback mic-test-changed(bool);
+    callback reset-voice();
+    // A watched share's own sound volume, 0–200 % (FEATURES_PLAN 1.11).
+    in-out property <float> share-volume: 100;
+    callback share-volume-changed(float);
+    // Settings → Notifications: interface sounds with "Послушать".
+    in property <[CueRow]> cues;
+    callback cue-toggled(string, bool);
+    callback cue-preview(string);
 
     in-out property <string> room-text;
     in property <bool> in-room;
@@ -1686,6 +1801,11 @@ export component MainWindow inherits Window {
     // `view::CallPhase` as a number (0 not in a call … 5 ended).
     in property <int> call-phase;
     in property <string> call-detail;
+    // "32 мс · потерь 0 %" (view.rs).
+    in property <string> call-quality;
+    callback message-member(string);
+    // Offscreen snapshots only: opens one of the popups ("mic", "emoji", "member").
+    in property <string> snapshot-popup;
     in property <string> call-stats;
     in property <string> call-devices;
     in property <string> call-error;
@@ -1771,7 +1891,42 @@ export component MainWindow inherits Window {
     callback alerts-changed(bool, bool, float);
     callback test-sound();
     // Settings window: 0 general, 1 sound, 2 account.
-    in-out property <int> settings-section;
+    in-out property <int> settings-section: 3;
+    // Settings → account (FEATURES_PLAN 1.5).
+    in property <string> user-username;
+    in property <[SessionRow]> account-sessions;
+    in property <[BlockedRow]> blocked-users;
+    in property <string> account-notice;
+    in property <string> server-about;
+    callback load-account();
+    callback set-display-name(string);
+    callback change-password(string, string);
+    callback revoke-session(string);
+    callback revoke-other-sessions();
+    callback unblock-user(string);
+    callback feed-bubbles-changed(bool);
+    changed app-settings-open => {
+        if root.app-settings-open && root.signed-in { root.load-account(); }
+        // The microphone check ends with the page.
+        if !root.app-settings-open && root.mic-test {
+            root.mic-test = false;
+            root.mic-test-changed(false);
+        }
+    }
+    changed settings-section => {
+        if root.settings-section != 3 && root.mic-test {
+            root.mic-test = false;
+            root.mic-test-changed(false);
+        }
+    }
+    // 2.x phase 3: a signed-in user picks a screen or a window in the share picker.
+    changed share-options-open => {
+        if root.share-options-open && root.signed-in {
+            root.share-options-open = false;
+            X3.picker-open = true;
+            X3.picker-opened();
+        }
+    }
     // The call view's voice settings panel.
     in-out property <bool> voice-panel-open;
     // Narrow window (S7 step 3): the sidebar collapses behind a rail button.
@@ -1804,71 +1959,107 @@ export component MainWindow inherits Window {
         root.compact = root.width < 860px;
     }
 
-    property <length> sidebar-width: root.compact ? (root.sidebar-open ? 316px : 52px) : 264px;
+    // The conversation column: dragged between 240 and 360 px, or narrow (avatars only)
+    // when dragged further or when the window is narrow (FEATURES_PLAN 2.1).
+    property <bool> narrow: root.sidebar-narrow || root.compact;
+    property <length> content-x: root.narrow ? 72px : root.sidebar-width;
+    // Ctrl+K, Esc, Alt+↑/↓, Ctrl+Tab (FEATURES_PLAN 1.12), before the focused field sees them.
+    keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        capture-key-pressed(event) => {
+            if !root.signed-in {
+                return reject;
+            }
+            if event.modifiers.control && (event.text == "k" || event.text == "K" || event.text == "л" || event.text == "Л") {
+                if root.narrow {
+                    root.sidebar-open = true;
+                }
+                sidebar.focus-search();
+                return accept;
+            }
+            if event.modifiers.alt && event.text == Key.UpArrow {
+                root.switch-conversation(-1);
+                return accept;
+            }
+            if event.modifiers.alt && event.text == Key.DownArrow {
+                root.switch-conversation(1);
+                return accept;
+            }
+            if event.modifiers.control && (event.text == Key.Tab || event.text == Key.Backtab) {
+                root.switch-conversation(event.modifiers.shift || event.text == Key.Backtab ? -1 : 1);
+                return accept;
+            }
+            if event.text == Key.Escape {
+                if X3.picker-open {
+                    X3.picker-open = false;
+                    X3.picker-closed();
+                    return accept;
+                }
+                if X3.echo-open {
+                    X3.echo-stop();
+                    X3.echo-open = false;
+                    return accept;
+                }
+                if X2.card-open {
+                    X2.card-open = false;
+                    return accept;
+                }
+                if X2.forward-open {
+                    X2.forward-open = false;
+                    return accept;
+                }
+                if X2.crop-open {
+                    X2.crop-cancel();
+                    return accept;
+                }
+                if X2.confirm-kind != "" {
+                    X2.confirm-kind = "";
+                    return accept;
+                }
+                if X2.selected-count > 0 {
+                    X2.selection-cancel();
+                    return accept;
+                }
+                if X2.recording {
+                    X2.rec-finish(false);
+                    return accept;
+                }
+                if X2.search-open {
+                    X2.search-open = false;
+                    return accept;
+                }
+                if X2.chat-search-open {
+                    X2.chat-search-close();
+                    return accept;
+                }
+                if root.attachment-open {
+                    root.attachment-cancel();
+                    return accept;
+                }
+                if root.new-group-dialog {
+                    root.new-group-dialog = false;
+                    return accept;
+                }
+                if root.narrow && root.sidebar-open {
+                    root.sidebar-open = false;
+                    return accept;
+                }
+                if root.voice-selected && root.signed-in && root.current-conversation != "" {
+                    root.voice-selected = false;
+                    return accept;
+                }
+            }
+            reject
+        }
     main-layout := Rectangle {
         width: 100%;
         height: 100%;
-        if root.compact: Rectangle {
-            width: 52px;
-            height: parent.height;
-            background: Theme.bg-base;
-            VerticalLayout {
-                padding: 10px;
-                alignment: start;
-                IconButton {
-                    icon: root.sidebar-open ? Icons.close : Icons.menu;
-                    tooltip: root.sidebar-open ? "Скрыть список диалогов" : "Показать список диалогов";
-                    tooltip-below: true;
-                    clicked => { root.sidebar-open = !root.sidebar-open; }
-                    if root.unread-total > 0 && !root.sidebar-open: Rectangle {
-                        x: parent.width - 9px;
-                        y: 1px;
-                        width: 9px;
-                        height: 9px;
-                        border-radius: 4.5px;
-                        background: Theme.accent;
-                    }
-                }
-            }
-        }
-        Sidebar {
-            x: root.compact ? 52px : 0px;
-            height: parent.height;
-            clip: true;
-            new-group-open <=> root.new-group-open;
-            active-call-title: root.active-call-title;
-            create-group(t, u) => { root.create-group(t, u); }
-            width: root.compact && !root.sidebar-open ? 0px : 264px;
-            user-name: root.user-name;
-            user-initials: root.user-initials;
-            user-avatar: root.user-avatar;
-            connection-status: root.connection-status;
-            signed-in: root.signed-in;
-            show-dev-room: root.dev-room;
-            conversations: root.conversations;
-            current: root.current-conversation;
-            voice-selected: root.voice-selected;
-            find-error: root.find-error;
-            update-available: root.update-available;
-            in-call: root.signed-in ? root.active-call-title != "" : root.in-room;
-            call-name: root.signed-in ? root.active-call-title : root.call-title;
-            muted <=> root.muted;
-            mute-changed(m) => { root.mute-changed(m); }
-            leave => { root.leave(); }
-            toggle-theme => {
-                root.apply-theme(!Theme.dark);
-                root.theme-changed(Theme.dark);
-            }
-            open-app-settings => { root.app-settings-open = !root.app-settings-open; }
-            find-user(u) => { root.find-user(u); }
-            open-conversation(id) => { root.sidebar-open = false; root.open-conversation(id); }
-            open-voice => { root.sidebar-open = false; root.open-voice(); }
-            logout => { root.logout(); }
-        }
         // Content column: the connection banner (S7 step 4) over the current view.
         content-column := Rectangle {
-        x: root.sidebar-width;
-        width: parent.width - root.sidebar-width;
+        x: root.content-x;
+        width: parent.width - root.content-x;
         height: parent.height;
         if root.banner-kind != 0: ConnectionBanner {
             width: parent.width;
@@ -1890,41 +2081,17 @@ export component MainWindow inherits Window {
             login(u, p) => { root.login(u, p); }
             register(u, p, d) => { root.register(u, p, d); }
         }
-        if !root.voice-selected && root.signed-in && root.current-conversation == "": Rectangle {
+        // Home: the Friends page (FEATURES_PLAN 2.2) when no chat is open.
+        if !root.voice-selected && root.signed-in && root.current-conversation == "": FriendsPage {
             width: parent.width;
             height: parent.height;
-            background: Theme.bg-content;
-            VerticalLayout {
-                alignment: center;
-                spacing: 12px;
-                padding: 24px;
-                HorizontalLayout {
-                    alignment: center;
-                    Icon {
-                        icon: Icons.chat;
-                        size: 28px;
-                        tint: Theme.text-faint;
-                    }
-                }
-                Text {
-                    text: "Здесь начинаются разговоры";
-                    color: Theme.text-strong;
-                    font-size: 22px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: "Нажмите на диалог в списке слева — или найдите человека через поиск «Найти по @username» вверху слева.";
-                    color: Theme.text-muted;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-            }
         }
         if !root.voice-selected && root.signed-in && root.current-conversation != "": chat := ChatPanel {
             width: parent.width;
             height: parent.height;
-            active-call-title: root.active-call-title;
+            // No call strip over the chat any more: the sidebar's "Голос подключён"
+            // panel controls the call (FEATURES_PLAN 2.5).
+            active-call-title: "";
             call-phase: root.call-phase;
             call-error: root.call-error;
             user-name: root.user-name;
@@ -1948,7 +2115,7 @@ export component MainWindow inherits Window {
             stop-share => { root.stop-share(); }
             watch(peer) => { root.watch(peer); }
             open-sound-settings => {
-                root.settings-section = 1;
+                root.settings-section = 3;
                 root.app-settings-open = true;
             }
             settings-open <=> root.group-settings-open;
@@ -1977,6 +2144,16 @@ export component MainWindow inherits Window {
             reply-to(k) => { root.reply-to(k); }
             edit-message(k) => { root.edit-message(k); }
             delete-message(k) => { root.delete-message(k); }
+            status-line: root.chat-status-line;
+            typing-line: root.chat-typing-line;
+            chat-muted: root.chat-muted;
+            extras: root.server-extras;
+            toggle-mute => { root.toggle-mute(); }
+            typing => { root.typing(); }
+            react(k, e, back) => { root.react(k, e, back); }
+            pin-message(k, p) => { root.pin-message(k, p); }
+            hide-message(k) => { root.hide-message(k); }
+            forward-saved(k) => { root.forward-saved(k); }
             retry(k) => { root.retry-message(k); }
             discard(k) => { root.discard-message(k); }
             cancel-compose => { root.cancel-compose(); }
@@ -1990,10 +2167,80 @@ export component MainWindow inherits Window {
             history-more: root.history-more;
             history-tick: root.history-tick;
             notice: root.chat-notice;
+            bubbles: root.feed-bubbles;
+            can-leave: root.server-can-leave;
+            can-clear: root.server-can-clear;
+            members-manage: root.server-members-manage;
+            copy-text(t) => { root.copy-text(t); }
+            open-link(l) => { root.open-link(l); }
+            leave-group => { root.leave-group(); }
+            clear-history(hide) => { root.clear-history(hide); }
+            stickers-available: root.stickers-available;
+            stickers: root.stickers;
+            open-stickers => { root.open-stickers(); }
+            close-stickers => { root.close-stickers(); }
+            sticker-search(t) => { root.sticker-search(t); }
+            send-sticker(id) => { root.send-sticker(id); }
+            emoji-sections: root.emoji-sections;
+            emoji-results: root.emoji-results;
+            emoji-searching: root.emoji-searching;
+            open-emoji => { root.open-emoji(); }
+            emoji-search(t) => { root.emoji-search(t); }
+            emoji-picked(t) => { root.emoji-picked(t); }
+            right-panel-open <=> root.right-panel-open;
+            right-panel-changed(on) => { root.right-panel-changed(on); }
+            common-groups: root.chat-common-groups;
+            media: root.chat-media;
+            files: root.chat-files;
+            links: root.chat-links;
+            add-people => {
+                if root.chat-group {
+                    chat.open-add-member();
+                } else {
+                    root.add-people();
+                }
+            }
+            edit-last => { return root.edit-last(); }
+            scroll-target: root.scroll-target;
+            scroll-target-tick: root.scroll-target-tick;
+            flash-key: root.flash-key;
+            jump-to(k) => { root.jump-to(k); }
+            jump-to-attachment(id) => { root.jump-to-attachment(id); }
+            animate: root.animate;
+            sticker-frame(id, tick) => { return root.sticker-frame(id, tick); }
+            show-popup: root.snapshot-popup;
+        }
+        // Search in every chat (FEATURES_PLAN 4.1), over the chat area.
+        if X2.search-open && root.signed-in && !root.voice-selected: GlobalSearchPage {
+            width: parent.width;
+            height: parent.height;
         }
         if root.voice-selected: CallView {
             width: parent.width;
             height: parent.height;
+            quality: root.call-quality;
+            deafened <=> root.deafened;
+            input-gain: root.input-gain;
+            input-profile: root.input-profile;
+            share-volume <=> root.share-volume;
+            deafen-changed(on) => { root.deafen-changed(on); }
+            input-gain-changed(v) => {
+                root.input-gain = v;
+                root.input-gain-changed(v);
+            }
+            input-profile-changed(i) => {
+                root.input-profile = i;
+                root.input-profile-changed(i);
+            }
+            share-volume-changed(v) => { root.share-volume-changed(v); }
+            open-voice-settings => {
+                root.settings-section = 3;
+                root.app-settings-open = true;
+            }
+            open-chat => { root.voice-selected = false; }
+            show-popup: root.snapshot-popup;
+            message-member(name) => { root.message-member(name); }
+            share-menu-open <=> root.share-options-open;
             managed: root.signed-in;
             has-participation: root.has-participation;
             compact: root.compact;
@@ -2065,6 +2312,136 @@ export component MainWindow inherits Window {
         }
         }
         }
+        // Over the content when the narrow column is expanded.
+        if root.narrow && root.sidebar-open: Rectangle {
+            x: 264px;
+            width: parent.width - 264px;
+            background: Theme.backdrop;
+            TouchArea { clicked => { root.sidebar-open = false; } }
+        }
+        sidebar := Sidebar {
+            x: 0px;
+            height: parent.height;
+            clip: true;
+            width: root.narrow && !root.sidebar-open ? 72px : root.narrow ? 264px : root.sidebar-width;
+            narrow: root.narrow && !root.sidebar-open;
+            show-popup: root.snapshot-popup;
+            expand => { root.sidebar-open = true; }
+            new-group => {
+                root.new-group-dialog = true;
+                root.new-group-opened();
+            }
+            new-group-open <=> root.new-group-open;
+            active-call-title: root.active-call-title;
+            create-group(t, u) => { root.create-group(t, u); }
+            user-name: root.user-name;
+            user-initials: root.user-initials;
+            user-avatar: root.user-avatar;
+            connection-status: root.connection-status;
+            signed-in: root.signed-in;
+            show-dev-room: root.dev-room;
+            conversations: root.conversations;
+            current: root.current-conversation;
+            voice-selected: root.voice-selected;
+            find-error: root.find-error;
+            update-available: root.update-available;
+            in-call: root.signed-in ? root.active-call-title != "" : root.in-room;
+            call-name: root.signed-in ? root.active-call-title : root.call-title;
+            muted <=> root.muted;
+            deafened <=> root.deafened;
+            call-phase: root.call-phase;
+            sharing: root.sharing;
+            inputs: root.inputs;
+            outputs: root.outputs;
+            input-index: root.input-index;
+            output-index: root.output-index;
+            input-gain: root.input-gain;
+            output-volume: root.remote-volume;
+            input-profile: root.input-profile;
+            input-selected(i) => {
+                root.input-index = i;
+                root.input-selected(i);
+            }
+            output-selected(i) => {
+                root.output-index = i;
+                root.output-selected(i);
+            }
+            input-gain-changed(v) => {
+                root.input-gain = v;
+                root.input-gain-changed(v);
+            }
+            output-volume-changed(v) => {
+                root.remote-volume = v;
+                root.remote-volume-changed(v);
+            }
+            input-profile-selected(i) => {
+                root.input-profile = i;
+                root.input-profile-changed(i);
+            }
+            open-voice-settings => {
+                root.settings-section = 3;
+                root.app-settings-open = true;
+            }
+            mute-changed(m) => { root.mute-changed(m); }
+            deafen-changed(on) => { root.deafen-changed(on); }
+            search-changed(t) => { root.search-changed(t); }
+            share-screen => {
+                root.sidebar-open = false;
+                root.open-voice();
+                root.share-options-open = true;
+            }
+            leave => { root.leave(); }
+            toggle-theme => {
+                root.apply-theme(!Theme.dark);
+                root.theme-changed(Theme.dark);
+            }
+            open-app-settings => { root.app-settings-open = !root.app-settings-open; }
+            find-user(u) => { root.find-user(u); }
+            open-conversation(id) => { root.sidebar-open = false; root.open-conversation(id); }
+            open-voice => { root.sidebar-open = false; root.open-voice(); }
+            logout => { root.logout(); }
+            open-profile-settings => {
+                root.settings-section = 8;
+                root.app-settings-open = true;
+            }
+        }
+        // The column's edge: drag to resize; further left — avatars only.
+        if !root.compact && root.signed-in: Rectangle {
+            x: root.content-x - 3px;
+            width: 6px;
+            height: parent.height;
+            accessible-role: none;
+            edge := TouchArea {
+                mouse-cursor: col-resize;
+                moved => {
+                    if self.pressed {
+                        if root.sidebar-narrow {
+                            if self.mouse-x - self.pressed-x > 80px {
+                                root.sidebar-narrow = false;
+                                root.sidebar-width = 240px;
+                            }
+                        } else {
+                            if root.sidebar-width + self.mouse-x - self.pressed-x < 180px {
+                                root.sidebar-narrow = true;
+                            } else {
+                                root.sidebar-width = clamp(root.sidebar-width + self.mouse-x - self.pressed-x, 240px, 360px);
+                            }
+                        }
+                    }
+                }
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.up {
+                        root.sidebar-changed(root.sidebar-width, root.sidebar-narrow);
+                    }
+                }
+            }
+            Rectangle {
+                x: 2px;
+                width: 2px;
+                background: edge.has-hover || edge.pressed ? Theme.accent : transparent;
+            }
+        }
+    }
     }
 
     Rectangle {
@@ -2075,12 +2452,10 @@ export component MainWindow inherits Window {
         background: #00000001;
     }
 
-    // Settings: a modal window over everything (Esc or a click outside closes it).
+    // Settings: the whole window, sections on the left (FEATURES_PLAN 2.6); Esc or ✕ closes.
     if root.app-settings-open: Rectangle {
-        background: Theme.backdrop;
-        TouchArea {
-            clicked => { root.app-settings-open = false; }
-        }
+        background: Theme.bg-content;
+        TouchArea { }
         settings-keys := FocusScope {
             init => { self.focus(); }
             key-pressed(event) => {
@@ -2090,37 +2465,74 @@ export component MainWindow inherits Window {
                 }
                 reject
             }
-            Card {
-                property <length> w: min(760px, root.width - 32px);
-                property <length> h: min(560px, root.height - 32px);
-                x: (root.width - self.w) / 2;
-                y: (root.height - self.h) / 2;
-                width: self.w;
-                height: self.h;
-                radius: 14px;
-                fill: Theme.bg-content;
-                TouchArea { }
-                HorizontalLayout {
-                    // Section list.
-                    Rectangle {
-                        width: root.compact ? 170px : 210px;
-                        background: Theme.bg-sidebar;
-                        border-top-left-radius: 14px;
-                        border-bottom-left-radius: 14px;
+            HorizontalLayout {
+                // Section list, right-aligned in a wide window like Discord's.
+                Rectangle {
+                    horizontal-stretch: root.compact ? 0 : 1;
+                    min-width: root.compact ? 180px : 220px;
+                    background: Theme.bg-sidebar;
+                    HorizontalLayout {
+                        alignment: end;
                         VerticalLayout {
+                            width: root.compact ? 180px : 220px;
                             padding: 12px;
-                            padding-top: 18px;
+                            padding-top: 24px;
                             spacing: 2px;
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                height: 26px;
-                                SectionHeader { text: "НАСТРОЙКИ"; }
-                            }
-                            NavItem {
-                                text: "Общее";
-                                icon: Icons.gear;
+                            if root.signed-in: SettingsGroup { text: "ПОЛЬЗОВАТЕЛЬ"; }
+                            if root.signed-in: NavItem {
+                                text: "Моя учётная запись";
+                                icon: Icons.users;
                                 selected: root.settings-section == 0;
                                 clicked => { root.settings-section = 0; }
+                            }
+                            if root.signed-in: NavItem {
+                                text: "Профиль";
+                                icon: Icons.user;
+                                selected: root.settings-section == 8;
+                                clicked => { root.settings-section = 8; }
+                            }
+                            if root.signed-in: NavItem {
+                                text: "Конфиденциальность";
+                                icon: Icons.lock;
+                                selected: root.settings-section == 1;
+                                clicked => { root.settings-section = 1; }
+                            }
+                            if root.signed-in: NavItem {
+                                text: "Устройства";
+                                icon: Icons.screen;
+                                selected: root.settings-section == 2;
+                                clicked => { root.settings-section = 2; }
+                            }
+                            SettingsGroup { text: "ПРИЛОЖЕНИЕ"; }
+                            NavItem {
+                                text: "Голос и видео";
+                                icon: Icons.mic;
+                                selected: root.settings-section == 3;
+                                clicked => { root.settings-section = 3; }
+                            }
+                            NavItem {
+                                text: "Уведомления";
+                                icon: Icons.bell;
+                                selected: root.settings-section == 4;
+                                clicked => { root.settings-section = 4; }
+                            }
+                            NavItem {
+                                text: "Горячие клавиши";
+                                icon: Icons.hash;
+                                selected: root.settings-section == 9;
+                                clicked => { root.settings-section = 9; }
+                            }
+                            NavItem {
+                                text: "Внешний вид";
+                                icon: Icons.palette;
+                                selected: root.settings-section == 5;
+                                clicked => { root.settings-section = 5; }
+                            }
+                            NavItem {
+                                text: "Расширенные";
+                                icon: Icons.sliders;
+                                selected: root.settings-section == 6;
+                                clicked => { root.settings-section = 6; }
                                 if root.update-available: Rectangle {
                                     x: parent.width - 18px;
                                     y: (parent.height - self.height) / 2;
@@ -2131,114 +2543,660 @@ export component MainWindow inherits Window {
                                 }
                             }
                             NavItem {
-                                text: "Звук";
-                                icon: Icons.mic;
-                                selected: root.settings-section == 1;
-                                clicked => { root.settings-section = 1; }
+                                text: "О программе";
+                                icon: Icons.info;
+                                selected: root.settings-section == 7;
+                                clicked => { root.settings-section = 7; }
                             }
-                            NavItem {
-                                text: "Аккаунт";
-                                icon: Icons.users;
-                                selected: root.settings-section == 2;
-                                clicked => { root.settings-section = 2; }
+                            Rectangle { height: 8px; }
+                            Rectangle { height: 1px; background: Theme.separator; }
+                            if root.signed-in: NavItem {
+                                text: "Выйти";
+                                icon: Icons.logout;
+                                selected: false;
+                                clicked => {
+                                    root.app-settings-open = false;
+                                    root.logout();
+                                }
                             }
                             Rectangle { vertical-stretch: 1; }
-                            Text {
-                                x: 10px;
-                                text: root.build-info;
-                                color: Theme.text-faint;
-                                font-size: 10px;
-                                wrap: word-wrap;
-                            }
                         }
                     }
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        HorizontalLayout {
-                            height: 56px;
-                            padding-left: 24px;
-                            padding-right: 12px;
-                            Text {
-                                text: root.settings-section == 1 ? "Звук"
-                                    : root.settings-section == 2 ? "Аккаунт" : "Общее";
-                                color: Theme.text-strong;
-                                font-size: 20px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                IconButton {
-                                    icon: Icons.close;
-                                    tooltip: "Закрыть (Esc)";
-                                    round: true;
-                                    clicked => { root.app-settings-open = false; }
+                }
+                // The section itself.
+                Rectangle {
+                    horizontal-stretch: 2;
+                    HorizontalLayout {
+                        VerticalLayout {
+                            max-width: 760px;
+                            horizontal-stretch: 1;
+                            HorizontalLayout {
+                                height: 64px;
+                                padding-left: 32px;
+                                padding-right: 16px;
+                                padding-top: 12px;
+                                Text {
+                                    text: root.settings-section == 0 ? "Моя учётная запись"
+                                        : root.settings-section == 1 ? "Конфиденциальность"
+                                        : root.settings-section == 2 ? "Устройства"
+                                        : root.settings-section == 3 ? "Голос и видео"
+                                        : root.settings-section == 4 ? "Уведомления"
+                                        : root.settings-section == 5 ? "Внешний вид"
+                                        : root.settings-section == 6 ? "Расширенные"
+                                        : root.settings-section == 8 ? "Профиль"
+                                        : root.settings-section == 9 ? "Горячие клавиши" : "О программе";
+                                    color: Theme.text-strong;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconButton {
+                                        icon: Icons.close;
+                                        tooltip: "Закрыть (Esc)";
+                                        round: true;
+                                        clicked => { root.app-settings-open = false; }
+                                    }
                                 }
                             }
-                        }
-                        ScrollView {
-                            vertical-stretch: 1;
-                            VerticalLayout {
-                                padding: 24px;
-                                padding-top: 4px;
-                                spacing: 10px;
-                                alignment: start;
-                                // General: appearance, notifications, tray and updates.
-                                if root.settings-section == 0: SectionHeader { text: "ТЕМА"; }
-                                if root.settings-section == 0: HorizontalLayout {
-                                    spacing: 12px;
+                            if root.account-notice != "": HorizontalLayout {
+                                padding-left: 32px;
+                                padding-right: 32px;
+                                Text {
+                                    text: root.account-notice;
+                                    color: Theme.accent-text;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            ScrollView {
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    padding: 32px;
+                                    padding-top: 8px;
+                                    spacing: 10px;
                                     alignment: start;
-                                    ThemeCard {
-                                        text: "Тёмная";
-                                        dark-look: true;
-                                        selected: Theme.dark;
-                                        clicked => {
-                                            root.apply-theme(true);
-                                            root.theme-changed(true);
+                                // Account: name, password.
+                                if root.settings-section == 0: Rectangle {
+                                    border-radius: 12px;
+                                    background: Theme.bg-elevated;
+                                    HorizontalLayout {
+                                        padding: 16px;
+                                        spacing: 14px;
+                                        Avatar {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 64px;
+                                            initials: root.user-initials;
+                                            color-index: root.user-avatar;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Text {
+                                                text: root.user-name;
+                                                color: Theme.text-strong;
+                                                font-size: 18px;
+                                                font-weight: 700;
+                                            }
+                                            Text {
+                                                text: "@" + root.user-username;
+                                                color: Theme.text-muted;
+                                            }
                                         }
                                     }
-                                    ThemeCard {
-                                        text: "Светлая";
-                                        dark-look: false;
-                                        selected: !Theme.dark;
-                                        clicked => {
-                                            root.apply-theme(false);
-                                            root.theme-changed(false);
+                                }
+                                // Profile (FEATURES_PLAN 2.6 / 5.1–5.3): avatar, about, status.
+                                if root.settings-section == 8: Rectangle {
+                                    border-radius: 12px;
+                                    background: Theme.bg-elevated;
+                                    HorizontalLayout {
+                                        padding: 16px;
+                                        spacing: 14px;
+                                        Avatar {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 80px;
+                                            initials: root.user-initials;
+                                            color-index: root.user-avatar;
+                                            picture: X2.self-picture;
+                                            has-picture: X2.self-has-picture;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 8px;
+                                            Text {
+                                                text: root.user-name;
+                                                color: Theme.text-strong;
+                                                font-size: 18px;
+                                                font-weight: 700;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                alignment: start;
+                                                AppButton {
+                                                    text: "Сменить аватар";
+                                                    kind: ButtonKind.primary;
+                                                    small: true;
+                                                    enabled: X2.can-avatars;
+                                                    clicked => { X2.pick-avatar(false); }
+                                                }
+                                                if X2.self-has-picture: AppButton {
+                                                    text: "Убрать";
+                                                    kind: ButtonKind.ghost;
+                                                    small: true;
+                                                    clicked => { X2.remove-avatar(false); }
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                                if root.settings-section == 0: Rectangle { height: 8px; }
-                                if root.settings-section == 0: SectionHeader { text: "МАСШТАБ ИНТЕРФЕЙСА"; }
-                                if root.settings-section == 0: HorizontalLayout {
-                                    alignment: start;
-                                    ComboBox {
-                                        width: 160px;
-                                        model: ["100 %", "125 %", "150 %", "175 %", "200 %"];
-                                        current-index <=> root.ui-scale-index;
-                                        selected => { root.ui-scale-changed(self.current-index); }
-                                    }
-                                }
-                                if root.settings-section == 0: Text {
-                                    text: "Масштаб применяется после перезапуска приложения.";
+                                if root.settings-section == 8 && !X2.can-avatars: Text {
+                                    text: "Сервер друга старой версии: аватарки, «О себе» и статусы появятся после его обновления.";
                                     color: Theme.text-muted;
                                     font-size: 12px;
                                     wrap: word-wrap;
                                 }
-                                if root.settings-section == 0: SectionHeader { text: "УВЕДОМЛЕНИЯ"; }
-                                if root.settings-section == 0: ToggleRow {
+                                if root.settings-section == 8: SectionHeader { text: "О СЕБЕ"; }
+                                if root.settings-section == 8: HorizontalLayout {
+                                    spacing: 8px;
+                                    about-field := Field {
+                                        field-height: 36px;
+                                        text: X2.self-about;
+                                        placeholder: "Пара слов о себе (до 190 знаков)";
+                                        accepted(t) => { X2.set-about(t); }
+                                    }
+                                    AppButton {
+                                        text: "Сохранить";
+                                        enabled: about-field.text != X2.self-about;
+                                        clicked => { X2.set-about(about-field.text); }
+                                    }
+                                }
+                                if root.settings-section == 8: SectionHeader { text: "СТАТУС"; }
+                                if root.settings-section == 8: HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    for p[i] in ["В сети", "Не беспокоить", "Невидимка"]: AppButton {
+                                        text: p;
+                                        small: true;
+                                        kind: X2.self-presence == i ? ButtonKind.primary : ButtonKind.secondary;
+                                        clicked => { X2.set-presence(i); }
+                                    }
+                                }
+                                if root.settings-section == 8: Text {
+                                    text: "«Не беспокоить» выключает уведомления и звуки; «Невидимка» показывает вас друзьям не в сети. Свой текст статуса — по щелчку на аватаре внизу слева.";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 0: SectionHeader { text: "ОТОБРАЖАЕМОЕ ИМЯ"; }
+                                if root.settings-section == 0: HorizontalLayout {
+                                    spacing: 8px;
+                                    name-field := Field {
+                                        field-height: 36px;
+                                        text: root.user-name;
+                                        placeholder: "Как вас видят друзья";
+                                        accepted(t) => { root.set-display-name(t); }
+                                    }
+                                    AppButton {
+                                        text: "Сохранить";
+                                        kind: ButtonKind.primary;
+                                        clicked => { root.set-display-name(name-field.text); }
+                                    }
+                                }
+                                if root.settings-section == 0: Text {
+                                    text: "@username изменить нельзя: по нему вас находят друзья.";
+                                    color: Theme.text-faint;
+                                    font-size: 12px;
+                                }
+                                if root.settings-section == 0: Rectangle { height: 8px; }
+                                if root.settings-section == 0: SectionHeader { text: "ПАРОЛЬ"; }
+                                if root.settings-section == 0: VerticalLayout {
+                                    spacing: 8px;
+                                    old-password := Field {
+                                        field-height: 36px;
+                                        input-type: InputType.password;
+                                        placeholder: "Текущий пароль";
+                                    }
+                                    new-password := Field {
+                                        field-height: 36px;
+                                        input-type: InputType.password;
+                                        placeholder: "Новый пароль (от 8 символов)";
+                                    }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        AppButton {
+                                            text: "Сменить пароль";
+                                            clicked => {
+                                                root.change-password(old-password.text, new-password.text);
+                                                old-password.text = "";
+                                                new-password.text = "";
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 0: Text {
+                                    text: "После смены пароля все остальные устройства выйдут из аккаунта.";
+                                    color: Theme.text-faint;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                // Privacy: blocked users.
+                                if root.settings-section == 1: SectionHeader { text: "«БЫЛ(А) В СЕТИ»"; }
+                                if root.settings-section == 1: ToggleRow {
+                                    text: "Скрывать, когда я был(а) в сети";
+                                    description: "Друзья не увидят время вашего последнего входа (и вы не увидите их — как в Telegram).";
+                                    enabled: X2.can-statuses;
+                                    checked: X2.last-seen-hidden;
+                                    toggled(on) => { X2.set-last-seen-hidden(on); }
+                                }
+                                // "Now playing" (FEATURES_PLAN 3.10): off unless switched on here.
+                                if root.settings-section == 1: SectionHeader { text: "«СЕЙЧАС ИГРАЕТ»"; }
+                                if root.settings-section == 1: ToggleRow {
+                                    text: "Показывать друзьям, во что я играю";
+                                    description: X3.can-activity
+                                        ? "Название известной игры, открытой на переднем плане, — и ничего больше. Выключено по умолчанию."
+                                        : "Сервер не поддерживает «Сейчас играет» — нужно обновление.";
+                                    enabled: X3.can-activity;
+                                    checked: X3.activity-on;
+                                    toggled(on) => { X3.activity-changed(on); }
+                                }
+                                if root.settings-section == 1 && X3.activity-on && X3.activity-now != "": Text {
+                                    text: "Сейчас друзья видят: «Играет в " + X3.activity-now + "»";
+                                    color: Theme.success-text;
+                                    font-size: 12px;
+                                }
+                                if root.settings-section == 1: SectionHeader { text: "ЗАБЛОКИРОВАННЫЕ — " + root.blocked-users.length; }
+                                if root.settings-section == 1 && root.blocked-users.length == 0: Text {
+                                    text: "Вы никого не блокировали. Заблокировать можно в меню «⋮» личного чата.";
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 1: VerticalLayout {
+                                    spacing: 4px;
+                                    for b in root.blocked-users: Rectangle {
+                                        height: 52px;
+                                        border-radius: 8px;
+                                        background: Theme.bg-elevated;
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 8px;
+                                            spacing: 10px;
+                                            Avatar {
+                                                y: (parent.height - self.height) / 2;
+                                                size: 32px;
+                                                initials: b.initials;
+                                                color-index: b.avatar;
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                Text { text: b.name; color: Theme.text-strong; font-weight: 600; }
+                                                Text { text: "@" + b.username; color: Theme.text-muted; font-size: 12px; }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                AppButton {
+                                                    text: "Разблокировать";
+                                                    small: true;
+                                                    clicked => { root.unblock-user(b.id); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Devices: active sessions.
+                                if root.settings-section == 2: SectionHeader { text: "АКТИВНЫЕ СЕАНСЫ — " + root.account-sessions.length; }
+                                if root.settings-section == 2: VerticalLayout {
+                                    spacing: 4px;
+                                    for d in root.account-sessions: Rectangle {
+                                        height: 56px;
+                                        border-radius: 8px;
+                                        background: Theme.bg-elevated;
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 8px;
+                                            spacing: 12px;
+                                            Icon {
+                                                y: (parent.height - self.height) / 2;
+                                                icon: Icons.screen;
+                                                size: 22px;
+                                                tint: d.current ? Theme.success-text : Theme.text-muted;
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                Text {
+                                                    text: d.device + (d.current ? " · это устройство" : "");
+                                                    color: Theme.text-strong;
+                                                    font-weight: 600;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: "Активность: " + d.last-seen + " · вход: " + d.created;
+                                                    color: Theme.text-muted;
+                                                    font-size: 12px;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            if !d.current: VerticalLayout {
+                                                alignment: center;
+                                                AppButton {
+                                                    text: "Завершить";
+                                                    small: true;
+                                                    kind: ButtonKind.danger;
+                                                    clicked => { root.revoke-session(d.id); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 2 && root.account-sessions.length > 1: HorizontalLayout {
+                                    alignment: start;
+                                    AppButton {
+                                        text: "Завершить все другие сеансы";
+                                        kind: ButtonKind.danger;
+                                        clicked => { root.revoke-other-sessions(); }
+                                    }
+                                }
+                                // Voice (mockup "Голос и видео"): devices with volumes side by side,
+                                // the microphone check, the input profile, voice activation.
+                                if root.settings-section == 3: HorizontalLayout {
+                                    spacing: 16px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 6px;
+                                        SectionHeader { text: "МИКРОФОН"; }
+                                        ComboBox {
+                                            model: root.inputs;
+                                            current-index <=> root.input-index;
+                                            selected => { root.input-selected(self.current-index); }
+                                        }
+                                        Text {
+                                            text: "Громкость микрофона · " + round(root.input-gain) + " %";
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                        }
+                                        Slider {
+                                            minimum: 0;
+                                            maximum: 200;
+                                            value <=> root.input-gain;
+                                            changed(v) => { root.input-gain-changed(v); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 6px;
+                                        SectionHeader { text: "ДИНАМИК"; }
+                                        ComboBox {
+                                            model: root.outputs;
+                                            current-index <=> root.output-index;
+                                            selected => { root.output-selected(self.current-index); }
+                                        }
+                                        Text {
+                                            text: "Громкость · " + round(root.remote-volume) + " %";
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                        }
+                                        Slider {
+                                            minimum: 0;
+                                            maximum: 200;
+                                            value <=> root.remote-volume;
+                                            changed(v) => { root.remote-volume-changed(v); }
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 3: Rectangle {
+                                    border-radius: 10px;
+                                    background: Theme.bg-elevated;
+                                    VerticalLayout {
+                                        padding: 14px;
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 14px;
+                                            AppButton {
+                                                text: root.mic-test ? "Остановить проверку" : "Проверка микрофона";
+                                                icon: root.mic-test ? Icons.close : Icons.mic;
+                                                kind: root.mic-test ? ButtonKind.secondary : ButtonKind.primary;
+                                                clicked => {
+                                                    root.mic-test = !root.mic-test;
+                                                    root.mic-test-changed(root.mic-test);
+                                                }
+                                            }
+                                            // Live level in segments (green while speaking).
+                                            HorizontalLayout {
+                                                spacing: 3px;
+                                                horizontal-stretch: 1;
+                                                for i in 16: Rectangle {
+                                                    y: (parent.height - self.height) / 2;
+                                                    height: 14px;
+                                                    horizontal-stretch: 1;
+                                                    border-radius: 2px;
+                                                    background: root.mic-level * 16 > i ? (root.self-speaking ? Theme.success : Theme.text-faint) : Theme.hover;
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: root.mic-test
+                                                ? "Скажите что-нибудь: вы слышите себя так, как вас услышат в звонке."
+                                                : "Проверка включает микрофон и воспроизводит его в ваш динамик — наушники удобнее.";
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 3: SectionHeader { text: "ПРОФИЛЬ ВВОДА"; }
+                                if root.settings-section == 3: HorizontalLayout {
+                                    alignment: start;
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        background: Theme.bg-elevated;
+                                        width: seg.preferred-width;
+                                        seg := HorizontalLayout {
+                                            padding: 4px;
+                                            spacing: 4px;
+                                            for p[i] in ["Изоляция голоса", "Студия", "Пользовательский"]: Rectangle {
+                                                width: seg-text.preferred-width + 24px;
+                                                height: 30px;
+                                                border-radius: 6px;
+                                                background: root.input-profile == i ? Theme.selected : seg-touch.has-hover ? Theme.hover : transparent;
+                                                accessible-role: radio-button;
+                                                accessible-checked: root.input-profile == i;
+                                                accessible-label: p;
+                                                accessible-action-default => {
+                                                    root.input-profile = i;
+                                                    root.input-profile-changed(i);
+                                                }
+                                                seg-touch := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        root.input-profile = i;
+                                                        root.input-profile-changed(i);
+                                                    }
+                                                }
+                                                seg-text := Text {
+                                                    text: p;
+                                                    color: root.input-profile == i ? Theme.text-strong : Theme.text-muted;
+                                                    font-size: 13px;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 3: Text {
+                                    text: root.input-profile == 0 ? "Шумо- и эхоподавление, автоусиление и нейросетевое шумоподавление (клавиатура, вентилятор, улица): слышно только голос."
+                                        : root.input-profile == 1 ? "Звук как есть, без обработки: для хорошего микрофона в тихой комнате и музыки."
+                                        : "Обработка звука по вашим переключателям.";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 3 && root.input-profile == 2: ToggleRow {
+                                    text: "Шумоподавление";
+                                    description: "Убирает фоновый шум (вентилятор, клавиатура).";
+                                    enabled: root.dsp-available;
+                                    checked <=> root.ns;
+                                    toggled => { root.dsp-changed(root.ns, root.aec); }
+                                }
+                                if root.settings-section == 3 && root.input-profile == 2: ToggleRow {
+                                    text: "Эхоподавление";
+                                    description: "Чтобы собеседники не слышали себя из ваших колонок.";
+                                    enabled: root.dsp-available;
+                                    checked <=> root.aec;
+                                    toggled => { root.dsp-changed(root.ns, root.aec); }
+                                }
+                                if root.settings-section == 3 && root.input-profile == 2: ToggleRow {
+                                    text: "Автоусиление";
+                                    description: "Выравнивает громкость голоса для собеседников.";
+                                    enabled: root.dsp-available;
+                                    checked <=> root.auto-gain;
+                                    toggled => { root.auto-gain-changed(root.auto-gain); }
+                                }
+                                if root.settings-section == 3 && !root.dsp-available: Text {
+                                    text: "Обработка звука недоступна в этой сборке.";
+                                    color: Theme.text-faint;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 3: SectionHeader { text: "РЕЖИМ ВВОДА"; }
+                                // Voice activation / always / push-to-talk (FEATURES_PLAN 3.2).
+                                if root.settings-section == 3: InputModeChoice {
+                                    voice-activation <=> root.voice-activation;
+                                    mode-changed(i) => {
+                                        if i == 2 {
+                                            if !X3.ptt { X3.ptt-changed(true); }
+                                        } else {
+                                            if X3.ptt { X3.ptt-changed(false); }
+                                            root.voice-activation = i == 0;
+                                            root.vad-changed(root.voice-activation, root.vad-threshold);
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 3 && root.voice-activation && !X3.ptt: Text {
+                                    text: "Порог активации — двигайте по живой шкале · " + round(root.vad-threshold) + " дБ";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                }
+                                if root.settings-section == 3 && root.voice-activation && !X3.ptt: Rectangle {
+                                    height: 22px;
+                                    LevelMeter {
+                                        y: 7px;
+                                        width: parent.width;
+                                        level: root.mic-level;
+                                        speaking: root.self-speaking;
+                                        show-threshold: true;
+                                        threshold: root.vad-threshold;
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: ew-resize;
+                                        moved => {
+                                            if self.pressed {
+                                                root.vad-threshold = clamp(self.mouse-x / self.width * 60 - 60, -60, 0);
+                                                root.vad-changed(true, root.vad-threshold);
+                                            }
+                                        }
+                                        clicked => {
+                                            root.vad-threshold = clamp(self.mouse-x / self.width * 60 - 60, -60, 0);
+                                            root.vad-changed(true, root.vad-threshold);
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 3: HorizontalLayout {
+                                    alignment: start;
+                                    padding-top: 6px;
+                                    spacing: 10px;
+                                    // Through the server and back (FEATURES_PLAN 3.7).
+                                    if root.signed-in: AppButton {
+                                        text: "Тест связи";
+                                        enabled: X3.can-echo && !root.has-participation;
+                                        clicked => {
+                                            X3.echo-open = true;
+                                            X3.echo-start();
+                                        }
+                                    }
+                                    AppButton {
+                                        text: "Сбросить настройки голоса";
+                                        kind: ButtonKind.ghost;
+                                        clicked => { root.reset-voice(); }
+                                    }
+                                }
+                                if root.settings-section == 3 && root.signed-in && X3.can-echo && root.has-participation: Text {
+                                    text: "Тест связи доступен вне звонка.";
+                                    color: Theme.text-faint;
+                                    font-size: 12px;
+                                }
+                                // Webcam (FEATURES_PLAN 3.5): choice and a live preview.
+                                if root.settings-section == 3: SectionHeader { text: "КАМЕРА"; }
+                                if root.settings-section == 3 && X3.cameras.length == 0: Text {
+                                    text: "Камера не найдена. Подключите её — список обновится сам.";
+                                    color: Theme.text-muted;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 3 && X3.cameras.length > 0: HorizontalLayout {
+                                    spacing: 10px;
+                                    ComboBox {
+                                        horizontal-stretch: 1;
+                                        model: X3.cameras;
+                                        current-index <=> X3.camera-index;
+                                        selected => { X3.camera-selected(X3.camera-index); }
+                                    }
+                                    AppButton {
+                                        text: X3.camera-preview ? "Остановить" : "Проверить камеру";
+                                        icon: Icons.camera;
+                                        enabled: !X3.camera-on;
+                                        clicked => { X3.camera-preview-changed(!X3.camera-preview); }
+                                    }
+                                }
+                                if root.settings-section == 3 && (X3.camera-preview || X3.camera-on): HorizontalLayout {
+                                    alignment: start;
+                                    Rectangle {
+                                        width: 320px;
+                                        height: 180px;
+                                        border-radius: 10px;
+                                        background: #0b0c0e;
+                                        clip: true;
+                                        if X3.has-camera-self: Image {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            source: X3.camera-self;
+                                            image-fit: cover;
+                                            accessible-role: image;
+                                            accessible-label: "предпросмотр камеры";
+                                        }
+                                        if !X3.has-camera-self: Text {
+                                            text: "Включаю камеру…";
+                                            color: #9b9ea8;
+                                        }
+                                    }
+                                }
+                                if root.settings-section == 3 && X3.camera-note != "": Text {
+                                    text: X3.camera-note;
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 3 && !X3.can-camera && root.signed-in: Text {
+                                    text: "Сервер пока не передаёт видео с камеры — нужно обновление сервера.";
+                                    color: Theme.text-faint;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 9: HotkeysSection { }
+                                if root.settings-section == 4: SectionHeader { text: "УВЕДОМЛЕНИЯ"; }
+                                if root.settings-section == 4: ToggleRow {
                                     text: "Уведомления о сообщениях";
                                     description: "Всплывающее уведомление Windows, когда окно свёрнуто или неактивно.";
                                     checked <=> root.notifications-enabled;
                                     toggled => { root.alerts-changed(root.notifications-enabled, root.sounds-enabled, root.sound-volume); }
                                 }
-                                if root.settings-section == 0: ToggleRow {
+                                if root.settings-section == 4: ToggleRow {
                                     text: "Звуки";
                                     description: "Новое сообщение, входящий звонок, вход и выход из звонка.";
                                     checked <=> root.sounds-enabled;
                                     toggled => { root.alerts-changed(root.notifications-enabled, root.sounds-enabled, root.sound-volume); }
                                 }
-                                if root.settings-section == 0: VerticalLayout {
+                                if root.settings-section == 4: VerticalLayout {
                                     padding-left: 10px;
                                     padding-right: 10px;
                                     spacing: 8px;
@@ -2265,38 +3223,129 @@ export component MainWindow inherits Window {
                                             vertical-alignment: center;
                                         }
                                     }
-                                    HorizontalLayout {
-                                        alignment: start;
-                                        AppButton {
-                                            text: "Проверить звук";
-                                            icon: Icons.volume;
-                                            enabled: root.sounds-enabled;
-                                            clicked => { root.test-sound(); }
+                                }
+                                // "Не беспокоить" by schedule (FEATURES_PLAN 6.3).
+                                if root.settings-section == 4: SectionHeader { text: "НЕ БЕСПОКОИТЬ ПО РАСПИСАНИЮ"; }
+                                if root.settings-section == 4: ToggleRow {
+                                    text: "Тихие часы";
+                                    description: "В эти часы уведомления и звуки выключены (звонок всё равно покажется в окне).";
+                                    checked: X2.quiet-hours;
+                                    toggled(on) => { X2.quiet-changed(on, X2.quiet-from, X2.quiet-to); }
+                                }
+                                if root.settings-section == 4: HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text { text: "с"; color: Theme.text-muted; vertical-alignment: center; }
+                                    quiet-from := Field {
+                                        width: 90px;
+                                        field-height: 34px;
+                                        text <=> X2.quiet-from;
+                                        placeholder: "23:00";
+                                        accepted(t) => { X2.quiet-changed(X2.quiet-hours, t, X2.quiet-to); }
+                                    }
+                                    Text { text: "до"; color: Theme.text-muted; vertical-alignment: center; }
+                                    quiet-to := Field {
+                                        width: 90px;
+                                        field-height: 34px;
+                                        text <=> X2.quiet-to;
+                                        placeholder: "08:00";
+                                        accepted(t) => { X2.quiet-changed(X2.quiet-hours, X2.quiet-from, t); }
+                                    }
+                                    AppButton {
+                                        text: "Сохранить";
+                                        small: true;
+                                        clicked => { X2.quiet-changed(X2.quiet-hours, X2.quiet-from, X2.quiet-to); }
+                                    }
+                                }
+                                if root.settings-section == 4: SectionHeader { text: "ЗВУКИ ИНТЕРФЕЙСА"; }
+                                if root.settings-section == 4: VerticalLayout {
+                                    spacing: 2px;
+                                    for c in root.cues: Rectangle {
+                                        height: 44px;
+                                        border-radius: 8px;
+                                        background: Theme.bg-elevated;
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 10px;
+                                            spacing: 10px;
+                                            Text {
+                                                text: c.title;
+                                                color: c.enabled && root.sounds-enabled ? Theme.text-normal : Theme.text-faint;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                                horizontal-stretch: 1;
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                AppButton {
+                                                    text: "Послушать";
+                                                    icon: Icons.volume;
+                                                    kind: ButtonKind.ghost;
+                                                    small: true;
+                                                    enabled: root.sound-volume > 0;
+                                                    clicked => { root.cue-preview(c.key); }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Toggle {
+                                                    label: c.title;
+                                                    checked: c.enabled;
+                                                    enabled: root.sounds-enabled;
+                                                    toggled(on) => { root.cue-toggled(c.key, on); }
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                                // Voice.
-                                if root.settings-section == 1: VoiceSettings {
-                                    mic-level: root.mic-level;
-                                    self-speaking: root.self-speaking;
-                                    dsp-available: root.dsp-available;
-                                    voice-activation <=> root.voice-activation;
-                                    vad-threshold <=> root.vad-threshold;
-                                    ns <=> root.ns;
-                                    aec <=> root.aec;
-                                    inputs: root.inputs;
-                                    outputs: root.outputs;
-                                    input-index <=> root.input-index;
-                                    output-index <=> root.output-index;
-                                    remote-volume <=> root.remote-volume;
-                                    dsp-changed(n, a) => { root.dsp-changed(n, a); }
-                                    input-selected(i) => { root.input-selected(i); }
-                                    output-selected(i) => { root.output-selected(i); }
-                                    remote-volume-changed(v) => { root.remote-volume-changed(v); }
-                                    vad-changed(on, t) => { root.vad-changed(on, t); }
+                                if root.settings-section == 5: SectionHeader { text: "ТЕМА"; }
+                                if root.settings-section == 5: HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: start;
+                                    ThemeCard {
+                                        text: "Тёмная";
+                                        dark-look: true;
+                                        selected: Theme.dark;
+                                        clicked => {
+                                            root.apply-theme(true);
+                                            root.theme-changed(true);
+                                        }
+                                    }
+                                    ThemeCard {
+                                        text: "Светлая";
+                                        dark-look: false;
+                                        selected: !Theme.dark;
+                                        clicked => {
+                                            root.apply-theme(false);
+                                            root.theme-changed(false);
+                                        }
+                                    }
                                 }
-                                // General application behavior.
-                                if root.settings-section == 0: ToggleRow {
+                                if root.settings-section == 5: Rectangle { height: 8px; }
+                                if root.settings-section == 5: SectionHeader { text: "МАСШТАБ ИНТЕРФЕЙСА"; }
+                                if root.settings-section == 5: HorizontalLayout {
+                                    alignment: start;
+                                    ComboBox {
+                                        width: 160px;
+                                        model: ["100 %", "125 %", "150 %", "175 %", "200 %"];
+                                        current-index <=> root.ui-scale-index;
+                                        selected => { root.ui-scale-changed(self.current-index); }
+                                    }
+                                }
+                                if root.settings-section == 5: Text {
+                                    text: "Меняется сразу, без перезапуска; поверх масштаба Windows.";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 5: SectionHeader { text: "ЛЕНТА СООБЩЕНИЙ"; }
+                                if root.settings-section == 5: ToggleRow {
+                                    text: "Пузыри";
+                                    description: "Свои сообщения справа, чужие слева (как в Telegram). Выключите для компактного списка.";
+                                    checked <=> root.feed-bubbles;
+                                    toggled(on) => { root.feed-bubbles-changed(on); }
+                                }
+                                if root.settings-section == 6: ToggleRow {
                                     text: "Сворачивать в трей при закрытии окна";
                                     description: root.tray-available
                                         ? "Звонок и переписка продолжают работать в фоне; «Выйти» в меню значка завершает приложение."
@@ -2305,9 +3354,16 @@ export component MainWindow inherits Window {
                                     checked <=> root.close-to-tray;
                                     toggled(on) => { root.close-to-tray-changed(on); }
                                 }
-                                if root.settings-section == 0: Rectangle { height: 6px; }
-                                if root.settings-section == 0: SectionHeader { text: "ОБНОВЛЕНИЯ"; }
-                                if root.settings-section == 0: Rectangle {
+                                // FEATURES_PLAN 6.2.
+                                if root.settings-section == 6: ToggleRow {
+                                    text: "Запускать вместе с Windows";
+                                    description: "Приложение стартует свёрнутым в трей и сразу получает сообщения и звонки.";
+                                    checked: X2.autostart;
+                                    toggled(on) => { X2.autostart-changed(on); }
+                                }
+                                if root.settings-section == 6: Rectangle { height: 6px; }
+                                if root.settings-section == 6: SectionHeader { text: "ОБНОВЛЕНИЯ"; }
+                                if root.settings-section == 6: Rectangle {
                                     border-radius: 10px;
                                     background: root.update-available ? Theme.accent-soft : Theme.hover;
                                     HorizontalLayout {
@@ -2338,19 +3394,10 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                if root.settings-section == 2: Rectangle { height: 6px; }
-                                if root.settings-section == 2: SectionHeader { text: "ВЫХОД"; }
-                                if root.settings-section == 2: HorizontalLayout {
-                                    spacing: 8px;
+                                if root.settings-section == 6: Rectangle { height: 6px; }
+                                if root.settings-section == 6: SectionHeader { text: "ВЫХОД"; }
+                                if root.settings-section == 6: HorizontalLayout {
                                     alignment: start;
-                                    if root.signed-in: AppButton {
-                                        text: "Выйти из аккаунта";
-                                        icon: Icons.logout;
-                                        clicked => {
-                                            root.app-settings-open = false;
-                                            root.logout();
-                                        }
-                                    }
                                     AppButton {
                                         text: "Выйти из приложения";
                                         icon: Icons.power;
@@ -2358,24 +3405,107 @@ export component MainWindow inherits Window {
                                         clicked => { root.quit-app(); }
                                     }
                                 }
-                                if root.settings-section == 2: SectionHeader { text: "О ПРИЛОЖЕНИИ"; }
-                                if root.settings-section == 2: AboutSlint {
-                                    height: 150px;
+                                // About: versions, what the server can do, the toolkit.
+                                if root.settings-section == 7: SectionHeader { text: "ВЕРСИЯ"; }
+                                if root.settings-section == 7: Text {
+                                    text: root.build-info;
+                                    color: Theme.text-normal;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 7 && root.signed-in: SectionHeader { text: "СЕРВЕР"; }
+                                if root.settings-section == 7 && root.signed-in: Text {
+                                    text: root.server-about;
+                                    color: Theme.text-normal;
+                                    wrap: word-wrap;
+                                }
+                                if root.settings-section == 7: SectionHeader { text: "СДЕЛАНО НА"; }
+                                if root.settings-section == 7: AboutSlint {
+                                    height: 120px;
+                                }
                                 }
                             }
                         }
+                        Rectangle { horizontal-stretch: 0; }
                     }
                 }
             }
         }
     }
 
-    // Incoming call (signed in): over everything but the tooltip.
-    if root.incoming-title != "": IncomingCall {
-        caller: root.incoming-title;
-        accept => { root.accept-call(); }
-        decline => { root.decline-call(); }
+    // The incoming call is its own always-on-top window (incoming.slint).
+    if root.new-group-dialog: NewGroupDialog {
+        friends: root.friend-picks;
+        default-title: root.new-group-title;
+        toggle(i) => { root.new-group-toggle(i); }
+        add-username(u) => { root.new-group-add(u); }
+        create(t) => { root.new-group-create(t); }
+        cancel => { root.new-group-dialog = false; }
     }
+    if root.attachment-open: AttachmentPreview {
+        name: root.attachment-name;
+        size: root.attachment-size;
+        is-image: root.attachment-is-image;
+        picture: root.attachment-picture;
+        title: root.chat-title;
+        caption <=> root.attachment-caption;
+        send(c) => { root.attachment-send(c); }
+        cancel => { root.attachment-cancel(); }
+    }
+
+    // 2.x overlays (FEATURES_PLAN 2.5, 3.4, 3.7, 4.3, 5.1, 5.5).
+    if X3.picker-open: SharePicker { }
+    if X3.echo-open: EchoDialog { }
+    if X2.forward-open: ForwardDialog { }
+    if X2.crop-open: CropDialog { }
+    if X2.card-open: ProfileCard {
+        area-width: root.width;
+        area-height: root.height;
+    }
+    // A dangerous action from the chat list, confirmed first.
+    if X2.confirm-kind != "": Rectangle {
+        background: Theme.backdrop;
+        TouchArea { clicked => { X2.confirm-kind = ""; } }
+        Rectangle {
+            width: min(400px, root.width - 40px);
+            height: confirm-box.preferred-height;
+            border-radius: 12px;
+            background: Theme.bg-elevated;
+            border-width: 1px;
+            border-color: Theme.border;
+            TouchArea {}
+            confirm-box := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: X2.confirm-kind == "leave" ? "Покинуть «" + X2.confirm-title + "»?"
+                        : X2.confirm-kind == "delete" ? "Удалить чат с " + X2.confirm-title + "?"
+                        : "Очистить историю «" + X2.confirm-title + "»?";
+                    color: Theme.text-strong;
+                    font-size: 17px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: X2.confirm-kind == "leave"
+                        ? "Вы больше не будете получать сообщения группы. Вернуть вас сможет любой участник."
+                        : "Сообщения исчезнут только у вас, на всех ваших устройствах. У остальных всё останется.";
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    AppButton { text: "Отмена"; kind: ButtonKind.ghost; clicked => { X2.confirm-kind = ""; } }
+                    AppButton {
+                        text: X2.confirm-kind == "leave" ? "Покинуть" : X2.confirm-kind == "delete" ? "Удалить" : "Очистить";
+                        kind: ButtonKind.danger;
+                        clicked => { X2.confirm-yes(); }
+                    }
+                }
+            }
+        }
+    }
+    if X2.viewer-open: PhotoViewer { }
 
     TooltipLayer {
         area-width: root.width;

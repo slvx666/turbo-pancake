@@ -1,0 +1,161 @@
+// Incoming call card (FEATURES_PLAN 2.5, mockup "Входящий звонок"): its own small window in
+// the bottom-right corner of the screen with the main window, above every window, and it
+// never takes the focus (Win32 no-activate style set in Rust).
+
+import { Theme, Icons, Icon, AppButton, ButtonKind, Avatar, TooltipLayer } from "theme.slint";
+
+export component IncomingWindow inherits Window {
+    title: "turbo-pancake — входящий звонок";
+    icon: @image-url("../../../assets/icon/turbo-pancake-64.png");
+    no-frame: true;
+    always-on-top: true;
+    width: 340px;
+    height: 160px;
+    background: Theme.bg-elevated;
+    // "Борис звонит"; the group's name in a group call ("" in a direct one).
+    in property <string> caller;
+    in property <string> place;
+    in property <string> initials;
+    in property <int> avatar;
+    in property <bool> group;
+    // Already in another call: "Завершить текущий и принять".
+    in property <bool> in-call;
+    in property <[string]> quick-replies: ["Перезвоню через 5 минут", "Не могу говорить, напишу позже"];
+    callback accept(bool);
+    callback decline();
+    callback reply(string);
+    property <int> seconds;
+    property <bool> replying;
+    property <bool> pulse;
+    public function apply-theme(dark: bool) {
+        Theme.dark = dark;
+    }
+    public function reset() {
+        root.seconds = 0;
+        root.replying = false;
+    }
+    Timer {
+        interval: 1s;
+        running: true;
+        triggered => {
+            root.seconds += 1;
+            root.pulse = !root.pulse;
+        }
+    }
+    accessible-role: groupbox;
+    accessible-label: root.caller + " звонит";
+    Rectangle {
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        border-radius: 0px;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 12px;
+            HorizontalLayout {
+                spacing: 12px;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 54px;
+                    height: 54px;
+                    border-radius: 27px;
+                    border-width: 3px;
+                    border-color: root.pulse ? Theme.success : Theme.success.transparentize(0.5);
+                    animate border-color { duration: 900ms; }
+                    Avatar {
+                        size: 44px;
+                        initials: root.initials;
+                        color-index: root.avatar;
+                        group: false;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: root.caller + " звонит";
+                        color: Theme.text-strong;
+                        font-size: 15px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: (root.place != "" ? "в «" + root.place + "» · " : "")
+                            + floor(root.seconds / 60) + ":" + (mod(root.seconds, 60) < 10 ? "0" : "") + mod(root.seconds, 60);
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+                }
+                if root.replying: Text {
+                    text: "← Назад";
+                    color: back-touch.has-hover ? Theme.text-strong : Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    back-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.replying = false; }
+                    }
+                }
+            }
+            if !root.replying: HorizontalLayout {
+                spacing: 8px;
+                AppButton {
+                    text: root.in-call ? "Завершить и принять" : "Принять";
+                    kind: ButtonKind.success;
+                    small: true;
+                    horizontal-stretch: 1;
+                    clicked => { root.accept(true); }
+                }
+                AppButton {
+                    text: "Без микрофона";
+                    kind: ButtonKind.secondary;
+                    small: true;
+                    horizontal-stretch: 1;
+                    clicked => { root.accept(false); }
+                }
+                AppButton {
+                    text: "Отклонить";
+                    kind: ButtonKind.danger;
+                    small: true;
+                    clicked => { root.decline(); }
+                }
+            }
+            if !root.replying: HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+                Text {
+                text: "Ответить сообщением";
+                color: reply-touch.has-hover ? Theme.text-strong : Theme.text-muted;
+                font-size: 12px;
+                accessible-role: button;
+                accessible-label: "Ответить сообщением";
+                accessible-action-default => { root.replying = true; }
+                reply-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.replying = true; }
+                }
+                }
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    icon: Icons.chevron-down;
+                    size: 11px;
+                    tint: Theme.text-muted;
+                }
+            }
+            // Quick replies: one click declines and sends the text.
+            if root.replying: VerticalLayout {
+                spacing: 6px;
+                for r in root.quick-replies: AppButton {
+                    text: r;
+                    kind: ButtonKind.secondary;
+                    small: true;
+                    clicked => { root.reply(r); }
+                }
+            }
+        }
+    }
+    TooltipLayer {
+        area-width: root.width;
+        area-height: root.height;
+    }
+}

@@ -95,6 +95,9 @@ struct Args {
         default_value_t = 4096
     )]
     max_tcp_connections: usize,
+    /// Do not fetch link previews for clients (2.x phase 4; on by default).
+    #[arg(long, env = "TURBO_PANCAKE_NO_LINK_PREVIEWS")]
+    no_link_previews: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -298,6 +301,7 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(turbo_pancake_app_server::hashing::default_concurrency),
         hash_queue: args.hash_queue,
         max_tcp_connections: args.max_tcp_connections,
+        link_previews: !args.no_link_previews,
         ..Default::default()
     };
     turbo_pancake_app_server::serve(listener, config, shutdown_signal()).await?;

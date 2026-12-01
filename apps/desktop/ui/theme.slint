@@ -78,6 +78,25 @@ export global Theme {
     public pure function avatar(i: int) -> color {
         return dark ? #3b4047 : #d9dde1;
     }
+
+    // Bubble feed (FEATURES_PLAN 2.3): own messages in a muted accent, others neutral.
+    out property <color> bubble-mine: dark ? #3d2a14 : #fbe3c8;
+    out property <color> bubble-mine-hover: dark ? #46311a : #f8d9b6;
+    out property <color> bubble-other: dark ? #1e2125 : #ffffff;
+    out property <color> bubble-other-hover: dark ? #24282d : #f7f7f5;
+    out property <color> bubble-meta-mine: dark ? #c9a47c : #8d5a2b;
+    out property <color> service-pill: dark ? #ffffff12 : #0000000d;
+    // Author names in groups: eight calm colours readable on both bubble colours.
+    public pure function name-color(i: int) -> color {
+        if (mod(i, 8) == 0) { return dark ? #e0915a : #b3561b; }
+        if (mod(i, 8) == 1) { return dark ? #6fb3e0 : #22709f; }
+        if (mod(i, 8) == 2) { return dark ? #8bc77a : #3c7d2c; }
+        if (mod(i, 8) == 3) { return dark ? #c79ae6 : #7a45a3; }
+        if (mod(i, 8) == 4) { return dark ? #e6c35c : #8a6a0c; }
+        if (mod(i, 8) == 5) { return dark ? #e38a9e : #a83954; }
+        if (mod(i, 8) == 6) { return dark ? #5cc7bd : #1d7a72; }
+        return dark ? #a3aee6 : #4552a3;
+    }
 }
 
 // Hand-written 24×24 icon paths (stroked unless an icon is drawn filled).
@@ -90,6 +109,8 @@ export global Icons {
     out property <string> phone-down: "M2.6 13.6c5.2-4.8 13.6-4.8 18.8 0a1.2 1.2 0 0 1 .1 1.6l-1.5 2a1 1 0 0 1-1.2.3l-3.1-1.2a1 1 0 0 1-.6-1l.1-2a10.5 10.5 0 0 0-6.4 0l.1 2a1 1 0 0 1-.6 1l-3.1 1.2a1 1 0 0 1-1.2-.3l-1.5-2a1.2 1.2 0 0 1 .1-1.6z";
     out property <string> users: "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z M2.5 20a6.5 6.5 0 0 1 13 0 M15.5 4.3a3.5 3.5 0 0 1 0 6.4 M18 14.2a6.5 6.5 0 0 1 3.5 5.8";
     out property <string> user-plus: "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z M2.5 20a6.5 6.5 0 0 1 13 0 M19 8v6 M16 11h6";
+    out property <string> user: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M4 21a8 8 0 0 1 16 0";
+    out property <string> chat-bubble: "M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9l-5 4V6a1 1 0 0 1 1-1z";
     out property <string> ban: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M5.6 5.6l12.8 12.8";
     out property <string> gear: "M19 9.7L19.2 10.5L21.9 10.4L21.9 13.6L19.2 13.5L19 14.3L18.6 15.3L18.2 16L20.1 17.9L17.9 20.1L16 18.2L15.3 18.6L14.3 19L13.5 19.2L13.6 21.9L10.4 21.9L10.5 19.2L9.7 19L8.7 18.6L8 18.2L6.1 20.1L3.9 17.9L5.8 16L5.4 15.3L5 14.3L4.8 13.5L2.1 13.6L2.1 10.4L4.8 10.5L5 9.7L5.4 8.7L5.8 8L3.9 6.1L6.1 3.9L8 5.8L8.7 5.4L9.7 5L10.5 4.8L10.4 2.1L13.6 2.1L13.5 4.8L14.3 5L15.3 5.4L16 5.8L17.9 3.9L20.1 6.1L18.2 8L18.6 8.7Z M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0z";
     out property <string> sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M12 2.5v2 M12 19.5v2 M2.5 12h2 M19.5 12h2 M5.3 5.3l1.4 1.4 M17.3 17.3l1.4 1.4 M5.3 18.7l1.4-1.4 M17.3 6.7l1.4-1.4";
@@ -122,6 +143,8 @@ export global Icons {
     out property <string> popout: "M14 4h6v6 M20 4l-8.5 8.5 M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10";
     out property <string> eye-off: "M3.5 3.5l17 17 M10.4 5.6A9.6 9.6 0 0 1 12 5.5c5.5 0 9 6.5 9 6.5a16 16 0 0 1-2.7 3.4 M6.4 7.4C4.1 9 3 12 3 12s3.5 6.5 9 6.5a8.6 8.6 0 0 0 4.3-1.1 M9.9 9.9a3 3 0 0 0 4.2 4.2";
     out property <string> bell: "M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 1.5h-15z M10 20.5a2 2 0 0 0 4 0";
+    out property <string> bell-off: "M6 16.5V11a6 6 0 0 1 9.4-4.9 M18 11v5.5l1.5 1.5h-15 M10 20.5a2 2 0 0 0 4 0 M3.5 3.5l17 17";
+    out property <string> pin: "M9 4h6l-1 6 3 3H7l3-3z M12 13v7";
     out property <string> palette: "M12 3a9 9 0 1 0 0 18c1.4 0 2-.9 2-1.9 0-1.4-1.2-1.8-1.2-3 0-1 .8-1.6 1.9-1.6H17a4 4 0 0 0 4-4C21 6.4 17 3 12 3z M7.5 11.5v.1 M10 7.5v.1 M14.5 7.5v.1";
     out property <string> app: "M4.5 4.5h6v6h-6z M13.5 4.5h6v6h-6z M4.5 13.5h6v6h-6z M13.5 13.5h6v6h-6z";
     out property <string> hash: "M9.5 4L8 20 M16 4l-1.5 16 M4.5 9h16 M3.5 15h16";
@@ -134,6 +157,31 @@ export global Icons {
     out property <string> power: "M12 3.5v8 M7 6.5a7.5 7.5 0 1 0 10 0";
     out property <string> paperclip: "M8 12.5l7.8-7.8a4 4 0 0 1 5.7 5.7l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2 M8 16.5l8.5-8.5a2 2 0 0 1 2.8 2.8l-8.5 8.5a2 2 0 0 1-2.8-2.8l7.8-7.8";
     out property <string> speaker: "M4 9.5h3.5L12 5.5v13l-4.5-4H4z M15.5 9a4 4 0 0 1 0 6";
+    out property <string> clock: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z M12 7.5V12l3 2";
+    out property <string> link: "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1 M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1";
+    out property <string> copy: "M8.5 8.5h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z M15.5 8.5V5.5a1 1 0 0 0-1-1h-9a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h3";
+    out property <string> smile: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M8.5 14a4.5 4.5 0 0 0 7 0 M9 9.5v.5 M15 9.5v.5";
+    out property <string> more: "M5.5 12v.1 M12 12v.1 M18.5 12v.1";
+    out property <string> headphones: "M4 15v-3a8 8 0 0 1 16 0v3 M4 15h3v5H5a1 1 0 0 1-1-1z M20 15h-3v5h2a1 1 0 0 0 1-1z";
+    out property <string> headphones-off: "M4 15v-3a8 8 0 0 1 16 0v3 M4 15h3v5H5a1 1 0 0 1-1-1z M20 15h-3v5h2a1 1 0 0 0 1-1z M3.5 3.5l17 17";
+    out property <string> leave: "M14.5 4H18a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3.5 M9.5 16.5L5 12l4.5-4.5 M5 12h11";
+    // 2.x interface.
+    // Filled triangle / bars.
+    out property <string> play: "M8 5.2v13.6l11-6.8z";
+    out property <string> pause: "M7 5h3.5v14H7z M13.5 5H17v14h-3.5z";
+    out property <string> forward: "M14.5 7l5 5-5 5 M19.5 12h-9a6 6 0 0 0-6 6v1";
+    out property <string> bookmark: "M7 3.5h10a1 1 0 0 1 1 1V21l-6-4-6 4V4.5a1 1 0 0 1 1-1z";
+    out property <string> image: "M4.5 5h15a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z M3.5 16l5-5 4 4 3-3 5 5 M15.5 9v.1";
+    out property <string> file: "M7 3.5h7l4.5 4.5v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z M13.5 3.5V8.5h5";
+    out property <string> minus: "M5 12h14";
+    out property <string> circle: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z";
+    out property <string> export: "M12 15V4 M7.5 8.5L12 4l4.5 4.5 M5 13v6a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-6";
+    out property <string> zoom-in: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z M15.5 15.5L20 20 M10.5 7.5v6 M7.5 10.5h6";
+    // 2.x phase 3.5: webcam and picture-in-picture.
+    out property <string> camera: "M3.5 7h11a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1z M15.5 10.5l5-3v9l-5-3";
+    out property <string> camera-off: "M3.5 7h11a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1z M15.5 10.5l5-3v9l-5-3 M3 4l17 17";
+    out property <string> pip: "M3.5 5h17a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-17a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z M12.5 12h6v4.5h-6z";
+    out property <string> zoom-out: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z M15.5 15.5L20 20 M7.5 10.5h6";
 }
 
 // One icon drawn from a path above.
@@ -653,14 +701,17 @@ export component Avatar inherits Rectangle {
     in property <int> color-index;
     in property <bool> group;
     in property <length> size: 32px;
-    // 0 none, 1 online, 2 offline.
+    // 0 none, 1 online, 2 offline, 3 do not disturb.
     in property <int> presence;
     // The surface behind the avatar (the cut-out ring takes its colour).
     in property <color> ring-color: Theme.bg-sidebar;
+    // 2.x phase 5: the user's or group's picture, already cut round in Rust.
+    in property <image> picture;
+    in property <bool> has-picture;
     width: root.size;
     height: root.size;
     accessible-role: none;
-    Rectangle {
+    if !root.has-picture: Rectangle {
         border-radius: root.group ? root.size * 0.3 : root.size / 2;
         background: Theme.avatar(root.color-index);
         if !root.group || root.size < 28px: Text {
@@ -678,6 +729,13 @@ export component Avatar inherits Rectangle {
             stroke: max(1.5px, root.size * 0.06);
         }
     }
+    if root.has-picture: Image {
+        width: root.size;
+        height: root.size;
+        source: root.picture;
+        image-fit: fill;
+        accessible-role: none;
+    }
     if root.presence > 0: Rectangle {
         property <length> d: max(10px, root.size * 0.36);
         x: root.width - self.d + 2px;
@@ -687,14 +745,20 @@ export component Avatar inherits Rectangle {
         border-radius: self.d / 2;
         background: root.ring-color;
         accessible-role: text;
-        accessible-label: root.presence == 1 ? "в сети" : "не в сети";
+        accessible-label: root.presence == 1 ? "в сети" : root.presence == 3 ? "не беспокоить" : "не в сети";
         Rectangle {
             width: parent.d - 5px;
             height: parent.d - 5px;
             border-radius: self.width / 2;
-            background: root.presence == 1 ? Theme.success : root.ring-color;
-            border-width: root.presence == 1 ? 0px : max(2px, self.width * 0.28);
+            background: root.presence == 1 ? Theme.success : root.presence == 3 ? Theme.danger : root.ring-color;
+            border-width: root.presence == 1 || root.presence == 3 ? 0px : max(2px, self.width * 0.28);
             border-color: Theme.offline;
+            if root.presence == 3: Rectangle {
+                width: parent.width * 0.55;
+                height: max(1.5px, parent.height * 0.18);
+                border-radius: self.height / 2;
+                background: root.ring-color;
+            }
         }
     }
 }

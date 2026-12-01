@@ -32,6 +32,12 @@ pub struct Limits {
     pub create_conversation_per_user: Rate,
     /// Sends, edits and deletes.
     pub message_writes_per_user: Rate,
+    /// Searches (2.x phase 4).
+    pub search_per_user: Rate,
+    /// Link previews the server has to fetch (cached ones are free).
+    pub link_previews_per_user: Rate,
+    /// Avatar uploads (each is decoded and resized).
+    pub avatars_per_user: Rate,
 }
 
 impl Default for Limits {
@@ -42,6 +48,9 @@ impl Default for Limits {
             lookup_per_user: Rate::new(30, 30),
             create_conversation_per_user: Rate::new(20, 20),
             message_writes_per_user: Rate::new(30, 120),
+            search_per_user: Rate::new(20, 60),
+            link_previews_per_user: Rate::new(10, 30),
+            avatars_per_user: Rate::new(5, 10),
         }
     }
 }
@@ -56,6 +65,9 @@ impl Limits {
             lookup_per_user: r,
             create_conversation_per_user: r,
             message_writes_per_user: r,
+            search_per_user: r,
+            link_previews_per_user: r,
+            avatars_per_user: r,
         }
     }
 }
@@ -67,6 +79,9 @@ pub struct Limiters {
     pub lookup: Limiter<Uuid>,
     pub create_conversation: Limiter<Uuid>,
     pub message_writes: Limiter<Uuid>,
+    pub search: Limiter<Uuid>,
+    pub link_previews: Limiter<Uuid>,
+    pub avatars: Limiter<Uuid>,
 }
 
 impl Limiters {
@@ -77,6 +92,9 @@ impl Limiters {
             lookup: Limiter::new(l.lookup_per_user),
             create_conversation: Limiter::new(l.create_conversation_per_user),
             message_writes: Limiter::new(l.message_writes_per_user),
+            search: Limiter::new(l.search_per_user),
+            link_previews: Limiter::new(l.link_previews_per_user),
+            avatars: Limiter::new(l.avatars_per_user),
         }
     }
 }

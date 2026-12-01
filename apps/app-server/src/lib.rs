@@ -18,7 +18,11 @@ pub mod hashing;
 pub mod http;
 pub mod integrity;
 pub mod limits;
+pub mod messaging;
+pub mod previews;
+pub mod profile;
 pub mod ratelimit;
+pub mod search;
 pub mod signaling;
 pub mod tls;
 pub mod update;
@@ -100,6 +104,11 @@ pub struct Config {
     /// At start, how long to keep retrying an unreachable database (after a reboot the
     /// server may start before PostgreSQL accepts connections).
     pub database_startup_wait: Duration,
+    /// The server fetches link previews for its clients (2.x phase 4); the administrator
+    /// may switch it off (`--no-link-previews`).
+    pub link_previews: bool,
+    /// Tests only: previews may be fetched from loopback / private addresses.
+    pub link_preview_private: bool,
 }
 
 impl Default for Config {
@@ -132,6 +141,8 @@ impl Default for Config {
             shutdown_grace: Duration::from_secs(10),
             header_read_timeout: Duration::from_secs(10),
             database_startup_wait: Duration::from_secs(120),
+            link_previews: true,
+            link_preview_private: false,
         }
     }
 }
@@ -342,6 +353,21 @@ pub static MIGRATOR: std::sync::LazyLock<sqlx::migrate::Migrator> =
                     "attachments",
                     include_str!("../../../migrations/0003_attachments.sql"),
                 ),
+                migration(
+                    4,
+                    "service messages and clear",
+                    include_str!("../../../migrations/0004_service_messages_and_clear.sql"),
+                ),
+                migration(
+                    5,
+                    "messaging search media profile",
+                    include_str!("../../../migrations/0005_messaging_search_media_profile.sql"),
+                ),
+                migration(
+                    6,
+                    "voice channels and call log",
+                    include_str!("../../../migrations/0006_voice_channels_and_call_log.sql"),
+                ),
             ]),
             ..Migrator::DEFAULT
         }
@@ -363,6 +389,26 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/refresh", post(auth::refresh))
         .route("/v1/auth/logout", post(auth::logout))
         .route("/v1/me", get(auth::me).patch(auth::update_me))
+        // 2.x phase 5: profile and friends.
+        .route(
+            "/v1/me/avatar",
+            put(profile::set_my_avatar).delete(profile::remove_my_avatar),
+        )
+        .route("/v1/me/status", put(profile::set_status))
+        .route("/v1/me/activity", put(profile::set_activity))
+        .route(
+            "/v1/me/privacy",
+            get(profile::privacy).put(profile::set_privacy),
+        )
+        .route("/v1/avatars/{hash}", get(profile::avatar))
+        .route("/v1/friends", get(profile::friends))
+        .route(
+            "/v1/friends/{id}",
+            put(profile::add_friend).delete(profile::remove_friend),
+        )
+        // 2.x phase 4: search and link previews.
+        .route("/v1/search", get(search::search))
+        .route("/v1/link-preview", get(previews::link_preview))
         .route("/v1/me/password", post(auth::change_password))
         .route("/v1/sessions", get(auth::list_sessions))
         .route("/v1/sessions/{id}", delete(auth::revoke_session))
@@ -371,7 +417,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/blocks/{id}", put(chat::block).delete(chat::unblock))
         .route("/v1/conversations", get(chat::list_conversations))
         .route("/v1/conversations/direct", post(chat::create_direct))
+        .route("/v1/conversations/saved", post(messaging::saved))
         .route("/v1/calls", get(calls::list).post(calls::create))
+        .route("/v1/calls/echo", post(calls::echo))
+        .route("/v1/calls/{id}/state", put(calls::voice_state))
         .route("/v1/calls/{id}/join", post(calls::join))
         .route("/v1/calls/{id}/leave", post(calls::leave))
         .route("/v1/calls/{id}/decline", post(calls::decline))
@@ -381,6 +430,26 @@ pub fn router(state: AppState) -> Router {
             axum::routing::patch(groups::rename),
         )
         .route("/v1/conversations/{id}/members", post(groups::add_member))
+        .route("/v1/conversations/{id}/leave", post(groups::leave))
+        .route("/v1/conversations/{id}/clear", post(chat::clear_history))
+        // 2.x phase 2: messaging.
+        .route("/v1/conversations/{id}/settings", put(messaging::settings))
+        .route("/v1/conversations/{id}/typing", post(messaging::typing))
+        .route("/v1/conversations/{id}/hide", post(messaging::hide))
+        .route("/v1/conversations/{id}/pins", get(messaging::pins))
+        .route("/v1/conversations/{id}/media", get(search::media))
+        .route(
+            "/v1/conversations/{id}/avatar",
+            put(profile::set_group_avatar).delete(profile::remove_group_avatar),
+        )
+        .route(
+            "/v1/conversations/{id}/messages/{message_id}/reactions",
+            post(messaging::react),
+        )
+        .route(
+            "/v1/conversations/{id}/messages/{message_id}/pin",
+            post(messaging::pin),
+        )
         .route(
             "/v1/conversations/{id}/members/{user_id}",
             delete(groups::remove_member),
@@ -400,6 +469,10 @@ pub fn router(state: AppState) -> Router {
             put(attachments::upload),
         )
         .route("/v1/attachments/{id}", get(attachments::download))
+        .route(
+            "/v1/attachments/{id}/thumbnail",
+            get(attachments::thumbnail),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.config.request_timeout,
             limits::request_timeout,
@@ -474,12 +547,87 @@ async fn server_stats(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+/// Optional abilities this server offers (`/v1/version` → `features`), so a client can
+/// hide or explain what an older server cannot do. Servers before 2.x send no list.
+pub fn features(state: &AppState) -> Vec<&'static str> {
+    let mut f = Vec::new();
+    if state.db.is_some() {
+        f.extend([
+            "leave_group",
+            "clear_history",
+            "service_messages",
+            "call_history",
+            "member_manage",
+            "stickers",
+            // 2.x phase 2 (migration 0005).
+            "reactions",
+            "typing",
+            "mentions",
+            "pins",
+            "forward",
+            "chat_settings",
+            "hide_messages",
+            "saved_messages",
+            // 2.x phase 4.
+            "search",
+            "media_lists",
+            // 2.x phase 5.
+            "avatars",
+            "statuses",
+            "last_seen",
+            "about",
+            "friends",
+            // 2.x phase 3 (migration 0006).
+            "voice_channels",
+            "voice_state",
+            "call_waiting",
+            "activity",
+        ]);
+        if state.sfu.is_some() {
+            // 2.x phase 3.5: the SFU routes webcams (third and fourth video m-line).
+            f.extend(["echo_test", "camera"]);
+        }
+        if state.attachments.is_some() {
+            f.extend(["attachments", "albums", "thumbnails", "voice_messages"]);
+        }
+        if state.config.link_previews {
+            f.push("link_previews");
+        }
+    }
+    f
+}
+
 async fn version(State(state): State<AppState>) -> impl IntoResponse {
     axum::Json(serde_json::json!({
         "server_version": SERVER_VERSION,
         "protocol_version": turbo_pancake_protocol::PROTOCOL_VERSION,
         "messenger": state.db.is_some(),
+        "features": features(&state),
     }))
+}
+
+/// Hourly housekeeping of 2.x caches: old link previews, avatars nobody uses.
+fn maintenance(state: AppState) {
+    let Some(pool) = state.db.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        let mut stop = state.shutdown.clone();
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    if let Err(e) = previews::prune(&pool).await {
+                        tracing::warn!(error = %e, "link preview cleanup failed");
+                    }
+                    if let Err(e) = profile::prune_avatars(&pool).await {
+                        tracing::warn!(error = %e, "avatar cleanup failed");
+                    }
+                }
+                _ = stop.changed() => break,
+            }
+        }
+    });
 }
 
 /// Serves until `shutdown` resolves; returns after in-flight connections end.
@@ -499,6 +647,14 @@ pub async fn serve(
         store.prepare()?;
     }
     attachments::cleanup(state.clone());
+    maintenance(state.clone());
+    // Calls cut by the last stop get their history lines before anyone can call again.
+    match calls::recover(&state).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(calls = n, "calls ended by the restart recorded"),
+        Err(e) => tracing::warn!(error = %e, "calls cut by the restart not recorded"),
+    }
+    calls::start_log(&state).await;
     let sfu = state.sfu.clone();
     calls::supervise(state.clone());
     let stop_connections = state.shutdown_tx.clone();

@@ -276,6 +276,8 @@ pub struct EngineStatus {
     /// The user is speaking (own indicator): above the voice activation threshold, or
     /// above the speech level without it, within the hangover; never while muted.
     pub speaking: bool,
+    /// The microphone check plays the microphone back locally.
+    pub monitoring: bool,
     /// Voice activation threshold in dBFS, `None` = off.
     pub voice_gate: Option<f32>,
     pub frames_sent: u64,
@@ -377,6 +379,8 @@ enum Command {
     RemovePeer(PeerId),
     SetEncoder(EncoderConfig),
     SetDsp(DspConfig),
+    SetInputGain(f32),
+    SetMonitor(bool),
     Stop,
 }
 
@@ -450,6 +454,8 @@ impl AudioEngine {
                     peer_pcm: Vec::with_capacity(FRAME_SAMPLES),
                     device_pcm: Vec::with_capacity(FRAME_SAMPLES * 4),
                     mic_buf: Vec::with_capacity(4096),
+                    input_gain: 1.0,
+                    monitor: None,
                     config,
                 };
                 worker.run(ready_tx)
@@ -524,6 +530,17 @@ impl AudioEngine {
         self.send(Command::SetDsp(config))
     }
 
+    /// Microphone gain before processing and encoding, 0.0–2.0 (1.0 = as captured).
+    pub fn set_input_gain(&self, gain: f32) -> Result<(), AudioError> {
+        self.send(Command::SetInputGain(gain))
+    }
+
+    /// Microphone check: the processed microphone is also played back locally (mixed
+    /// with the peers), so the user hears what the others would hear.
+    pub fn set_monitor(&self, on: bool) -> Result<(), AudioError> {
+        self.send(Command::SetMonitor(on))
+    }
+
     pub fn status(&self) -> EngineStatus {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -585,7 +602,14 @@ struct Worker {
     peer_pcm: Vec<f32>,
     device_pcm: Vec<f32>,
     mic_buf: Vec<f32>,
+    /// Microphone gain (before processing), 0.0–2.0.
+    input_gain: f32,
+    /// Processed microphone frames waiting to be played back (microphone check).
+    monitor: Option<std::collections::VecDeque<f32>>,
 }
+
+/// Most of the microphone check that may wait for playback (latency bound): 200 ms.
+const MONITOR_MAX_SAMPLES: usize = FRAME_SAMPLES * 10;
 
 impl Worker {
     fn run(mut self, ready: SyncSender<()>) {
@@ -687,6 +711,18 @@ impl Worker {
                 Ok(Command::SetDsp(cfg)) => {
                     self.dsp.set_config(cfg);
                     self.st.dsp = cfg;
+                }
+                Ok(Command::SetInputGain(g)) => {
+                    self.input_gain = if g.is_finite() {
+                        g.clamp(0.0, 2.0)
+                    } else {
+                        1.0
+                    };
+                }
+                Ok(Command::SetMonitor(on)) => {
+                    self.monitor =
+                        on.then(|| std::collections::VecDeque::with_capacity(MONITOR_MAX_SAMPLES));
+                    self.st.monitoring = on;
                 }
                 Ok(Command::SetEncoder(cfg)) => match self.sender.encoder().apply(cfg) {
                     Ok(()) => {
@@ -829,12 +865,27 @@ impl Worker {
             self.mic_buf.extend_from_slice(b);
             chunk.commit_all();
         }
+        if self.input_gain != 1.0 {
+            let g = self.input_gain;
+            for s in &mut self.mic_buf {
+                *s = (*s * g).clamp(-1.0, 1.0);
+            }
+        }
         let outgoing = &self.outgoing;
         let st = &mut self.st;
         let dsp = &mut self.dsp;
+        let monitor = &mut self.monitor;
         self.sender.push_samples_with(
             &self.mic_buf,
-            |f| dsp.process_capture(f),
+            |f| {
+                dsp.process_capture(f)?;
+                if let Some(q) = monitor.as_mut() {
+                    q.extend(f.iter().copied());
+                    let extra = q.len().saturating_sub(MONITOR_MAX_SAMPLES);
+                    q.drain(..extra);
+                }
+                Ok(())
+            },
             |f| {
                 let frame = OutgoingFrame {
                     seq: f.seq,
@@ -897,6 +948,12 @@ impl Worker {
                 for (m, s) in self.mix_side.iter_mut().zip(side) {
                     *m += s;
                 }
+            }
+        }
+        if let Some(q) = self.monitor.as_mut() {
+            let n = q.len().min(self.mix.len());
+            for (m, s) in self.mix.iter_mut().zip(q.drain(..n)) {
+                *m += s;
             }
         }
         if self.limiter.process(&mut self.mix, &mut self.mix_side) {

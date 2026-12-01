@@ -441,6 +441,8 @@ async fn run(
             body: body.clone(),
             reply_to_id: String::new(),
             attachment_id: String::new(),
+            sticker: String::new(),
+            ..Default::default()
         };
         let t0 = Instant::now();
         let _: v1::ChatMessage = http

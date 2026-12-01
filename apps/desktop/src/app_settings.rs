@@ -7,6 +7,93 @@ use std::path::{Path, PathBuf};
 
 pub const UI_SCALE_MIN: u32 = 100;
 pub const UI_SCALE_MAX: u32 = 200;
+/// The conversation column can be dragged between these widths (FEATURES_PLAN 2.1).
+pub const SIDEBAR_MIN: u32 = 240;
+pub const SIDEBAR_MAX: u32 = 360;
+/// Recently used emoji kept for the panel's first row.
+pub const RECENT_EMOJI_MAX: usize = 16;
+
+/// The main window's last place on the screen, physical pixels (FEATURES_PLAN 1.13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowPlace {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+impl WindowPlace {
+    /// A place that can be restored: a sane size whose top-left area lies on one of the
+    /// given screens (x, y, width, height), so a window never reopens off-screen after a
+    /// monitor was unplugged.
+    pub fn usable(&self, screens: &[(i32, i32, u32, u32)]) -> bool {
+        if !(480..=16_384).contains(&self.width) || !(320..=16_384).contains(&self.height) {
+            return false;
+        }
+        // The title bar's left part (100 × 40 px) must be visible somewhere.
+        let (px, py) = (self.x.saturating_add(100), self.y.saturating_add(40));
+        screens.iter().any(|&(x, y, w, h)| {
+            px > x
+                && py > y
+                && i64::from(px) < i64::from(x) + i64::from(w)
+                && i64::from(py) < i64::from(y) + i64::from(h)
+        })
+    }
+}
+
+/// Microphone processing presets (FEATURES_PLAN 2.6 "профиль ввода").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InputProfile {
+    /// Noise and echo removed, automatic gain: speech only.
+    #[default]
+    VoiceIsolation,
+    /// Untouched sound for a good microphone in a quiet room (music, instruments).
+    Studio,
+    /// The user's own switches.
+    Custom,
+}
+
+impl InputProfile {
+    pub fn from_index(i: i32) -> Self {
+        match i {
+            1 => Self::Studio,
+            2 => Self::Custom,
+            _ => Self::VoiceIsolation,
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        match self {
+            Self::VoiceIsolation => 0,
+            Self::Studio => 1,
+            Self::Custom => 2,
+        }
+    }
+
+    /// (noise suppression, echo cancellation, auto gain) of the preset; `None` for the
+    /// custom profile (the user's switches apply). RNNoise: [`InputProfile::isolation`].
+    /// "Изоляция голоса" also runs RNNoise (FEATURES_PLAN 3.9).
+    pub fn isolation(self) -> bool {
+        self == Self::VoiceIsolation
+    }
+
+    pub fn processing(self) -> Option<(bool, bool, bool)> {
+        match self {
+            Self::VoiceIsolation => Some((true, true, true)),
+            Self::Studio => Some((false, false, false)),
+            Self::Custom => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VoiceIsolation => "Изоляция голоса",
+            Self::Studio => "Студия",
+            Self::Custom => "Пользовательский",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppSettings {
@@ -31,6 +118,49 @@ pub struct AppSettings {
     pub vad_threshold: i32,
     pub noise_suppression: bool,
     pub echo_cancellation: bool,
+    /// The feed as bubbles (FEATURES_PLAN 2.3); off — the compact list.
+    pub feed_bubbles: bool,
+    /// Width of the conversation column, logical px (240–360).
+    pub sidebar_width: u32,
+    /// The conversation column shows avatars only.
+    pub sidebar_narrow: bool,
+    /// The right profile / members panel is open.
+    pub right_panel: bool,
+    pub window: Option<WindowPlace>,
+    /// Microphone gain, percent (0–200).
+    pub input_gain: u8,
+    pub input_profile: InputProfile,
+    pub auto_gain: bool,
+    /// Volume of a watched share's sound, percent (0–200).
+    pub share_volume: u8,
+    /// Recently sent emoji, newest first.
+    pub recent_emoji: Vec<String>,
+    /// UI sounds the user switched off, by `sounds::Cue` key.
+    pub muted_cues: Vec<String>,
+    /// "Не беспокоить" by schedule (FEATURES_PLAN 6.3), minutes after local midnight.
+    pub quiet_hours: bool,
+    pub quiet_from: u32,
+    pub quiet_to: u32,
+    /// Photos are made lighter before sending (FEATURES_PLAN 4.5).
+    pub compress_photos: bool,
+    /// Voice message playback speed, percent (100, 150, 200).
+    pub voice_speed: u32,
+    // ---- 2.x phase 3 ----
+    /// Push-to-talk instead of voice activation (FEATURES_PLAN 3.2).
+    pub ptt: bool,
+    /// The push-to-talk key as `hotkeys::PttKey` text ("" = none chosen yet).
+    pub ptt_key: String,
+    /// The microphone stays open this long after the key is released, ms (0–2000).
+    pub ptt_delay: u32,
+    /// Global hotkeys (FEATURES_PLAN 3.3) as `hotkeys::Binding` text, by action key.
+    pub hotkeys: Vec<(String, String)>,
+    /// "Now playing" is shared with friends (FEATURES_PLAN 3.10, off by default).
+    pub share_activity: bool,
+    /// Share picker quality: 0 auto, 1 clarity, 2 60 fps, 3 120 fps.
+    pub share_quality: u32,
+    // ---- 2.x phase 3.5 ----
+    /// The chosen camera's device id ("" = the first one).
+    pub camera: String,
 }
 
 impl Default for AppSettings {
@@ -50,8 +180,49 @@ impl Default for AppSettings {
             vad_threshold: -45,
             noise_suppression: true,
             echo_cancellation: true,
+            feed_bubbles: true,
+            sidebar_width: 264,
+            sidebar_narrow: false,
+            right_panel: true,
+            window: None,
+            input_gain: 100,
+            input_profile: InputProfile::default(),
+            auto_gain: false,
+            share_volume: 100,
+            recent_emoji: Vec::new(),
+            muted_cues: Vec::new(),
+            quiet_hours: false,
+            quiet_from: 23 * 60,
+            quiet_to: 8 * 60,
+            compress_photos: true,
+            voice_speed: 100,
+            ptt: false,
+            ptt_key: String::new(),
+            ptt_delay: 200,
+            hotkeys: Vec::new(),
+            share_activity: false,
+            share_quality: 0,
+            camera: String::new(),
         }
     }
+}
+
+/// A short single-line value (key names, hotkey texts).
+fn short_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ';' | '='))
+        .take(32)
+        .collect()
+}
+
+/// A device id (a camera's symbolic link is long): one line, no separators.
+fn long_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control() && *c != '=')
+        .take(512)
+        .collect()
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
@@ -60,6 +231,33 @@ fn parse_bool(v: &str) -> Option<bool> {
         "false" | "0" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// A comma-separated list of short tokens (emoji, cue keys); no separators inside.
+fn token_list(value: &str, max: usize) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.chars().count() <= 16 && !t.contains(['=', '\r', '\n']))
+        .take(max)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn window_place(value: &str) -> Option<WindowPlace> {
+    let mut parts = value.split(',').map(str::trim);
+    let x = parts.next()?.parse().ok()?;
+    let y = parts.next()?.parse().ok()?;
+    let width = parts.next()?.parse().ok()?;
+    let height = parts.next()?.parse().ok()?;
+    let maximized = parse_bool(parts.next().unwrap_or("false")).unwrap_or(false);
+    Some(WindowPlace {
+        x,
+        y,
+        width,
+        height,
+        maximized,
+    })
 }
 
 fn device_id(value: &str) -> String {
@@ -111,11 +309,81 @@ impl AppSettings {
                 "echo_cancellation" => {
                     s.echo_cancellation = value.unwrap_or(s.echo_cancellation);
                 }
+                "feed_bubbles" => s.feed_bubbles = value.unwrap_or(s.feed_bubbles),
+                "sidebar_width" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.sidebar_width = v.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+                    }
+                }
+                "sidebar_narrow" => s.sidebar_narrow = value.unwrap_or(s.sidebar_narrow),
+                "right_panel" => s.right_panel = value.unwrap_or(s.right_panel),
+                "window" => s.window = window_place(raw),
+                "input_gain" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.input_gain = v.min(200) as u8;
+                    }
+                }
+                "input_profile" => {
+                    if let Ok(v) = raw.parse::<i32>() {
+                        s.input_profile = InputProfile::from_index(v);
+                    }
+                }
+                "auto_gain" => s.auto_gain = value.unwrap_or(s.auto_gain),
+                "share_volume" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.share_volume = v.min(200) as u8;
+                    }
+                }
+                "recent_emoji" => s.recent_emoji = token_list(raw, RECENT_EMOJI_MAX),
+                "muted_cues" => s.muted_cues = token_list(raw, 32),
+                "quiet_hours" => s.quiet_hours = value.unwrap_or(s.quiet_hours),
+                "quiet_from" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.quiet_from = v % 1440;
+                    }
+                }
+                "quiet_to" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.quiet_to = v % 1440;
+                    }
+                }
+                "compress_photos" => s.compress_photos = value.unwrap_or(s.compress_photos),
+                "voice_speed" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.voice_speed = match v {
+                            150 | 200 => v,
+                            _ => 100,
+                        };
+                    }
+                }
                 "sound_volume" => {
                     if let Ok(v) = raw.parse::<u32>() {
                         s.sound_volume = v.min(100) as u8;
                     }
                 }
+                "ptt" => s.ptt = value.unwrap_or(s.ptt),
+                "ptt_key" => s.ptt_key = short_value(raw),
+                "ptt_delay" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.ptt_delay = v.min(2000);
+                    }
+                }
+                "hotkeys" => {
+                    s.hotkeys = raw
+                        .split(';')
+                        .filter_map(|pair| pair.split_once(':'))
+                        .map(|(a, b)| (short_value(a.trim()), short_value(b.trim())))
+                        .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+                        .take(16)
+                        .collect();
+                }
+                "share_activity" => s.share_activity = value.unwrap_or(s.share_activity),
+                "share_quality" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.share_quality = v.min(3);
+                    }
+                }
+                "camera" => s.camera = long_value(raw),
                 _ => {}
             }
         }
@@ -127,7 +395,7 @@ impl AppSettings {
             "# turbo-pancake settings\nclose_to_tray={}\ndark_theme={}\nui_scale={}\n\
              tray_hint_shown={}\nnotifications={}\nsounds={}\nsound_volume={}\n\
              input_device={}\noutput_device={}\nremote_volume={}\nvoice_activation={}\n\
-             vad_threshold={}\nnoise_suppression={}\necho_cancellation={}\n",
+             vad_threshold={}\nnoise_suppression={}\necho_cancellation={}\nfeed_bubbles={}\n",
             self.close_to_tray,
             self.dark_theme,
             self.ui_scale,
@@ -142,7 +410,66 @@ impl AppSettings {
             self.vad_threshold,
             self.noise_suppression,
             self.echo_cancellation,
+            self.feed_bubbles,
+        ) + &format!(
+            "sidebar_width={}\nsidebar_narrow={}\nright_panel={}\nwindow={}\ninput_gain={}\n\
+             input_profile={}\nauto_gain={}\nshare_volume={}\nrecent_emoji={}\nmuted_cues={}\n",
+            self.sidebar_width,
+            self.sidebar_narrow,
+            self.right_panel,
+            self.window.map_or(String::new(), |w| format!(
+                "{},{},{},{},{}",
+                w.x, w.y, w.width, w.height, w.maximized
+            )),
+            self.input_gain,
+            self.input_profile.index(),
+            self.auto_gain,
+            self.share_volume,
+            self.recent_emoji.join(","),
+            self.muted_cues.join(","),
+        ) + &format!(
+            "quiet_hours={}
+quiet_from={}
+quiet_to={}
+compress_photos={}
+voice_speed={}
+",
+            self.quiet_hours,
+            self.quiet_from,
+            self.quiet_to,
+            self.compress_photos,
+            self.voice_speed,
+        ) + &format!(
+            "ptt={}
+ptt_key={}
+ptt_delay={}
+hotkeys={}
+share_activity={}
+share_quality={}
+camera={}
+",
+            self.ptt,
+            short_value(&self.ptt_key),
+            self.ptt_delay,
+            self.hotkeys
+                .iter()
+                .map(|(a, b)| format!("{}:{}", short_value(a), short_value(b)))
+                .collect::<Vec<_>>()
+                .join(";"),
+            self.share_activity,
+            self.share_quality,
+            long_value(&self.camera),
         )
+    }
+
+    /// Puts `emoji` first in the recent list (no duplicates, bounded).
+    pub fn remember_emoji(&mut self, emoji: &str) {
+        if emoji.is_empty() || emoji.contains([',', '=', '\n']) || emoji.chars().count() > 16 {
+            return;
+        }
+        self.recent_emoji.retain(|e| e != emoji);
+        self.recent_emoji.insert(0, emoji.to_owned());
+        self.recent_emoji.truncate(RECENT_EMOJI_MAX);
     }
 
     /// The stored settings; defaults when the file is missing or unreadable.
@@ -194,9 +521,51 @@ mod tests {
             vad_threshold: -38,
             noise_suppression: false,
             echo_cancellation: false,
+            feed_bubbles: false,
+            sidebar_width: 300,
+            sidebar_narrow: true,
+            right_panel: false,
+            window: Some(WindowPlace {
+                x: -1900,
+                y: 40,
+                width: 1280,
+                height: 800,
+                maximized: true,
+            }),
+            input_gain: 150,
+            input_profile: InputProfile::Studio,
+            auto_gain: true,
+            share_volume: 60,
+            recent_emoji: vec!["👍".into(), "😂".into()],
+            muted_cues: vec!["message".into()],
+            quiet_hours: true,
+            quiet_from: 22 * 60 + 30,
+            quiet_to: 7 * 60,
+            compress_photos: false,
+            voice_speed: 150,
+            ptt: true,
+            ptt_key: "mouse:5".into(),
+            ptt_delay: 350,
+            hotkeys: vec![
+                ("mute".into(), "Ctrl+Shift+M".into()),
+                ("share".into(), "F9".into()),
+            ],
+            share_activity: true,
+            share_quality: 3,
+            camera: r"\\?\USB#VID_046D&PID_085C&MI_00#7&1B2C#{e5323777-f976-4f5b-9b55-b94699c46e44}\global".into(),
         };
         assert_eq!(AppSettings::parse(&s.to_text()), s);
         assert_eq!(AppSettings::parse(""), AppSettings::default());
+        // Phase 3 defaults: no push-to-talk, nothing shared, delay clamped.
+        let d = AppSettings::default();
+        assert!(!d.ptt && !d.share_activity && d.hotkeys.is_empty());
+        assert_eq!(d.ptt_delay, 200);
+        assert_eq!(AppSettings::parse("ptt_delay=99999").ptt_delay, 2000);
+        assert_eq!(AppSettings::parse("share_quality=9").share_quality, 3);
+        assert_eq!(
+            AppSettings::parse("hotkeys=mute:Ctrl+M;bad;:x;leave:").hotkeys,
+            vec![("mute".to_owned(), "Ctrl+M".to_owned())]
+        );
     }
 
     #[test]
@@ -215,6 +584,55 @@ mod tests {
         assert_eq!(s.vad_threshold, -45);
         assert_eq!(AppSettings::parse("remote_volume=900").remote_volume, 200);
         assert_eq!(AppSettings::parse("vad_threshold=-100").vad_threshold, -60);
+    }
+
+    #[test]
+    fn layout_keys_are_clamped_and_the_window_place_is_checked() {
+        let s = AppSettings::parse("sidebar_width=9000\ninput_gain=900\nshare_volume=-1\n");
+        assert_eq!(s.sidebar_width, SIDEBAR_MAX);
+        assert_eq!(s.input_gain, 200);
+        assert_eq!(s.share_volume, 100);
+        assert_eq!(
+            AppSettings::parse("sidebar_width=10").sidebar_width,
+            SIDEBAR_MIN
+        );
+        assert_eq!(AppSettings::parse("window=1,2,oops").window, None);
+        assert_eq!(
+            AppSettings::parse("input_profile=7").input_profile,
+            InputProfile::VoiceIsolation
+        );
+        let screens = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)];
+        let place = |x, y, width, height| WindowPlace {
+            x,
+            y,
+            width,
+            height,
+            maximized: false,
+        };
+        assert!(place(100, 100, 1280, 800).usable(&screens));
+        assert!(
+            place(2000, 50, 1280, 800).usable(&screens),
+            "second monitor"
+        );
+        assert!(
+            !place(4000, 50, 1280, 800).usable(&screens),
+            "unplugged monitor"
+        );
+        assert!(!place(100, 100, 100, 100).usable(&screens), "too small");
+        assert!(
+            !place(-200, -60, 1280, 800).usable(&screens[..1]),
+            "title bar off-screen"
+        );
+        let mut s = AppSettings::default();
+        for e in ["😀", "👍", "😀", "a,b"] {
+            s.remember_emoji(e);
+        }
+        assert_eq!(s.recent_emoji, ["😀", "👍"]);
+        assert_eq!(
+            InputProfile::Studio.processing(),
+            Some((false, false, false))
+        );
+        assert_eq!(InputProfile::Custom.processing(), None);
     }
 
     #[test]

@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::api::{ApiError, ApiResult, AuthUser, Code, Db, Proto};
 use crate::{AppState, chat};
+use turbo_pancake_protocol as proto;
 
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 
@@ -70,7 +71,13 @@ impl Store {
         self.root.join(id.to_string())
     }
 
+    /// The JPEG thumbnail of a picture (2.x phase 4).
+    fn thumbnail_path(&self, id: Uuid) -> PathBuf {
+        self.root.join(format!("{id}.thumb"))
+    }
+
     pub async fn remove(&self, id: Uuid) {
+        let _ = tokio::fs::remove_file(self.thumbnail_path(id)).await;
         let mut pending = self.pending_delete.lock().await;
         match tokio::fs::remove_file(self.path(id)).await {
             Ok(()) => {
@@ -99,6 +106,60 @@ fn storage(e: std::io::Error) -> ApiError {
 pub struct UploadQuery {
     name: String,
     id: String,
+    /// 2.x phase 4: a voice message (`1`), its length and waveform (hex bytes).
+    #[serde(default)]
+    voice: Option<String>,
+    #[serde(default)]
+    duration_ms: Option<u32>,
+    #[serde(default)]
+    waveform: Option<String>,
+}
+
+/// Longest voice message.
+const MAX_VOICE_MS: u32 = 60 * 60 * 1000;
+/// Thumbnail and placeholder sides (2.x phase 4).
+const THUMBNAIL_SIDE: u32 = 320;
+const PREVIEW_SIDE: u32 = 24;
+
+/// Pictures are decoded one at a time (a 40 MP photo needs ≈ 160 MiB while decoding).
+pub(crate) static DECODE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Size, thumbnail (JPEG ≤ 320 px) and a tiny blurred-preview JPEG of a picture.
+pub(crate) struct Picture {
+    width: u32,
+    height: u32,
+    thumbnail: Option<Vec<u8>>,
+    preview: Option<Vec<u8>>,
+}
+
+fn jpeg(img: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let rgb = img.to_rgb8();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode_image(&rgb)
+        .ok()?;
+    Some(out)
+}
+
+/// Decodes the picture (first frame) and makes the small versions. A picture that does
+/// not decode is still a file: only its header was checked before.
+pub(crate) fn picture(path: &Path) -> Option<Picture> {
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let thumbnail = jpeg(&img.thumbnail(THUMBNAIL_SIDE, THUMBNAIL_SIDE), 80);
+    let preview = jpeg(&img.thumbnail(PREVIEW_SIDE, PREVIEW_SIDE), 40).filter(|p| p.len() <= 2048);
+    Some(Picture {
+        width: img.width(),
+        height: img.height(),
+        thumbnail,
+        preview,
+    })
 }
 
 fn file_name(name: &str) -> ApiResult<String> {
@@ -113,7 +174,7 @@ fn file_name(name: &str) -> ApiResult<String> {
     Ok(name)
 }
 
-fn image_format(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_format(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
@@ -217,20 +278,70 @@ pub async fn upload(
         let _ = tokio::fs::remove_file(&temporary).await;
         return Err(e);
     }
-    let format = image_format(&signature);
+    let voice = query.voice.as_deref() == Some("1");
+    let format = if voice {
+        None
+    } else {
+        image_format(&signature)
+    };
     if let Some(format) = format
         && let Err(e) = check_image(&temporary, format)
     {
         let _ = tokio::fs::remove_file(&temporary).await;
         return Err(e);
     }
+    let waveform = match query.waveform.as_deref().map(hex::decode) {
+        None => Vec::new(),
+        Some(Ok(w)) if w.len() <= proto::MAX_WAVEFORM_BARS => w,
+        Some(_) => {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(ApiError::bad_request(
+                "waveform must be at most 100 hex bytes",
+            ));
+        }
+    };
+    let duration_ms = query.duration_ms.unwrap_or(0);
+    if voice && (!signature.starts_with(b"OggS") || duration_ms == 0 || duration_ms > MAX_VOICE_MS)
+    {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(ApiError::bad_request(
+            "a voice message must be Ogg audio of up to one hour",
+        ));
+    }
+    let pic = if format.is_some() {
+        let _permit = DECODE.acquire().await.map_err(|_| ApiError::internal())?;
+        let source = temporary.clone();
+        tokio::task::spawn_blocking(move || picture(&source))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let thumbnail_written = match pic.as_ref().and_then(|p| p.thumbnail.as_ref()) {
+        Some(bytes) => tokio::fs::write(store.thumbnail_path(id), bytes)
+            .await
+            .is_ok(),
+        None => false,
+    };
     let attachment = v1::Attachment {
         attachment_id: id.to_string(),
         file_name: name,
-        content_type: format.unwrap_or("application/octet-stream").into(),
+        content_type: if voice {
+            "audio/ogg".into()
+        } else {
+            format.unwrap_or("application/octet-stream").into()
+        },
         size_bytes: size,
         sha256: hex::encode(hasher.finalize()),
         image: format.is_some(),
+        width: pic.as_ref().map_or(0, |p| p.width),
+        height: pic.as_ref().map_or(0, |p| p.height),
+        thumbnail: thumbnail_written,
+        preview: pic.and_then(|p| p.preview).unwrap_or_default(),
+        voice,
+        duration_ms: if voice { duration_ms } else { 0 },
+        waveform: if voice { waveform } else { Vec::new() },
     };
     let _guard = store.write_lock.lock().await;
     let used: i64 =
@@ -239,6 +350,7 @@ pub async fn upload(
             .await?;
     if used.max(0) as u64 + size > store.quota_bytes {
         let _ = tokio::fs::remove_file(&temporary).await;
+        let _ = tokio::fs::remove_file(store.thumbnail_path(id)).await;
         return Err(ApiError::new(
             Code::PayloadTooLarge,
             "attachment storage quota is full",
@@ -247,8 +359,9 @@ pub async fn upload(
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO attachments (id, conversation_id, uploader_id, file_name, content_type,
-                                 size_bytes, sha256, image)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                                 size_bytes, sha256, image, width, height, thumbnail, preview,
+                                 voice, duration_ms, waveform)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(id)
     .bind(conv)
@@ -258,6 +371,13 @@ pub async fn upload(
     .bind(size as i64)
     .bind(&attachment.sha256)
     .bind(attachment.image)
+    .bind(attachment.width as i32)
+    .bind(attachment.height as i32)
+    .bind(attachment.thumbnail)
+    .bind((!attachment.preview.is_empty()).then_some(attachment.preview.as_slice()))
+    .bind(attachment.voice)
+    .bind(attachment.duration_ms as i32)
+    .bind((!attachment.waveform.is_empty()).then_some(attachment.waveform.as_slice()))
     .execute(&mut *tx)
     .await?;
     if let Err(e) = tokio::fs::rename(&temporary, store.path(id)).await {
@@ -279,15 +399,13 @@ async fn existing(
     user: Uuid,
     name: &str,
 ) -> ApiResult<Option<v1::Attachment>> {
-    use turbo_pancake_protocol::v1;
-    let row: Option<(Uuid, Uuid, String, String, i64, String, bool)> = sqlx::query_as(
-        "SELECT conversation_id, uploader_id, file_name, content_type, size_bytes, sha256, image
-         FROM attachments WHERE id = $1",
+    let row: Option<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT conversation_id, uploader_id, file_name FROM attachments WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
     .await?;
-    let Some((c, u, file_name, content_type, size, sha256, image)) = row else {
+    let Some((c, u, file_name)) = row else {
         return Ok(None);
     };
     if c != conv || u != user || file_name != name {
@@ -296,14 +414,23 @@ async fn existing(
             "attachment id is already used",
         ));
     }
-    Ok(Some(v1::Attachment {
-        attachment_id: id.to_string(),
-        file_name,
-        content_type,
-        size_bytes: size.max(0) as u64,
-        sha256,
-        image,
-    }))
+    Ok(one(pool, id).await?)
+}
+
+/// One attachment as the API describes it.
+pub(crate) async fn one(pool: &sqlx::PgPool, id: Uuid) -> sqlx::Result<Option<v1::Attachment>> {
+    let json: Option<String> = sqlx::query_scalar(
+        "SELECT json_build_array(json_build_object('id', a.id, 'name', a.file_name,
+                    'type', a.content_type, 'size', a.size_bytes, 'sha', a.sha256,
+                    'image', a.image, 'w', a.width, 'h', a.height, 'thumb', a.thumbnail,
+                    'preview', encode(a.preview, 'hex'), 'voice', a.voice,
+                    'ms', a.duration_ms, 'wave', encode(a.waveform, 'hex')))::text
+           FROM attachments a WHERE a.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(chat::attachments_of(json.as_deref()).pop())
 }
 
 pub async fn download(
@@ -313,24 +440,7 @@ pub async fn download(
     UrlPath(id): UrlPath<String>,
 ) -> ApiResult<Response> {
     let id = crate::api::parse_id(&id)?;
-    let row: Option<(Uuid, Option<Uuid>, String, i64)> = sqlx::query_as(
-        "SELECT a.uploader_id, m.conversation_id, a.content_type, a.size_bytes
-         FROM attachments a LEFT JOIN messages m ON m.attachment_id = a.id
-         WHERE a.id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&pool)
-    .await?;
-    let Some((uploader, conv, content_type, size)) = row else {
-        return Err(ApiError::not_found());
-    };
-    match conv {
-        Some(conv) => {
-            chat::access(&pool, conv, me.user_id).await?;
-        }
-        None if uploader == me.user_id => {}
-        None => return Err(ApiError::not_found()),
-    }
+    let (content_type, size, _) = readable(&pool, id, me.user_id).await?;
     let store = state
         .attachments
         .as_ref()
@@ -356,6 +466,80 @@ pub async fn download(
         .body(axum::body::Body::from_stream(
             tokio_util::io::ReaderStream::new(file),
         ))
+        .map_err(|_| ApiError::internal())
+}
+
+/// `(content type, size, has thumbnail)` of an attachment `me` may read: shown in a
+/// message of a conversation of `me` (a forward counts), or an unsent upload of `me`.
+async fn readable(pool: &sqlx::PgPool, id: Uuid, me: Uuid) -> ApiResult<(String, i64, bool)> {
+    let row: Option<(Uuid, bool, String, i64, bool)> = sqlx::query_as(
+        "SELECT a.uploader_id,
+                EXISTS (SELECT 1 FROM message_attachments ma
+                          JOIN messages m ON m.id = ma.message_id
+                          JOIN conversation_members cm ON cm.conversation_id = m.conversation_id
+                         WHERE ma.attachment_id = a.id AND m.deleted_at IS NULL
+                           AND cm.user_id = $2 AND cm.left_at IS NULL
+                           AND m.server_sequence > cm.cleared_sequence),
+                a.content_type, a.size_bytes, a.thumbnail
+           FROM attachments a WHERE a.id = $1",
+    )
+    .bind(id)
+    .bind(me)
+    .fetch_optional(pool)
+    .await?;
+    let Some((uploader, shown, content_type, size, thumbnail)) = row else {
+        return Err(ApiError::not_found());
+    };
+    let unsent = !shown
+        && uploader == me
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS (SELECT 1 FROM message_attachments WHERE attachment_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    if shown || unsent {
+        Ok((content_type, size, thumbnail))
+    } else {
+        Err(ApiError::not_found())
+    }
+}
+
+/// `GET /v1/attachments/{id}/thumbnail` (2.x phase 4): JPEG of at most 320 px.
+pub async fn thumbnail(
+    State(state): State<AppState>,
+    Db(pool): Db,
+    me: AuthUser,
+    UrlPath(id): UrlPath<String>,
+) -> ApiResult<Response> {
+    let id = crate::api::parse_id(&id)?;
+    let (_, _, has) = readable(&pool, id, me.user_id).await?;
+    let store = state
+        .attachments
+        .as_ref()
+        .ok_or_else(|| ApiError::new(Code::Unavailable, "attachment storage is not configured"))?;
+    if !has {
+        return Err(ApiError::not_found());
+    }
+    let bytes = tokio::fs::read(store.thumbnail_path(id))
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ApiError::not_found()
+            } else {
+                storage(e)
+            }
+        })?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .header(
+            header::CACHE_CONTROL,
+            "private, max-age=31536000, immutable",
+        )
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'; sandbox")
+        .body(axum::body::Body::from(bytes))
         .map_err(|_| ApiError::internal())
 }
 
@@ -402,7 +586,7 @@ pub async fn collect_expired(state: &AppState) {
         let Some(id) = entry
             .file_name()
             .to_str()
-            .and_then(|name| Uuid::parse_str(name).ok())
+            .and_then(|name| Uuid::parse_str(name.strip_suffix(".thumb").unwrap_or(name)).ok())
         else {
             continue;
         };

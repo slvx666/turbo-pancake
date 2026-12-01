@@ -8,6 +8,11 @@
 //!
 //! Without the `apm` cargo feature the processor is a pass-through and
 //! [`DSP_AVAILABLE`] is `false`, so the UI can show that echo/noise processing is missing.
+//!
+//! "Изоляция голоса" (FEATURES_PLAN 3.9) adds RNNoise after APM ([`DspConfig::voice_isolation`]):
+//! a small recurrent network that removes non-speech noise (keyboard, fan, street) better
+//! than APM's suppressor. Measured at 0.43 % of one core (tools/rnnoise-eval); it adds
+//! one 10 ms frame of delay and works without APM too.
 
 use crate::AudioError;
 
@@ -24,6 +29,8 @@ pub struct DspConfig {
     pub echo_cancellation: bool,
     /// Adaptive digital gain (AGC2). Off by default: it changes what the peers hear.
     pub auto_gain: bool,
+    /// RNNoise after APM ("Изоляция голоса").
+    pub voice_isolation: bool,
 }
 
 impl Default for DspConfig {
@@ -32,6 +39,7 @@ impl Default for DspConfig {
             noise_suppression: true,
             echo_cancellation: true,
             auto_gain: false,
+            voice_isolation: false,
         }
     }
 }
@@ -55,6 +63,10 @@ pub struct DspStats {
 pub struct VoiceDsp {
     config: DspConfig,
     stats: DspStats,
+    /// RNNoise state while voice isolation is on (created on first use).
+    rnnoise: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    rn_in: Vec<f32>,
+    rn_out: Vec<f32>,
     #[cfg(feature = "apm")]
     apm: webrtc_audio_processing::Processor,
     #[cfg(feature = "apm")]
@@ -71,6 +83,9 @@ impl VoiceDsp {
             Ok(Self {
                 config,
                 stats: DspStats::default(),
+                rnnoise: None,
+                rn_in: vec![0.0; DSP_FRAME],
+                rn_out: vec![0.0; DSP_FRAME],
                 apm,
                 scratch: vec![0.0; DSP_FRAME],
             })
@@ -79,6 +94,9 @@ impl VoiceDsp {
         Ok(Self {
             config,
             stats: DspStats::default(),
+            rnnoise: None,
+            rn_in: vec![0.0; DSP_FRAME],
+            rn_out: vec![0.0; DSP_FRAME],
         })
     }
 
@@ -89,13 +107,16 @@ impl VoiceDsp {
     /// Applies a new configuration on the fly (only changed submodules are reset).
     pub fn set_config(&mut self, config: DspConfig) {
         self.config = config;
+        if !config.voice_isolation {
+            self.rnnoise = None;
+        }
         #[cfg(feature = "apm")]
         self.apm.set_config(apm_config(config));
     }
 
-    /// `true` when the build has APM and at least one stage is enabled.
+    /// `true` when at least one stage runs (APM stages only in builds with APM).
     pub fn active(&self) -> bool {
-        DSP_AVAILABLE && self.config.any()
+        (DSP_AVAILABLE && self.config.any()) || self.config.voice_isolation
     }
 
     pub fn stats(&self) -> DspStats {
@@ -115,7 +136,7 @@ impl VoiceDsp {
             return Ok(());
         }
         #[cfg(feature = "apm")]
-        {
+        if self.config.any() {
             for chunk in frame.as_chunks_mut::<DSP_FRAME>().0 {
                 self.apm
                     .process_capture_frame([&mut chunk[..]])
@@ -126,8 +147,21 @@ impl VoiceDsp {
             self.stats.erle_db = st.echo_return_loss_enhancement;
             self.stats.delay_ms = st.delay_ms;
         }
-        #[cfg(not(feature = "apm"))]
-        let _ = frame;
+        if self.config.voice_isolation {
+            let rn = self
+                .rnnoise
+                .get_or_insert_with(nnnoiseless::DenoiseState::new);
+            for chunk in frame.as_chunks_mut::<DSP_FRAME>().0 {
+                // RNNoise works on 16-bit sample values.
+                for (d, s) in self.rn_in.iter_mut().zip(chunk.iter()) {
+                    *d = *s * 32767.0;
+                }
+                rn.process_frame(&mut self.rn_out, &self.rn_in);
+                for (d, s) in chunk.iter_mut().zip(self.rn_out.iter()) {
+                    *d = (*s / 32767.0).clamp(-1.0, 1.0);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -182,6 +216,7 @@ mod tests {
             noise_suppression: false,
             echo_cancellation: false,
             auto_gain: false,
+            voice_isolation: false,
         };
         let mut dsp = VoiceDsp::new(off).unwrap();
         assert!(!dsp.active());
@@ -264,5 +299,68 @@ mod tests {
         let speech_db = 20.0 * (rms(&pick(&out, false)) / rms(&pick(&noisy, false))).log10();
         assert!(floor < -6.0, "noise floor change {floor:.1} dB");
         assert!(speech_db > -3.0, "speech level change {speech_db:.1} dB");
+    }
+
+    /// Voice isolation (RNNoise) lowers stationary noise in speech pauses and keeps the
+    /// speech, with or without APM in the build.
+    #[test]
+    fn voice_isolation_removes_noise_and_keeps_speech() {
+        let cfg = DspConfig {
+            noise_suppression: false,
+            echo_cancellation: false,
+            auto_gain: false,
+            voice_isolation: true,
+        };
+        let mut dsp = VoiceDsp::new(cfg).unwrap();
+        assert!(dsp.active());
+        let mut rng = Rng::new(7);
+        let n = 48_000 * 6;
+        // 1.2 s of voiced harmonics, 0.8 s pause, and hiss at -30 dBFS throughout.
+        let mut phase = 0.0f64;
+        let input: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64 / 48_000.0;
+                phase += (140.0 + 30.0 * (t * 1.3).sin()) / 48_000.0;
+                let mut v = 0.0;
+                if t % 2.0 < 1.2 {
+                    for h in 1..=10 {
+                        v += (std::f64::consts::TAU * phase * h as f64).sin() / h as f64;
+                    }
+                    v *= 0.25;
+                }
+                v as f32 + (rng.unit() - 0.5) * 0.063
+            })
+            .collect();
+        let mut out = input.clone();
+        for chunk in out.as_chunks_mut::<{ DSP_FRAME * 2 }>().0 {
+            dsp.process_capture(chunk).unwrap();
+        }
+        let level = |x: &[f32], pause: bool| {
+            let v: Vec<f32> = (48_000 * 2..x.len())
+                .filter(|&i| {
+                    let t = (i as f32 / 48_000.0) % 2.0;
+                    if pause {
+                        t > 1.35 && t < 1.95
+                    } else {
+                        t > 0.1 && t < 1.1
+                    }
+                })
+                .map(|i| x[i])
+                .collect();
+            (v.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+        };
+        let noise_db = 20.0 * (level(&out, true) / level(&input, true)).log10();
+        let speech_db = 20.0 * (level(&out, false) / level(&input, false)).log10();
+        assert!(
+            noise_db < -5.0,
+            "noise in pauses only {noise_db:.1} dB lower"
+        );
+        assert!(speech_db > -3.0, "speech lost {speech_db:.1} dB");
+        // Off again: the state is dropped and the path is APM only.
+        dsp.set_config(DspConfig {
+            voice_isolation: false,
+            ..cfg
+        });
+        assert!(!dsp.active());
     }
 }
