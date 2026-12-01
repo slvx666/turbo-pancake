@@ -1,0 +1,42 @@
+{
+  "host": {
+    "arch": "x86_64",
+    "cpu": "AMD Ryzen 5 5500",
+    "git_commit": "28a5906",
+    "logical_cpus": 12,
+    "os": "windows",
+    "os_version": "Windows 11 Pro",
+    "total_memory_bytes": 34246471680
+  },
+  "label": "cameras-4",
+  "params": {
+    "high_fps": 30,
+    "high_kbps": 1500,
+    "high_up_to": 4,
+    "low_fps": 15,
+    "low_kbps": 150,
+    "n": 4,
+    "seconds": 10,
+    "wire_overhead_bytes": 66
+  },
+  "scenario": "sfu-camera",
+  "summary": {
+    "camera_streams_forwarded": 12,
+    "clients_cpu_pct_of_one_core": 13.104859169909453,
+    "delivered_audio": 1.0,
+    "delivered_high": 0.9942004971002486,
+    "delivered_low": 1.0,
+    "egress_mbit_s_estimated": 19.936000342644125,
+    "ingress_pps": 1044.193580504828,
+    "layer_shown": "high",
+    "members": 4,
+    "out_pps": 2758.013501520883,
+    "pass": true,
+    "server_cpu_pct_of_one_core": 5.613514370037434,
+    "server_cpu_us_per_forwarded_packet": 20.35346950601188,
+    "server_working_set_mib": 26.92578125,
+    "server_working_set_mib_before": 26.6640625,
+    "unasked_layer_packets": 0,
+    "wall_s": 10.0115536
+  }
+}

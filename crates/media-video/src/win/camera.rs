@@ -548,7 +548,10 @@ mod tests {
         // Some adapters (CI's WARP) have no D3D11 video device: nothing to check there.
         let mut conv = match conv {
             Ok(c) => c,
-            Err(crate::VideoError::Os { context, .. }) if context == "ID3D11VideoDevice" => {
+            Err(crate::VideoError::Os {
+                context: "ID3D11VideoDevice",
+                ..
+            }) => {
                 eprintln!("skipped: no D3D11 video device on this adapter");
                 return;
             }
