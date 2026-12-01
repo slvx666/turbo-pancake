@@ -7,7 +7,119 @@ Current stage: **S9 — macOS + Linux port: NOT_STARTED** (after S8; needs the o
 Stage status: S0 = DONE; **S1 = DONE (Windows)** (2026-11-02; owner-assisted pending: measured two-home trial log, by-ear AEC check); **S2 = DONE** (2026-11-03); **S3 = DONE (Windows)** (2026-11-04; owner-assisted pending: camera screen-to-screen latency, two machines, GUI switch between two physical monitors); **S4 = DONE (Windows)** (2026-11-04; owner-assisted pending: RTX 4070 Super numbers, 1440p120 capture on a 1440p ≥ 120 Hz monitor, camera latency, target-server load); **S5 = DONE (Windows)** (2026-11-04; owner-assisted pending: two separate machines, target server); S6 = DONE (Windows); **S7 = DONE (Windows)** (2026-11-06; owner-assisted pending: keyboard focus order, real tray/message-box clicks, Authenticode, release update key, true cold start, 120 Hz display, real network loss); **S8 = DONE (Windows)** (2026-11-09; target server PASS incl. reboot; owner-assisted pending: real uplink with remote clients, Authenticode, release update key); S9 (macOS + Linux port) = NOT_STARTED, after S8
 Last verified upstream commit: 58021ec (CI [41854775355](https://github.com/slvx666/turbo-pancake/actions/runs/41854775355): success; checked 2026-11-05). Local Windows baseline on branch `codex/windows-environment`: fmt/clippy PASS; 141 tests PASS, 0 failed (details below). Earlier: 25c6523, CI 41826651545 Windows green; dbfc33a, CI 41831401852 audit green with issue 41 exception; 48b5fc2, CI 41744388558 on 3 OS
 Platform matrix: Windows = PASS (S6 local automated/native acceptance; no remote S6 CI run). macOS / Linux = deferred to S9 (ADR 0012); CI runs Windows only since 2026-11-04 (last macOS/Linux green: CI 41744388558)
-Last session: 2026-11-30, later (2.x full interface of phases 2, 4, 5 and phase 6: Friends page, search, viewer, voice messages, albums, avatars, statuses, toasts with actions, autostart, quiet hours, export; budget PASS); before: 2026-11-30 (2.x phases 2, 4, 5: migration 0005, server with a test per function, client core with offline search, minimal interface, performance budget PASS); before: 2026-11-29, night (phase 1 UI to the approved mockup, performance gate, server package for friends); before: 2026-11-29, evening (full-window settings, approved mockup, embedded stickers); before: 2026-11-29, later (2.x phase 1 foundation: service lines, leave/clear, features, bubble feed, Discord-like sidebar; branch feat/phase1-foundation); before: 2026-11-29 (final verification of 1.0.0: regression 13/13 PASS, profile 33 MiB idle; release built for the owner server); before: 2026-11-28 (minimalist 1.0.0 implementation, attachments/history; final acceptance, performance and release in progress); before: 2026-11-20, second part (call and chat made obvious at a glance: labelled call controls, call stage line, mute / share strips); before: 2026-11-20 (product polish: redesign, notifications and sounds, ADR 0021); before: 2026-11-16 (owner-server release 0.1.4 built; server redeployed with it); before: 2026-11-15, second part (the open items of the audit: repair window, listeners' loss feedback, stereo share audio, pitch-period delay correction, GPU presentation in the share window, SFU worker process, session module split; ADR 0019, 0020); before: 2026-11-15 (owner-requested audit and fixes: opaque windows, audio-class scheduling, adaptive voice resilience, delay correction without cuts, share restart; ADR 0018); before: 2026-11-09 (S8 on the target server: 3 Linux defects found and fixed, all steps PASS, reboot PASS); before: 2026-11-09 (S8 step 7: release build with checksums, server procedures, ADMIN.md; S8 DONE (Windows)); before: 2026-11-09 (S8 steps 2–6: groups of 100 under load; media load with accounts; hardening; backup/restore; regression suite); before: 2026-11-06 (S8 plan; S8 step 1: messenger sessions/presence load tool); before: 2026-11-06 (S7 step 7: profiles, renderer decision, Windows E2E; S7 DONE (Windows)); before: 2026-11-06 (S7 steps 4–6: reconnect banner; signed updates; per-user installer); before: 2026-11-05 (S7 steps 1–3)
+Last session: 2026-12-01 (phase 3 finished; webcam 1:1 and in groups, picture-in-picture, RNNoise «Изоляция голоса»; final 2.x acceptance: regression 13/13, idle 37.7 MiB, camera load, version 2.0.0, public release v2.0.0 and personal installer); before: 2026-11-30, later (2.x full interface of phases 2, 4, 5 and phase 6: Friends page, search, viewer, voice messages, albums, avatars, statuses, toasts with actions, autostart, quiet hours, export; budget PASS); before: 2026-11-30 (2.x phases 2, 4, 5: migration 0005, server with a test per function, client core with offline search, minimal interface, performance budget PASS); before: 2026-11-29, night (phase 1 UI to the approved mockup, performance gate, server package for friends); before: 2026-11-29, evening (full-window settings, approved mockup, embedded stickers); before: 2026-11-29, later (2.x phase 1 foundation: service lines, leave/clear, features, bubble feed, Discord-like sidebar; branch feat/phase1-foundation); before: 2026-11-29 (final verification of 1.0.0: regression 13/13 PASS, profile 33 MiB idle; release built for the owner server); before: 2026-11-28 (minimalist 1.0.0 implementation, attachments/history; final acceptance, performance and release in progress); before: 2026-11-20, second part (call and chat made obvious at a glance: labelled call controls, call stage line, mute / share strips); before: 2026-11-20 (product polish: redesign, notifications and sounds, ADR 0021); before: 2026-11-16 (owner-server release 0.1.4 built; server redeployed with it); before: 2026-11-15, second part (the open items of the audit: repair window, listeners' loss feedback, stereo share audio, pitch-period delay correction, GPU presentation in the share window, SFU worker process, session module split; ADR 0019, 0020); before: 2026-11-15 (owner-requested audit and fixes: opaque windows, audio-class scheduling, adaptive voice resilience, delay correction without cuts, share restart; ADR 0018); before: 2026-11-09 (S8 on the target server: 3 Linux defects found and fixed, all steps PASS, reboot PASS); before: 2026-11-09 (S8 step 7: release build with checksums, server procedures, ADMIN.md; S8 DONE (Windows)); before: 2026-11-09 (S8 steps 2–6: groups of 100 under load; media load with accounts; hardening; backup/restore; regression suite); before: 2026-11-06 (S8 plan; S8 step 1: messenger sessions/presence load tool); before: 2026-11-06 (S7 step 7: profiles, renderer decision, Windows E2E; S7 DONE (Windows)); before: 2026-11-06 (S7 steps 4–6: reconnect banner; signed updates; per-user installer); before: 2026-11-05 (S7 steps 1–3)
+
+## Session log 2026-12-01 — phase 3 finished; webcam (3.5), picture-in-picture (3.6), RNNoise (3.9); final 2.x acceptance (owner request)
+
+Branch `feat/phase1-foundation` (PR #3).
+
+### Phase 3 (commit 974eabd of the previous session): what was missing
+
+That session ended before its own last steps: CI failed on `cargo fmt` only (one test
+file; fixed in f8d1ed1, CI then green incl. the desktop binary), `PROJECT_STATE.md` had no
+phase 3 entry and the performance budget was not measured (done below). Phase 3 as
+implemented there (server migration 0006, ADR 0022): group voice as a voice channel (no
+ringing, «Голосовой чат» history line, participants with mute / deafen / sharing state in
+the snapshot and event 37); push-to-talk on a low-level keyboard / mouse hook installed
+only while PTT is on (release delay by thread timer, no polling); global hotkeys through
+`RegisterHotKey`; window / game share (WGC) with live picker thumbnails and only that
+application's sound (process loopback include mode; honest «звук недоступен» + the whole
+computer's sound as the user's choice); connection test (SFU echo room, 1.5 s); an
+incoming call during a call; «Сейчас играет» (off by default).
+
+### Webcam (FEATURES_PLAN 3.5, ADR 0023)
+
+* **Capture** (`media-video/src/win/camera.rs`): Media Foundation source reader on the
+  share pipeline's D3D11 device (`MF_SOURCE_READER_D3D_MANAGER`, advanced video
+  processing, hardware transforms), asked for NV12 in the native mode closest to
+  720p30 (fluent rate first, then size, then the cheapest format); a reader thread copies
+  each D3D11 sample on the GPU into the pipeline's NV12 texture (system-memory samples:
+  one upload). `ShareSource::Camera(i)`: the share pipeline scales on the GPU (video
+  processor now takes NV12 input as studio-range YCbCr) and encodes with the OS H.264
+  encoder — high layer ≤ 1280×720 at the camera's rate (≤ 30) ≈ 1.5 Mbit/s, low layer
+  320 px / 15 fps / 150 kbit/s. `CameraPreview`: live small picture for the settings.
+* **Transport**: two more H.264 m-lines (camera high / low), offered only to a server
+  with the `camera` feature (an older SFU would take extra video m-lines for its preview
+  line). Per-layer keyframe requests (`CallEvent::CameraKeyframeRequested`).
+* **SFU**: track kinds `Camera` / `CameraLow` (announced only between sessions that both
+  carry cameras), `Sfu::camera` (on / off, told to the room), `Sfu::cameras(high, low)`
+  per viewer: only listed cameras are forwarded (invisible tiles cost nothing), at most
+  `MAX_HIGH_CAMERAS` = 4 high per viewer, keyframe requests coalesced per layer; worker
+  process protocol and statistics (`camera_in/out`, `camera_*_subscriptions`).
+* **Protocol** (additions only, `phase_3_5_camera_fields_are_additive_and_pinned`):
+  `CameraState` (client 21), `SubscribeCameras` (client 22), `PeerCamera` (server 38),
+  `TRACK_KIND_CAMERA(4)/_LOW(5)`, `CallParticipant.camera` (7), `CallVoiceState.camera`
+  (5); feature `camera`. No migration.
+* **Client**: session `camera.rs` (own camera, others' cameras decoded only for visible
+  tiles on the preview decoder thread, own tile = own low layer decoded locally so the
+  device opens once); UI: «Камера» in the call bar and the voice panel, video in member
+  tiles (cover), camera choice + «Проверить камеру» live preview in «Голос и видео»
+  (remembered by device id), visible-tiles policy (`x35::camera_view`: nothing while the
+  call screen is hidden, large up to 4 people, small for more or under a watched share,
+  large for the camera over other windows), camera flag in the voice state.
+
+### Picture-in-picture (3.6)
+
+The share window (ADR 0019) in a small frameless topmost mode (400×225 in the corner of
+the main window's monitor, draggable by its picture, double click = normal window):
+«Поверх окон» on the watched share (GPU path as before) and «Камера — картинка в
+картинке» in a member's menu (CPU pictures of that camera, its stream kept high).
+
+### RNNoise for «Изоляция голоса» (3.9)
+
+`tools/rnnoise-eval`: 0.43 % of one core (frame p99 66.5 µs), noise in pauses −8.7 dB,
+speech −0.3 dB → PASS (≤ 2 %), `benchmarks/results/rnnoise-windows-2026-12-01.md`. Enabled
+in the «Изоляция голоса» profile after APM (`DspConfig::voice_isolation`, `nnnoiseless`).
+
+### Checks
+
+**Local (Windows):** `cargo fmt --check` PASS; workspace Clippy `-D warnings` PASS (`-j 1`:
+this machine has little commit memory, the page file sits on an almost full system drive;
+builds use TEMP on the build drive). Full workspace tests on real PostgreSQL
+(`cargo test --workspace --no-fail-fast -j 1`, minus the two tests that play sound on the
+speakers): **376 PASS, 0 FAIL** in 68 test binaries. New tests: media-video camera
+(mode choice ×3, NV12 → GPU converter colours on a real adapter, camera share / preview —
+skip without a camera), SFU `camera` (layers per viewer, invisible tile gets nothing, older
+session hears nothing, keyframe per layer, cap of 4 high), protocol contract
+`phase_3_5_camera_fields_are_additive_and_pinned`, server phase 3 voice state with the
+camera flag, client sync with the camera flag, `x35::camera_view` policy ×3, RNNoise
+effect in the DSP path. **CI:** the phase 3 commit after the rustfmt fix was green
+(run 46669342542, incl. the desktop binary); the camera commit failed once on the NV12 test
+on CI's WARP adapter (no D3D11 video device → now skipped there) and once on a Clippy
+lint in that test (fixed); see "Exact next task" for the last run.
+Offscreen snapshots (new): `call-cameras` (dark/light), `settings-voice-camera`
+(dark/light), `pip-window` — reviewed.
+
+### Final 2.x acceptance (FEATURES_PLAN part 6)
+
+| Item (FEATURES_PLAN part 6) | Result | Evidence |
+|---|---|---|
+| CI green, tests per server function on PostgreSQL, snapshots | PASS (local 376/0; CI: see next task) | above |
+| `regression.ps1` build + load + native | **PASS 13/13** | `benchmarks/results/regression-windows-2026-12-01-2x-final.md` |
+| Idle ≤ 50 MiB, idle CPU 0 %, window < 1 s | **PASS**: WS p50 37.7 MiB, private 10.7 MiB, CPU 0 %, first frame 68–81 ms | `s7-profile-windows-2026-12-01-2x-final.md` |
+| Feed of 1000 messages without stutter | **PASS**: frame p50 4.67 / p95 5.46 / max 9.38 ms, 0 over 16.7 ms | `ui_snapshot --scroll-bench` |
+| Server load not worse than 1.0.0 | **PASS**: messenger 100 users, group of 100, SFU 10 members with accounts (0.999 / 0.998), screen publishers / grid / fanout with budget, login burst — the same verdicts as 1.0.0 (screen grid 10: server 8 % of a core) | regression load items |
+| Load with cameras before merge | **PASS**: 4 members large: 12 streams, delivered 0.994 / voice 1.0, server 5.6 % of a core, ≈ 20 Mbit/s; 10 members small: 90 streams, 0.993 / voice 1.0, 8.7 %, ≈ 21 Mbit/s; unasked layer 0 | `sfu-camera-cameras-{4,10}-*.json` |
+| Share / call without FPS loss | share pipeline unchanged except the camera source; regression native call PASS; real 1440p120 on hardware: owner-assisted (as in S4) | — |
+| Native check on an invisible desktop (chat, call, reconnect) | **PASS** (tray, instance, layout, S6 chat+call, reconnect) | regression native items |
+| RNNoise ≤ 2 % of a core | **PASS** 0.43 % | `rnnoise-windows-2026-12-01.md` |
+| Personal installer (server address inside, local stickers) | **built** 2.0.0 (32e1523): 19.7 MiB, default server + private CA built in, embedded stickers; local only (not committed, not published) | local release folder on the build drive |
+| Public GitHub release without address, CA, stickers | **published** [v2.0.0](https://github.com/slvx666/turbo-pancake/releases/tag/v2.0.0): installer 18.5 MiB, server package, SHA256SUMS; checked: no address, no CA, no stickers in the client, no `assets/stickers` in `src.tar.gz` | `benchmarks/results/release-2.0.0-public.md` |
+| Server update package with all migrations + friend guide | in both releases (`server/`, migrations 0001–0006, guide §10) | release.json |
+
+### Owner-assisted (two machines, real devices, real games)
+
+* Webcam with a real camera (the dev machine has none): capture, the settings preview,
+  the picture at a friend's, 1:1 and in a group of 3–5; camera latency.
+* Two real machines: voice + camera + window share together; picture-in-picture over a
+  game (borderless topmost; exclusive fullscreen may hide it).
+* Games with anti-cheat: push-to-talk hook, hotkeys, window share and its own sound
+  (some games play sound from another process: honest «звук недоступен» expected).
+* «Изоляция голоса» by ear with real keyboard / fan noise (RNNoise).
+* Friend's server update to 2.0.0 by `SERVER_FRIEND_GUIDE.md` §10 (`features` lists
+  `camera`), then a camera call through it; real uplink budget for cameras.
+* Older items stay: Authenticode, update release key, toasts with actions on a real
+  desktop, voice messages on real devices.
 
 ## Session log 2026-11-30, later — 2.x full interface of phases 2, 4, 5 and phase 6 (owner request)
 
@@ -2068,7 +2180,19 @@ audit green; macOS runner not acquired (cancelled, 0 steps).
 * Local checks need the APM environment (see the 2026-11-03 log): fmt, clippy -D warnings,
   `cargo test --workspace --locked --no-fail-fast` all green.
 
-## Exact next task — after the 2.x full interface (phases 2, 4, 5, 6)
+## Exact next task — after 2.x (2.0.0 released)
+
+All plan phases 1–6 of `docs/FEATURES_PLAN.md` are implemented, incl. webcam (3.5),
+picture-in-picture (3.6) and RNNoise (3.9); 2.0.0 is released (public v2.0.0 on GitHub;
+personal installer built locally). Next chat:
+1. Check the last CI run of PR #3 (`gh run list -R slvx666/turbo-pancake`); when green and
+   the owner agrees, merge PR #3 into `main` (the v2.0.0 tag points at branch commit
+   32e1523).
+2. Owner-assisted list of the 2026-12-01 session (real camera, two machines, games with
+   anti-cheat, friend's server update by guide §10).
+3. Then by ADR 0012: S9 (macOS + Linux) — only with the owner's go-ahead and hardware.
+
+## Previous next task — after the 2.x full interface (phases 2, 4, 5, 6)
 
 Phases 1, 2, 4, 5 and 6 are done on the server, in the client core and in the interface
 (branch `feat/phase1-foundation`, PR #3; no server change in the last session).
