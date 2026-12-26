@@ -2,10 +2,134 @@
 //! thread only assigns strings) and the machine-readable `--call-log` line.
 
 use turbo_pancake_media_transport::call::CallState;
+use turbo_pancake_media_video::{ShareConfig, ShareSource};
 
 use crate::banner::CallLink;
 use crate::session::{MediaTransport, Member, ServerStatus, Snapshot, WatchLayer};
 use turbo_pancake_protocol::v1::LayerReason;
+
+/// Unified screen-share quality preset index -> [`ShareConfig`]:
+/// `0` = 1080p · 60 к/с (8 Мбит/с), `1` = 1440p · 30 к/с (12 Мбит/с, чёткий текст),
+/// `2` = 720p · 30 к/с (4 Мбит/с, экономия), `3` = 1440p · 120 к/с (20 Мбит/с).
+pub fn share_preset(
+    source: ShareSource,
+    quality: i32,
+    adaptive: bool,
+    size: (u32, u32),
+    refresh_hz: u32,
+) -> ShareConfig {
+    share_preset_custom(source, quality, adaptive, 0, 0, 0, size, refresh_hz)
+}
+
+/// Unified screen-share quality preset index with optional Discord-style overrides:
+/// `res`: `0` preset, `1` 720p, `2` 1080p, `3` 1440p;
+/// `fps`: `0` preset, `30`, `60`, or `120`;
+/// `bitrate_kbps`: `0` preset/auto, else `2500..=20000`.
+pub fn share_preset_custom(
+    source: ShareSource,
+    quality: i32,
+    adaptive: bool,
+    res: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    size: (u32, u32),
+    refresh_hz: u32,
+) -> ShareConfig {
+    let mut c = match quality {
+        1 => {
+            let mut c = ShareConfig::qhd120(source);
+            c.fps = 30;
+            c.bitrate_kbps = 12_000;
+            c
+        }
+        2 => ShareConfig::hd30(source),
+        3 => ShareConfig::qhd120(source),
+        _ => ShareConfig::hd60(source),
+    };
+    match res {
+        1 => {
+            c.width = 1280;
+            c.height = 720;
+        }
+        2 => {
+            c.width = 1920;
+            c.height = 1080;
+        }
+        3 => {
+            c.width = 2560;
+            c.height = 1440;
+        }
+        _ => {}
+    }
+    if matches!(fps, 30 | 60 | 120) {
+        c.fps = fps;
+    }
+    if bitrate_kbps > 0 {
+        c.bitrate_kbps = bitrate_kbps.clamp(2_500, 20_000);
+    } else if res != 0 || fps != 0 {
+        c.bitrate_kbps = match (c.height, c.fps) {
+            (0..=720, 0..=30) => 4_000,
+            (0..=720, 31..=60) => 6_000,
+            (0..=720, _) => 8_000,
+            (721..=1080, 0..=30) => 6_000,
+            (721..=1080, 31..=60) => 8_000,
+            (721..=1080, _) => 14_000,
+            (_, 0..=30) => 12_000,
+            (_, 31..=60) => 16_000,
+            _ => 20_000,
+        };
+    }
+    c.adaptive = adaptive;
+    if size.0 > 0 && size.1 > 0 {
+        c = c.fitted(size, refresh_hz);
+    }
+    c
+}
+
+/// Human-readable description of a preset index.
+pub fn share_preset_note(quality: i32, adaptive: bool) -> String {
+    share_preset_note_custom(quality, adaptive, 0, 0, 0)
+}
+
+/// Human-readable description of a preset index plus optional custom overrides.
+pub fn share_preset_note_custom(
+    quality: i32,
+    adaptive: bool,
+    res: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+) -> String {
+    let base = if res == 0 && fps == 0 && bitrate_kbps == 0 {
+        match quality {
+            1 => "1440p · 30 к/с · до 12 Мбит/с (чёткий текст)".to_owned(),
+            2 => "720p · 30 к/с · до 4 Мбит/с (экономия канала)".to_owned(),
+            3 => "1440p · 120 к/с · до 20 Мбит/с (максимум плавности)".to_owned(),
+            _ => "1080p · 60 к/с · до 8 Мбит/с (сбалансированный)".to_owned(),
+        }
+    } else {
+        let cfg = share_preset_custom(
+            ShareSource::Synthetic,
+            quality,
+            adaptive,
+            res,
+            fps,
+            bitrate_kbps,
+            (0, 0),
+            0,
+        );
+        format!(
+            "{}p · {} к/с · до {} Мбит/с (вручную)",
+            cfg.height,
+            cfg.fps,
+            (f64::from(cfg.bitrate_kbps) / 1000.0 * 10.0).round() / 10.0
+        )
+    };
+    if adaptive {
+        format!("{base} · автоподстройка под сеть")
+    } else {
+        format!("{base} · фиксированное качество")
+    }
+}
 
 /// Lowest level on the microphone meter and the voice activation slider, dBFS.
 pub const METER_FLOOR_DB: f32 = -60.0;
@@ -27,6 +151,10 @@ pub struct MemberView {
     pub info: String,
     /// Their camera's stream while we receive it (key of its pictures).
     pub camera_ssrc: Option<u32>,
+    /// Whether this member is currently sharing a screen/window.
+    pub sharing: bool,
+    /// Local stream volume in percent (0–200), independent of voice volume.
+    pub stream_volume_pct: f32,
 }
 
 /// One active share of another member.
@@ -39,6 +167,8 @@ pub struct ShareRowView {
     pub watching: bool,
     /// Its preview stream while we receive it (key of the preview pictures).
     pub preview_ssrc: Option<u32>,
+    /// Local stream volume in percent (0–200).
+    pub stream_volume_pct: f32,
 }
 
 /// The call's stage as the user sees it (the UI shows one plain sentence per stage).
@@ -75,6 +205,8 @@ pub struct CallView {
     /// Own speaking indicator.
     pub speaking: bool,
     pub deafened: bool,
+    pub share_volume_pct: f32,
+    pub share_muted: bool,
     pub dsp_available: bool,
     pub members: Vec<MemberView>,
     pub sharing: bool,
@@ -133,6 +265,8 @@ fn member_view(m: &Member) -> MemberView {
         volume_pct: m.volume * 100.0,
         info,
         camera_ssrc: None,
+        sharing: false,
+        stream_volume_pct: 100.0,
     }
 }
 
@@ -273,11 +407,19 @@ pub fn render(s: &Snapshot) -> CallView {
                     String::new()
                 },
             ) + &match &s.share_audio {
-                Some(a) => format!(
-                    " · звук компьютера (без звука мессенджера), пик {:.2}",
-                    a.peak
-                ),
-                None => " · без звука компьютера".to_string(),
+                Some(a) => match &a.error {
+                    Some(e) => format!(" · звук трансляции: ошибка ({e})"),
+                    None => format!(
+                        " · {} (пик {:.2})",
+                        if a.process_only {
+                            "звук окна"
+                        } else {
+                            "звук компьютера (без звука мессенджера)"
+                        },
+                        a.peak
+                    ),
+                },
+                None => " · без звука трансляции".to_string(),
             }
         }
         _ => String::new(),
@@ -316,6 +458,7 @@ pub fn render(s: &Snapshot) -> CallView {
             info: format!("{}×{} · {} к/с", sh.width, sh.height, sh.fps),
             watching: watching == sh.peer_id,
             preview_ssrc: sh.preview_ssrc,
+            stream_volume_pct: (sh.stream_volume * 100.0).clamp(0.0, 200.0),
         })
         .collect();
     let requested = match s.watch_layer {
@@ -372,6 +515,8 @@ pub fn render(s: &Snapshot) -> CallView {
         mic_level,
         speaking,
         deafened: s.deafened,
+        share_volume_pct: (s.share_volume * 100.0).clamp(0.0, 200.0),
+        share_muted: s.share_muted,
         dsp_available,
         members: s
             .members
@@ -383,6 +528,12 @@ pub fn render(s: &Snapshot) -> CallView {
                     .iter()
                     .find(|c| c.peer_id == m.peer_id)
                     .and_then(|c| c.ssrc);
+                if let Some(sh) = s.shares.iter().find(|sh| sh.peer_id == m.peer_id) {
+                    v.sharing = true;
+                    v.stream_volume_pct = (sh.stream_volume * 100.0).clamp(0.0, 200.0);
+                } else {
+                    v.stream_volume_pct = 100.0;
+                }
                 v
             })
             .collect(),
@@ -587,7 +738,7 @@ pub fn log_line(s: &Snapshot, elapsed_ms: u128) -> String {
     }
     if let Some(c) = &s.call {
         line.push_str(&format!(
-            " video_sent={} video_pkts_sent={} video_pkts_recv={} video_nacks_sent={} video_nacks_recv={} video_paced_drops={} video_egress_loss={:.3} pacing_kbps={} preview_sent={} preview_pkts_recv={}",
+            " video_sent={} video_pkts_sent={} video_pkts_recv={} video_nacks_sent={} video_nacks_recv={} video_paced_drops={} video_egress_loss={:.3} pacing_kbps={} preview_sent={} preview_pkts_recv={} share_audio_pkts_sent={} share_audio_pkts_recv={}",
             c.video_frames_sent,
             c.video_packets_sent,
             c.video_packets_received,
@@ -598,6 +749,8 @@ pub fn log_line(s: &Snapshot, elapsed_ms: u128) -> String {
             c.video_pacing_bps / 1000,
             c.preview_frames_sent,
             c.preview_packets_received,
+            c.screen_audio_packets_sent,
+            c.screen_audio_packets_received,
         ));
     }
     if s.watching.is_some() {
@@ -745,15 +898,46 @@ mod tests {
             bitrate_kbps: 8000,
             has_preview: true,
             preview_ssrc: None,
+            stream_volume: 1.4,
         }];
         s.watching = Some("p2".into());
         let v = render(&s);
         assert_eq!(v.shares.len(), 1);
         assert_eq!(v.shares[0].info, "1920×1080 · 60 к/с");
+        assert!((v.shares[0].stream_volume_pct - 140.0).abs() < 0.1);
         assert!(v.shares[0].watching);
+        assert!(v.members[0].sharing);
+        assert!((v.members[0].stream_volume_pct - 140.0).abs() < 0.1);
         assert!(!v.sharing && v.share_info.is_empty());
         assert_eq!(meter_position(-100.0), 0.0);
         assert_eq!(meter_position(-30.0), 0.5);
         assert_eq!(meter_position(3.0), 1.0);
+    }
+
+    #[test]
+    fn custom_share_presets_override_resolution_fps_and_bitrate() {
+        let cfg = share_preset_custom(
+            ShareSource::Synthetic,
+            0,
+            false,
+            1,
+            120,
+            12_000,
+            (1920, 1080),
+            60,
+        );
+        assert_eq!((cfg.width, cfg.height, cfg.fps), (1280, 720, 60));
+        assert_eq!(cfg.bitrate_kbps, 12_000);
+        assert!(!cfg.adaptive);
+
+        let auto_br =
+            share_preset_custom(ShareSource::Synthetic, 0, true, 3, 60, 0, (2560, 1440), 144);
+        assert_eq!(
+            (auto_br.width, auto_br.height, auto_br.fps),
+            (2560, 1440, 60)
+        );
+        assert_eq!(auto_br.bitrate_kbps, 16_000);
+        assert!(share_preset_note_custom(0, true, 3, 60, 0).contains("1440p · 60 к/с"));
+        assert!(share_preset_note_custom(0, false, 0, 0, 0).contains("фиксированное качество"));
     }
 }

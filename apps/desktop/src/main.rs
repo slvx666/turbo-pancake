@@ -136,8 +136,8 @@ struct Args {
     media: Option<TransportPref>,
     block_udp: bool,
     share: Option<ShareSource>,
-    /// 0 = 1440p120, 1 = 1080p60, 2 = 720p30.
-    share_quality: i32,
+    /// `None` = use saved setting (`0` 1080p60, `1` 1440p30, `2` 720p30, `3` 1440p120).
+    share_quality: Option<i32>,
     fixed_quality: bool,
     watch: bool,
     watch_layer: Option<WatchLayer>,
@@ -162,10 +162,7 @@ struct Args {
 }
 
 fn parse_args() -> Args {
-    let mut out = Args {
-        share_quality: 1,
-        ..Args::default()
-    };
+    let mut out = Args::default();
     out.chat.profile = "default".into();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -260,11 +257,12 @@ fn parse_args() -> Args {
                 };
             }
             "--share-quality" => {
-                out.share_quality = match args.next().as_deref() {
-                    Some("qhd120") => 0,
+                out.share_quality = Some(match args.next().as_deref() {
+                    Some("qhd120") => 3,
+                    Some("qhd30") => 1,
                     Some("hd30") => 2,
-                    _ => 1,
-                };
+                    _ => 0,
+                });
             }
             "--fixed-quality" => out.fixed_quality = true,
             "--watch" => out.watch = true,
@@ -364,10 +362,92 @@ impl CustomApplicationHandler for FirstFrameProbe {
 }
 
 /// Device ids behind the combo box entries (index 0 = system default).
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct DeviceIds {
     inputs: Vec<String>,
     outputs: Vec<String>,
+}
+
+/// Refreshes audio input/output devices off the UI thread (deduplicated so rapid clicks
+/// or the settings poll timer never stack overlapping enumerations).
+fn spawn_device_refresh(
+    weak: slint::Weak<MainWindow>,
+    ids: Arc<Mutex<DeviceIds>>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    saved_input: String,
+    saved_output: String,
+) {
+    if busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("tp-devices".into())
+        .spawn(move || {
+            struct ClearBusy(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ClearBusy {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _guard = ClearBusy(busy);
+            let list = device::list_devices();
+            let names = |v: &[device::DeviceInfo]| {
+                std::iter::once("По умолчанию".to_string())
+                    .chain(v.iter().map(|d| d.name.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let selected = |devices: &[device::DeviceInfo], saved: &str| {
+                devices
+                    .iter()
+                    .position(|d| d.id == saved)
+                    .map_or(0, |i| i as i32 + 1)
+            };
+            let input = selected(&list.inputs, &saved_input);
+            let output = selected(&list.outputs, &saved_output);
+            let (inputs, outputs) = (names(&list.inputs), names(&list.outputs));
+            let new_ids = DeviceIds {
+                inputs: list.inputs.into_iter().map(|d| d.id).collect(),
+                outputs: list.outputs.into_iter().map(|d| d.id).collect(),
+            };
+            let ids_changed = {
+                let mut prev = ids.lock().unwrap();
+                if *prev == new_ids {
+                    false
+                } else {
+                    *prev = new_ids;
+                    true
+                }
+            };
+            let _ = weak.upgrade_in_event_loop(move |w| {
+                let same_names = |m: slint::ModelRc<slint::SharedString>, next: &[String]| {
+                    m.row_count() == next.len()
+                        && next
+                            .iter()
+                            .enumerate()
+                            .all(|(i, s)| m.row_data(i).is_some_and(|cur| cur.as_str() == s))
+                };
+                let model = |v: Vec<String>| {
+                    let v: Vec<slint::SharedString> = v.into_iter().map(Into::into).collect();
+                    slint::ModelRc::new(slint::VecModel::from(v))
+                };
+                if ids_changed || !same_names(w.get_inputs(), &inputs) {
+                    w.set_inputs(model(inputs));
+                    w.set_input_index(input);
+                } else if w.get_input_index() != input {
+                    w.set_input_index(input);
+                }
+                if ids_changed || !same_names(w.get_outputs(), &outputs) {
+                    w.set_outputs(model(outputs));
+                    w.set_output_index(output);
+                } else if w.get_output_index() != output {
+                    w.set_output_index(output);
+                }
+            });
+        });
+}
+
+thread_local! {
+    static DEVICE_WATCH: std::cell::RefCell<Option<slint::Timer>> = const { std::cell::RefCell::new(None) };
 }
 
 fn pick(ids: &[String], index: i32) -> Option<String> {
@@ -395,9 +475,14 @@ fn show_members(w: &MainWindow, members: Vec<MemberView>) {
             let kept = old
                 .iter()
                 .find(|o| o.peer_id.as_str() == m.peer_id && o.video_ssrc == ssrc && ssrc != 0);
+            let pic = messenger_ui::picture_for_peer(&m.peer_id);
             MemberRow {
                 initials: turbo_pancake_desktop::chat::initials(&m.name).into(),
                 avatar: turbo_pancake_desktop::chat::avatar_index(&m.peer_id),
+                has_picture: pic.is_some(),
+                picture: pic.unwrap_or_default(),
+                sharing: m.sharing,
+                stream_volume: m.stream_volume_pct,
                 peer_id: m.peer_id.into(),
                 name: m.name.into(),
                 speaking: m.speaking,
@@ -450,6 +535,7 @@ fn show_shares(w: &MainWindow, shares: Vec<ShareRowView>) {
                 preview: kept.map(|k| k.preview.clone()).unwrap_or_default(),
                 has_preview: kept.is_some_and(|k| k.has_preview),
                 preview_ssrc: ssrc,
+                stream_volume: s.stream_volume_pct,
             }
         })
         .collect();
@@ -478,27 +564,21 @@ fn monitor_label(m: &MonitorInfo) -> String {
     )
 }
 
-/// The share settings for a quality index (0 = 1440p120, 1 = 1080p60, 2 = 720p30),
-/// fitted to the monitor.
+/// The share settings for a unified quality index, fitted to the monitor.
 fn share_config(
     source: ShareSource,
     quality: i32,
     adaptive: bool,
     monitors: &[MonitorInfo],
 ) -> ShareConfig {
-    let mut c = match quality {
-        0 => ShareConfig::qhd120(source),
-        2 => ShareConfig::hd30(source),
-        _ => ShareConfig::hd60(source),
+    let (size, refresh) = match source {
+        ShareSource::Monitor(i) => monitors
+            .iter()
+            .find(|m| m.index == i)
+            .map_or(((0, 0), 0), |m| ((m.width, m.height), m.refresh_hz)),
+        ShareSource::Synthetic | ShareSource::Window(_) | ShareSource::Camera(_) => ((0, 0), 0),
     };
-    c.adaptive = adaptive;
-    match source {
-        ShareSource::Monitor(i) => match monitors.iter().find(|m| m.index == i) {
-            Some(m) => c.fitted((m.width, m.height), m.refresh_hz),
-            None => c,
-        },
-        ShareSource::Synthetic | ShareSource::Window(_) | ShareSource::Camera(_) => c,
-    }
+    view::share_preset(source, quality, adaptive, size, refresh)
 }
 
 /// Switches the compositor's blend-with-the-desktop mode off for a live window
@@ -552,6 +632,18 @@ fn sync_video_surface(
     s.place(0, bar, size.width as i32, size.height as i32 - bar);
     let active = target.active();
     s.show(active);
+    let vol = main.get_share_volume();
+    if (sw.get_share_volume() - vol).abs() > 0.1 {
+        sw.set_share_volume(vol);
+    }
+    let muted = main.get_share_muted();
+    if sw.get_share_muted() != muted {
+        sw.set_share_muted(muted);
+    }
+    let layer = main.get_layer_index();
+    if sw.get_layer_index() != layer {
+        sw.set_layer_index(layer);
+    }
     if active {
         // No CPU pictures arrive now: the status text is refreshed here.
         let info = main.get_viewer_info();
@@ -674,6 +766,27 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
                 let _ = w.window().with_winit_window(|ww| ww.drag_window());
             }
         });
+        let weak_main = main.as_weak();
+        win.on_share_volume_changed(move |v| {
+            if let Some(m) = weak_main.upgrade() {
+                m.set_share_volume(v);
+                m.invoke_share_volume_changed(v);
+            }
+        });
+        let weak_main = main.as_weak();
+        win.on_share_muted_changed(move |on| {
+            if let Some(m) = weak_main.upgrade() {
+                m.set_share_muted(on);
+                m.invoke_share_muted_changed(on);
+            }
+        });
+        let weak_main = main.as_weak();
+        win.on_layer_selected(move |i| {
+            if let Some(m) = weak_main.upgrade() {
+                m.set_layer_index(i);
+                m.invoke_layer_selected(i);
+            }
+        });
         if win.show().is_err() {
             return;
         }
@@ -682,6 +795,9 @@ fn open_share_window(main: &MainWindow, slot: &ShareWindowSlot, fullscreen: bool
     if let Some(w) = cell.as_ref() {
         w.set_fullscreen(fullscreen);
         w.window().set_fullscreen(fullscreen);
+        w.set_share_volume(main.get_share_volume());
+        w.set_share_muted(main.get_share_muted());
+        w.set_layer_index(main.get_layer_index());
         if pip_peer().is_none() {
             w.set_share_name(main.get_watching_name());
         }
@@ -1392,12 +1508,21 @@ fn default_name() -> String {
 
 /// Starts the session thread and wires it to the window: commands from callbacks,
 /// snapshots into properties (via the event loop), device lists from a helper thread.
-/// Trust for `wss://` / `https://`: the CA from `--server-ca`, else the web PKI.
-fn client_tls(args: &Args) -> Result<turbo_pancake_messenger_client::api::TlsConfig, String> {
-    match &args.server_ca {
+/// Trust for `wss://` / `https://`: `--server-ca`, else saved `server_ca`, else built-in CA,
+/// else the public web PKI.
+fn client_tls(
+    args: &Args,
+    settings: &AppSettings,
+) -> Result<turbo_pancake_messenger_client::api::TlsConfig, String> {
+    let ca_path = args
+        .server_ca
+        .as_deref()
+        .or_else(|| (!settings.server_ca.is_empty()).then_some(settings.server_ca.as_str()));
+    match ca_path {
         Some(path) => {
-            let pem = std::fs::read(path).map_err(|e| format!("--server-ca: {e}"))?;
-            turbo_pancake_tls::client_config(Some(&pem)).map_err(|e| format!("--server-ca: {e}"))
+            let pem = std::fs::read(path).map_err(|e| format!("Файл CA ({path}): {e}"))?;
+            turbo_pancake_tls::client_config(Some(&pem))
+                .map_err(|e| format!("Файл CA ({path}): {e}"))
         }
         None if !DEFAULT_SERVER_CA.is_empty() => {
             turbo_pancake_tls::client_config(Some(DEFAULT_SERVER_CA))
@@ -1412,10 +1537,11 @@ const DEFAULT_SERVER: Option<&str> = option_env!("TURBO_PANCAKE_DEFAULT_SERVER")
 static DEFAULT_SERVER_CA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/default-server-ca.pem"));
 
-/// `--server`, else the built-in server, else a local server.
-fn server_url(args: &Args) -> String {
+/// `--server`, else saved `server_url`, else the built-in server, else a local server.
+fn server_url(args: &Args, settings: &AppSettings) -> String {
     args.server
         .clone()
+        .or_else(|| (!settings.server_url.is_empty()).then(|| settings.server_url.clone()))
         .or_else(|| DEFAULT_SERVER.filter(|s| !s.is_empty()).map(str::to_string))
         .unwrap_or_else(|| "ws://127.0.0.1:7878/v1/signal".to_string())
 }
@@ -1446,11 +1572,11 @@ fn start_session(
 ) -> Option<Session> {
     let name = args.name.clone().unwrap_or_else(default_name);
     window.set_user_name(name.as_str().into());
-    let server = server_url(args);
+    let server = server_url(args, loaded);
     let mut cfg = SessionConfig::new(server, name);
     cfg.tls = tls;
     cfg.defer_signaling = args.room.is_none() && args.share.is_none();
-    cfg.engine.muted = args.mute;
+    cfg.engine.muted = args.mute || loaded.muted;
     cfg.engine.input = (!loaded.input_device.is_empty()).then(|| loaded.input_device.clone());
     cfg.engine.output = (!loaded.output_device.is_empty()).then(|| loaded.output_device.clone());
     cfg.engine.dsp = processing(loaded);
@@ -1461,18 +1587,24 @@ fn start_session(
     cfg.recv_loss = args.recv_loss;
     cfg.transport = args.media.unwrap_or(TransportPref::Auto);
     cfg.block_udp = args.block_udp;
-    cfg.share_audio = !args.share_no_audio;
+    cfg.share_audio = if args.share_no_audio {
+        false
+    } else {
+        loaded.share_audio
+    };
     if let Some(n) = args.max_previews {
         cfg.max_previews = n;
     }
     window.set_share_audio(cfg.share_audio);
-    window.set_muted(args.mute);
+    window.set_muted(cfg.engine.muted);
+    window.set_deafened(loaded.deafened);
     window.set_ns(loaded.noise_suppression);
     window.set_aec(loaded.echo_cancellation);
     window.set_auto_gain(loaded.auto_gain);
     window.set_input_profile(loaded.input_profile.index());
     window.set_input_gain(f32::from(loaded.input_gain));
     window.set_share_volume(f32::from(loaded.share_volume));
+    window.set_share_muted(loaded.share_muted);
     window.set_voice_activation(cfg.engine.voice_gate.is_some());
     window.set_vad_threshold(loaded.vad_threshold as f32);
     if let Some(g) = args.voice_gate {
@@ -1485,15 +1617,27 @@ fn start_session(
         monitors.iter().map(|m| monitor_label(m).into()).collect();
     window.set_monitors(slint::ModelRc::new(slint::VecModel::from(labels)));
     window.set_shares(slint::ModelRc::new(slint::VecModel::<ShareRow>::default()));
-    window.set_quality_index(args.share_quality);
-    window.set_adaptive(!args.fixed_quality);
-    window.set_previews_visible(
-        !args.no_previews && (!cfg.defer_signaling || args.max_previews.is_some()),
-    );
-    window.set_layer_index(match args.watch_layer {
-        Some(WatchLayer::High) => 1,
-        Some(WatchLayer::Low) => 2,
-        _ => 0,
+    let initial_quality = args.share_quality.unwrap_or(loaded.share_quality as i32);
+    let initial_adaptive = if args.fixed_quality {
+        false
+    } else {
+        loaded.share_adaptive
+    };
+    let initial_previews = !args.no_previews
+        && loaded.previews_visible
+        && (!cfg.defer_signaling || args.max_previews.is_some());
+    let initial_layer = args.watch_layer.unwrap_or(match loaded.watch_layer {
+        1 => WatchLayer::High,
+        2 => WatchLayer::Low,
+        _ => WatchLayer::Auto,
+    });
+    window.set_quality_index(initial_quality);
+    window.set_adaptive(initial_adaptive);
+    window.set_previews_visible(initial_previews);
+    window.set_layer_index(match initial_layer {
+        WatchLayer::High => 1,
+        WatchLayer::Low => 2,
+        WatchLayer::Auto => 0,
     });
 
     let weak = window.as_weak();
@@ -1576,6 +1720,10 @@ fn start_session(
             w.set_mic_level(v.mic_level);
             w.set_self_speaking(v.speaking);
             w.set_deafened(v.deafened);
+            w.set_share_muted(v.share_muted);
+            if (w.get_share_volume() - v.share_volume_pct).abs() > 0.5 {
+                w.set_share_volume(v.share_volume_pct);
+            }
             w.set_dsp_available(v.dsp_available);
             show_members(&w, v.members);
             w.set_sharing(v.sharing);
@@ -1636,6 +1784,7 @@ fn start_session(
     let tx = session.sender();
     window.on_mute_changed(move |m| {
         tx.send(Command::SetMuted(m));
+        audio_setting(move |s| s.muted = m);
     });
     // The custom input profile's switches (the presets set all three at once).
     let (tx, weak) = (session.sender(), window.as_weak());
@@ -1683,11 +1832,44 @@ fn start_session(
     window.on_mic_test_changed(move |on| {
         tx.send(Command::MicTest(on));
     });
-    let tx = session.sender();
+    let (tx, weak) = (session.sender(), window.as_weak());
     window.on_share_volume_changed(move |v| {
         let v = v.clamp(0.0, 200.0);
-        tx.send(Command::SetShareVolume(v / 100.0));
-        audio_setting(move |s| s.share_volume = v.round() as u8);
+        let pct = v.round() as u8;
+        let watching = weak
+            .upgrade()
+            .map(|w| w.get_watching().to_string())
+            .unwrap_or_default();
+        if !watching.is_empty() {
+            tx.send(Command::SetStreamVolume(watching.clone(), v / 100.0));
+            if let Some(uid) = messenger_ui::user_id_for_peer(&watching) {
+                audio_setting(move |s| s.set_stream_volume(&uid, pct));
+            } else {
+                audio_setting(move |s| s.share_volume = pct);
+            }
+        } else {
+            tx.send(Command::SetShareVolume(v / 100.0));
+            audio_setting(move |s| s.share_volume = pct);
+        }
+    });
+    let tx = session.sender();
+    window.on_share_muted_changed(move |on| {
+        tx.send(Command::SetShareMuted(on));
+        audio_setting(move |s| s.share_muted = on);
+    });
+    let (tx, weak) = (session.sender(), window.as_weak());
+    window.on_stream_volume_changed(move |peer, v| {
+        let v = v.clamp(0.0, 200.0);
+        let pct = v.round() as u8;
+        tx.send(Command::SetStreamVolume(peer.to_string(), v / 100.0));
+        if let Some(w) = weak.upgrade()
+            && w.get_watching() == peer
+        {
+            w.set_share_volume(v);
+        }
+        if let Some(uid) = messenger_ui::user_id_for_peer(peer.as_str()) {
+            audio_setting(move |s| s.set_stream_volume(&uid, pct));
+        }
     });
     // "Сбросить настройки голоса": default devices, volumes, profile, always sending.
     let (tx, weak) = (session.sender(), window.as_weak());
@@ -1744,10 +1926,16 @@ fn start_session(
     let tx = session.sender();
     window.on_deafen_changed(move |on| {
         tx.send(Command::SetDeafened(on));
+        audio_setting(move |s| s.deafened = on);
     });
     let tx = session.sender();
     window.on_member_volume_changed(move |peer, v| {
+        let v = v.clamp(0.0, 200.0);
         tx.send(Command::SetMemberVolume(peer.to_string(), v / 100.0));
+        if let Some(uid) = messenger_ui::user_id_for_peer(peer.as_str()) {
+            let pct = v.round() as u8;
+            audio_setting(move |s| s.set_member_volume(&uid, pct));
+        }
     });
     let tx = session.sender();
     window.on_vad_changed(move |on, threshold| {
@@ -1758,23 +1946,39 @@ fn start_session(
             s.vad_threshold = threshold.round() as i32;
         });
     });
-    let tx = session.sender();
+    let (tx, weak) = (session.sender(), window.as_weak());
     let indexes: Vec<usize> = monitors.iter().map(|m| m.index).collect();
     let list = monitors.clone();
     window.on_start_share(move |monitor, quality, adaptive| {
         let Some(index) = usize::try_from(monitor).ok().and_then(|i| indexes.get(i)) else {
             return;
         };
+        let q = quality.clamp(0, 3);
+        if let Some(w) = weak.upgrade() {
+            let x = w.global::<X3>();
+            x.set_picker_quality(q);
+            x.set_picker_adaptive(adaptive);
+            x.set_picker_quality_note(view::share_preset_note(q, adaptive).into());
+        }
+        audio_setting(move |s| {
+            s.share_quality = q as u32;
+            s.share_adaptive = adaptive;
+        });
+        tx.send(Command::SetShareAudioSource(
+            turbo_pancake_media_audio::system::SystemAudioSource::AllExceptSelf,
+        ));
         tx.send(Command::StartShare(share_config(
             ShareSource::Monitor(*index),
-            quality,
+            q,
             adaptive,
             &list,
         )));
     });
     let tx = session.sender();
     window.on_layer_selected(move |i| {
-        tx.send(Command::SetWatchLayer(match i {
+        let clamped = i.clamp(0, 2) as u32;
+        audio_setting(move |s| s.watch_layer = clamped);
+        tx.send(Command::SetWatchLayer(match clamped {
             1 => WatchLayer::High,
             2 => WatchLayer::Low,
             _ => WatchLayer::Auto,
@@ -1785,6 +1989,7 @@ fn start_session(
         .max_previews
         .unwrap_or(SessionConfig::new("", "").max_previews);
     window.on_previews_changed(move |visible, page| {
+        audio_setting(move |s| s.previews_visible = visible);
         tx.send(Command::SetPreviews {
             visible,
             first: usize::try_from(page).unwrap_or(0) * per_page,
@@ -1794,8 +1999,12 @@ fn start_session(
     window.on_stop_share(move || {
         tx.send(Command::StopShare);
     });
-    let tx = session.sender();
+    let (tx, weak) = (session.sender(), window.as_weak());
     window.on_share_audio_changed(move |on| {
+        if let Some(w) = weak.upgrade() {
+            w.global::<X3>().set_picker_audio(on);
+        }
+        audio_setting(move |s| s.share_audio = on);
         tx.send(Command::SetShareAudio(on));
     });
     let (tx, watch_window) = (session.sender(), window.as_weak());
@@ -1817,42 +2026,39 @@ fn start_session(
     }
 
     // Device enumeration can take a while (WASAPI, PulseAudio): keep it off the UI thread.
-    let saved_input = loaded.input_device.clone();
-    let saved_output = loaded.output_device.clone();
-    let weak = window.as_weak();
-    let _ = std::thread::Builder::new()
-        .name("tp-devices".into())
-        .spawn(move || {
-            let list = device::list_devices();
-            let names = |v: &[device::DeviceInfo]| {
-                std::iter::once("По умолчанию".to_string())
-                    .chain(v.iter().map(|d| d.name.clone()))
-                    .collect::<Vec<_>>()
-            };
-            let selected = |devices: &[device::DeviceInfo], saved: &str| {
-                devices
-                    .iter()
-                    .position(|d| d.id == saved)
-                    .map_or(0, |i| i as i32 + 1)
-            };
-            let input = selected(&list.inputs, &saved_input);
-            let output = selected(&list.outputs, &saved_output);
-            let (inputs, outputs) = (names(&list.inputs), names(&list.outputs));
-            *ids.lock().unwrap() = DeviceIds {
-                inputs: list.inputs.into_iter().map(|d| d.id).collect(),
-                outputs: list.outputs.into_iter().map(|d| d.id).collect(),
-            };
-            let _ = weak.upgrade_in_event_loop(move |w| {
-                let model = |v: Vec<String>| {
-                    let v: Vec<slint::SharedString> = v.into_iter().map(Into::into).collect();
-                    slint::ModelRc::new(slint::VecModel::from(v))
-                };
-                w.set_inputs(model(inputs));
-                w.set_outputs(model(outputs));
-                w.set_input_index(input);
-                w.set_output_index(output);
-            });
-        });
+    // Auto-refresh runs on a 3 s timer only while Settings → «Голос и видео» is open, plus
+    // on opening device menus or clicking «Обновить».
+    let device_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    spawn_device_refresh(
+        window.as_weak(),
+        ids.clone(),
+        device_busy.clone(),
+        loaded.input_device.clone(),
+        loaded.output_device.clone(),
+    );
+    let (weak, map, busy) = (window.as_weak(), ids.clone(), device_busy.clone());
+    window.on_refresh_audio_devices(move || {
+        let (saved_in, saved_out) = app_settings_snapshot()
+            .map(|s| (s.input_device, s.output_device))
+            .unwrap_or_default();
+        spawn_device_refresh(weak.clone(), map.clone(), busy.clone(), saved_in, saved_out);
+    });
+    let (weak, map, busy) = (window.as_weak(), ids.clone(), device_busy);
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_secs(3),
+        move || {
+            let Some(w) = weak.upgrade() else { return };
+            if w.get_app_settings_open() && w.get_settings_section() == 3 {
+                let (saved_in, saved_out) = app_settings_snapshot()
+                    .map(|s| (s.input_device, s.output_device))
+                    .unwrap_or_default();
+                spawn_device_refresh(w.as_weak(), map.clone(), busy.clone(), saved_in, saved_out);
+            }
+        },
+    );
+    DEVICE_WATCH.with_borrow_mut(|slot| *slot = Some(timer));
 
     let volume = args
         .remote_volume
@@ -1860,10 +2066,30 @@ fn start_session(
         .clamp(0.0, 200.0);
     window.set_remote_volume(volume);
     session.send(Command::SetRemoteVolume(volume / 100.0));
+    session.send(Command::SetDeafened(loaded.deafened));
+    if !loaded.member_volumes.is_empty() {
+        session.send(Command::SetSavedUserVolumes(
+            loaded
+                .member_volumes
+                .iter()
+                .map(|(u, pct)| (u.clone(), f32::from(*pct) / 100.0))
+                .collect(),
+        ));
+    }
+    if !loaded.stream_volumes.is_empty() {
+        session.send(Command::SetSavedStreamVolumes(
+            loaded
+                .stream_volumes
+                .iter()
+                .map(|(u, pct)| (u.clone(), f32::from(*pct) / 100.0))
+                .collect(),
+        ));
+    }
     session.send(Command::SetInputGain(f32::from(loaded.input_gain) / 100.0));
     session.send(Command::SetShareVolume(
         f32::from(loaded.share_volume) / 100.0,
     ));
+    session.send(Command::SetShareMuted(loaded.share_muted));
     if let Some(room) = &args.room {
         window.set_room_text(room.as_str().into());
         session.send(Command::Join(room.clone()));
@@ -1876,15 +2102,13 @@ fn start_session(
         }
         session.send(Command::StartShare(share_config(
             source,
-            args.share_quality,
-            !args.fixed_quality,
+            initial_quality,
+            initial_adaptive,
             &monitors,
         )));
     }
-    if let Some(layer) = args.watch_layer {
-        session.send(Command::SetWatchLayer(layer));
-    }
-    if args.no_previews {
+    session.send(Command::SetWatchLayer(initial_layer));
+    if !initial_previews {
         session.send(Command::SetPreviews {
             visible: false,
             first: 0,
@@ -2015,21 +2239,125 @@ fn main() -> Result<(), slint::PlatformError> {
         )
         .into(),
     );
-    let tls = match client_tls(&args) {
+    let server = server_url(&args, &settings);
+    let server_http = turbo_pancake_desktop::chat::http_base(&server);
+    window.set_server_label(turbo_pancake_desktop::chat::server_label(&server_http).into());
+    window.set_server_url_input(if !settings.server_url.is_empty() {
+        settings.server_url.as_str().into()
+    } else if DEFAULT_SERVER.is_some_and(|s| !s.is_empty()) {
+        server.as_str().into()
+    } else {
+        "".into()
+    });
+    window.set_server_ca_input(settings.server_ca.as_str().into());
+    let tls = match client_tls(&args, &settings) {
         Ok(t) => Some(t),
         Err(e) => {
             // A broken trust file must not fall back to anything: nothing connects.
             window.set_call_error(e.clone().into());
             window.set_auth_error(e.into());
+            window.set_server_settings_open(true);
             None
         }
     };
+    let looks_unconfigured = server_http.contains("127.0.0.1")
+        && !args.dev_room
+        && args.room.is_none()
+        && args.share.is_none()
+        && args.smoke_exit_after_ms.is_none()
+        && args.snapshot.is_none()
+        && args.chat.login.is_none();
+    if looks_unconfigured {
+        window.set_server_settings_open(true);
+        window.set_server_notice(
+            "В сборке с GitHub адрес сервера не встроен. Укажите адрес сервера (wss://...) и, если нужен приватный сертификат, файл ca.pem.".into(),
+        );
+    }
+    let settings_save_path = app_settings::path(&args.chat.profile);
+    let save_fallback = settings.clone();
+    let weak = window.as_weak();
+    window.on_pick_server_ca(move || {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Выберите сертификат сервера (ca.pem)")
+            .add_filter("PEM / CRT", &["pem", "crt", "cer"])
+            .pick_file()
+            && let Some(w) = weak.upgrade()
+        {
+            w.set_server_ca_input(path.to_string_lossy().into_owned().into());
+        }
+    });
+    let weak = window.as_weak();
+    window.on_save_server(move |raw_url, raw_ca| {
+        let Some(w) = weak.upgrade() else { return };
+        let url_trimmed = raw_url.trim();
+        let normalized = if url_trimmed.is_empty() {
+            String::new()
+        } else {
+            match turbo_pancake_desktop::chat::normalize_server_url(url_trimmed) {
+                Ok(u) => u,
+                Err(e) => {
+                    w.set_server_notice(e.into());
+                    return;
+                }
+            }
+        };
+        let ca_trimmed = raw_ca.trim().to_owned();
+        if !ca_trimmed.is_empty() {
+            let pem = match std::fs::read(&ca_trimmed) {
+                Ok(b) => b,
+                Err(e) => {
+                    w.set_server_notice(format!("Не удалось прочитать ca.pem: {e}").into());
+                    return;
+                }
+            };
+            if let Err(e) = turbo_pancake_tls::client_config(Some(&pem)) {
+                w.set_server_notice(format!("Неверный файл ca.pem: {e}").into());
+                return;
+            }
+        }
+        let saved_via_shared = AUDIO_SETTINGS.with_borrow(|slot| slot.is_some());
+        if saved_via_shared {
+            let url_save = normalized.clone();
+            let ca_save = ca_trimmed.clone();
+            audio_setting(move |s| {
+                s.server_url = url_save;
+                s.server_ca = ca_save;
+            });
+        } else if let Some(path) = &settings_save_path {
+            let mut s = save_fallback.clone();
+            s.server_url = normalized.clone();
+            s.server_ca = ca_trimmed.clone();
+            if let Err(e) = s.save(path) {
+                w.set_server_notice(format!("Не удалось сохранить настройки: {e}").into());
+                return;
+            }
+        }
+        let shown = if normalized.is_empty() {
+            DEFAULT_SERVER
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ws://127.0.0.1:7878/v1/signal")
+                .to_owned()
+        } else {
+            normalized.clone()
+        };
+        w.set_server_url_input(normalized.into());
+        w.set_server_ca_input(ca_trimmed.into());
+        w.set_server_label(
+            turbo_pancake_desktop::chat::server_label(&turbo_pancake_desktop::chat::http_base(
+                &shown,
+            ))
+            .into(),
+        );
+        w.set_auth_error("".into());
+        w.set_server_notice(
+            "Сохранено. Перезапустите приложение, чтобы подключиться к новому серверу.".into(),
+        );
+    });
     let session = tls
         .clone()
         .and_then(|t| start_session(&window, &args, started, Some(t), &settings));
     // A scripted call opens on the voice room; otherwise sign-in / conversations first.
     window.set_voice_selected(args.room.is_some() || args.share.is_some());
-    let server = server_url(&args);
     if let Some(t) = tls.clone() {
         update_ui::start(
             &window,

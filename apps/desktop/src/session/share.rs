@@ -102,13 +102,32 @@ impl Core {
     pub(super) fn sync_system_audio(&mut self) {
         let want = self.share.is_some() && self.cfg.share_audio;
         if !want {
+            self.audio_retry_at = None;
             if let Some(c) = self.system_audio.take() {
                 c.stop();
             }
             return;
         }
-        if self.system_audio.is_some() {
-            return;
+        if let Some(c) = &self.system_audio {
+            if c.is_running() {
+                return;
+            }
+            let err = c.stats().error;
+            if let Some(old) = self.system_audio.take() {
+                old.stop();
+            }
+            if let Some(delay) = self.audio_restarts.next(Instant::now()) {
+                self.audio_retry_at = Some(Instant::now() + delay);
+                if let Some(e) = err {
+                    self.snap.last_error =
+                        Some(format!("звук трансляции прерван ({e}), перезапуск…"));
+                }
+                return;
+            }
+            if let Some(e) = err {
+                self.snap.last_error = Some(format!("звук трансляции: {e}"));
+                return;
+            }
         }
         let route = self.share_audio_route.clone();
         let source = self.share_audio_source;
@@ -209,17 +228,17 @@ impl Core {
         let dropped = drops > s.pacing_drops;
         s.pacing_drops = drops;
         // Receiver reports count repaired packets as received, so with retransmission
-        // they show little of a lossy uplink: the share of packets the server asked to
-        // repeat (NACKs) is the other loss signal.
+        // they show little of a severely lossy uplink. Only treat a high NACK ratio over a
+        // large sample as congestion so normal reordering / single repairs never tank quality.
         let (n0, p0) = s.nacks;
         let (n1, p1) = (stats.video_nacks_received, stats.video_packets_sent);
         s.nacks = (n1, p1);
-        // Only over enough packets: at low rates one NACK per repair round is a lot.
-        let nack_ratio =
-            (p1 >= p0 + 100 && n1 >= n0 && p0 > 0).then(|| (n1 - n0) as f32 / (p1 - p0) as f32);
+        let nack_ratio = (p1 >= p0 + 200 && n1 >= n0 && p0 > 0)
+            .then(|| (n1 - n0) as f32 / (p1 - p0) as f32)
+            .filter(|&r| r >= 0.08);
         let loss = match (stats.video_egress_loss, nack_ratio) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
+            (Some(a), Some(b)) => Some(a.max(b * 0.8)),
+            (a, b) => a.or(b.map(|r| r * 0.8)),
         };
         let Some(t) = adapter.update(Instant::now(), loss, dropped) else {
             return;

@@ -32,6 +32,9 @@ pub struct X2State {
     pub server: Option<ServerInfo>,
     /// Round avatar pictures by (hash, group shape).
     avatars: HashMap<(String, bool), slint::Image>,
+    /// Downloaded avatar files by hash (so group square shape can be rendered later
+    /// without re-fetching).
+    avatar_files: HashMap<String, PathBuf>,
     avatar_requested: HashSet<String>,
     group_shapes: HashSet<String>,
     friends: Vec<v1::User>,
@@ -129,22 +132,43 @@ fn image(px: &pictures::Pixels) -> slint::Image {
 
 // ---- Avatars ----
 
-/// The round picture for `hash` (`None` until it is loaded; asks for it once).
+/// The round (or square for groups) picture for `hash` (`None` until it is loaded; asks for it once).
 pub fn avatar(hash: &str, group: bool) -> Option<slint::Image> {
     if hash.is_empty() {
         return None;
     }
-    let found = STATE.with_borrow(|s| s.x.avatars.get(&(hash.to_owned(), group)).cloned());
+    let (found, existing_path) = STATE.with_borrow(|s| {
+        (
+            s.x.avatars.get(&(hash.to_owned(), group)).cloned(),
+            s.x.avatar_files.get(hash).cloned(),
+        )
+    });
     if found.is_some() {
         return found;
     }
-    let ask = STATE.with_borrow_mut(|s| {
-        if group {
+    if group {
+        STATE.with_borrow_mut(|s| {
             s.x.group_shapes.insert(hash.to_owned());
+        });
+    }
+    if !has("avatars") {
+        // Do not mark requested before the server confirms avatar support (otherwise a
+        // cached SignedIn before Update::Server permanently poisons the hash).
+        return None;
+    }
+    if let Some(path) = existing_path {
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Some(p) = pictures::avatar(&bytes, 128, group)
+        {
+            let img = image(&p);
+            STATE.with_borrow_mut(|s| {
+                s.x.avatars.insert((hash.to_owned(), group), img.clone());
+            });
+            return Some(img);
         }
-        s.x.avatar_requested.insert(hash.to_owned())
-    });
-    if ask && has("avatars") {
+    }
+    let ask = STATE.with_borrow_mut(|s| s.x.avatar_requested.insert(hash.to_owned()));
+    if ask {
         svc(Command::FetchAvatar {
             hash: hash.to_owned(),
             size: turbo_pancake_protocol::AVATAR_LARGE,
@@ -154,10 +178,19 @@ pub fn avatar(hash: &str, group: bool) -> Option<slint::Image> {
 }
 
 pub fn avatar_ready(w: &MainWindow, hash: String, path: PathBuf) {
-    let group = STATE.with_borrow(|s| s.x.group_shapes.contains(&hash));
+    let group = STATE.with_borrow_mut(|s| {
+        s.x.avatar_files.insert(hash.clone(), path.clone());
+        s.x.group_shapes.contains(&hash)
+    });
     let weak = w.as_weak();
     std::thread::spawn(move || {
         let Ok(bytes) = std::fs::read(&path) else {
+            let _ = weak.upgrade_in_event_loop(move |_| {
+                STATE.with_borrow_mut(|s| {
+                    s.x.avatar_requested.remove(&hash);
+                    s.x.avatar_files.remove(&hash);
+                });
+            });
             return;
         };
         let round = pictures::avatar(&bytes, 128, false);
@@ -173,6 +206,10 @@ pub fn avatar_ready(w: &MainWindow, hash: String, path: PathBuf) {
                 }
                 if let Some(p) = &square {
                     s.x.avatars.insert((hash.clone(), true), image(p));
+                }
+                if round.is_none() && square.is_none() {
+                    s.x.avatar_requested.remove(&hash);
+                    s.x.avatar_files.remove(&hash);
                 }
             });
             refresh_all(&w);
@@ -247,7 +284,7 @@ pub fn server(w: &MainWindow, info: &ServerInfo) {
     if info.has("friends") {
         svc(Command::LoadFriends);
     }
-    show_self(w);
+    refresh_all(w);
 }
 
 /// The header's picture and "Избранное" for the open chat.
@@ -1319,9 +1356,12 @@ fn play_voice(w: &MainWindow, key: &str) {
 
 fn start_player(w: &MainWindow, key: &str, path: &std::path::Path) {
     let speed = w.global::<X2>().get_play_speed() as f32 / 100.0;
+    let output = crate::app_settings_snapshot()
+        .map(|s| s.output_device)
+        .filter(|id| !id.is_empty());
     let started = std::fs::read(path)
         .map_err(|e| e.to_string())
-        .and_then(|ogg| Player::start(ogg, None, speed).map_err(|e| e.to_string()));
+        .and_then(|ogg| Player::start(ogg, output, speed).map_err(|e| e.to_string()));
     match started {
         Ok(p) => {
             PLAYER.with_borrow_mut(|slot| *slot = Some((key.to_owned(), p)));
@@ -2134,16 +2174,14 @@ pub fn wire(window: &MainWindow, service: &Rc<Service>) {
             })
             .collect::<Vec<_>>()
             .join("\n\n");
-        let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
-        w.set_chat_notice(
-            if ok.is_ok() {
-                "Скопировано"
-            } else {
-                "Не удалось скопировать"
-            }
-            .into(),
-        );
+        super::copy_text(&w, &text);
         clear_selection(&w);
+    });
+    let weak = window.as_weak();
+    x.on_copy_text(move |text| {
+        if let Some(w) = weak.upgrade() {
+            super::copy_text(&w, &text);
+        }
     });
     let weak = window.as_weak();
     x.on_selection_delete(move |for_all| {
@@ -2419,7 +2457,10 @@ pub fn wire(window: &MainWindow, service: &Rc<Service>) {
             return;
         }
         stop_voice(&w);
-        match Recorder::start(None) {
+        let input = crate::app_settings_snapshot()
+            .map(|s| s.input_device)
+            .filter(|id| !id.is_empty());
+        match Recorder::start(input) {
             Ok(r) => {
                 RECORDER.with_borrow_mut(|slot| *slot = Some(r));
                 let x = w.global::<X2>();

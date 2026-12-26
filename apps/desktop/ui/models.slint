@@ -6,6 +6,11 @@ export struct MemberRow {
     info: string,
     initials: string,
     avatar: int,
+    picture: image,
+    has-picture: bool,
+    // Active screen share and its independent local volume (0–200 %).
+    sharing: bool,
+    stream-volume: float,
     // 2.x phase 3.5: their camera's newest picture while their tile receives it.
     video: image,
     has-video: bool,
@@ -20,6 +25,8 @@ export struct ShareRow {
     preview: image,
     has-preview: bool,
     preview-ssrc: int,
+    // Independent local stream volume (0–200 %).
+    stream-volume: float,
 }
 
 // One emoji's reactions under a bubble (2.x phase 2).
@@ -143,6 +150,8 @@ export struct BlockedRow {
     username: string,
     initials: string,
     avatar: int,
+    picture: image,
+    has-picture: bool,
 }
 
 // A member in the right panel (FEATURES_PLAN 2.1): presence, voice, creator mark.
@@ -209,5 +218,7 @@ export struct FriendPick {
     name: string,
     initials: string,
     avatar: int,
+    picture: image,
+    has-picture: bool,
     picked: bool,
 }

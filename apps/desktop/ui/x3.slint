@@ -54,19 +54,37 @@ export global X3 {
     in-out property <[ShareSourceRow]> screens;
     in-out property <[ShareSourceRow]> windows;
     in-out property <string> picker-selected;
+    in-out property <bool> picker-selected-window;
     in-out property <bool> picker-audio: true;
+    // Window audio mode when picker-audio is on: false = app only, true = whole computer.
+    in-out property <bool> picker-whole-mode;
     // What "with sound" sends for the selection; empty while nothing is selected.
     in-out property <string> picker-audio-note;
     // The window's own sound cannot be captured: offer the whole computer's sound.
     in-out property <bool> picker-audio-unavailable;
-    // 0 auto, 1 clarity, 2 60 fps, 3 120 fps.
+    // 0: 1080p60, 1: 1440p30 (clarity), 2: 720p30 (eco), 3: 1440p120.
     in-out property <int> picker-quality;
+    // Custom Discord-style overrides (0 = follow preset / auto).
+    in-out property <int> picker-res;
+    in-out property <int> picker-fps;
+    in-out property <int> picker-bitrate;
+    in-out property <bool> picker-adaptive: true;
+    in-out property <string> picker-quality-note;
     callback picker-opened();
     callback picker-closed();
+    callback picker-refresh();
     callback picker-select(string);
     callback picker-start();
     // Share the selected window with the whole computer's sound instead.
     callback picker-whole-audio();
+    callback picker-quality-changed(int);
+    callback picker-res-changed(int);
+    callback picker-fps-changed(int);
+    callback picker-bitrate-changed(int);
+    callback picker-adaptive-changed(bool);
+    callback picker-audio-changed(bool);
+    callback picker-whole-mode-changed(bool);
+    callback picker-tab-changed(int);
 
     // ---- Group voice (3.1) ----
     in-out property <[VoiceMemberRow]> voice-members;
@@ -163,9 +181,10 @@ component Dialog inherits Rectangle {
 component Segment inherits Rectangle {
     in property <string> text;
     in property <bool> selected;
+    in property <length> pad-x: 12px;
     callback clicked;
     height: 30px;
-    min-width: label.preferred-width + 24px;
+    min-width: label.preferred-width + root.pad-x * 2;
     border-radius: 6px;
     background: root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
     accessible-role: tab;
@@ -241,16 +260,17 @@ component SourceTile inherits Rectangle {
 
 // "Показать экран или окно" (FEATURES_PLAN 2.5, 3.4): live thumbnails while it is open.
 export component SharePicker inherits Dialog {
-    box-width: 720px;
-    box-height: 600px;
+    box-width: 760px;
+    box-height: 690px;
     close => {
         X3.picker-open = false;
         X3.picker-closed();
     }
     VerticalLayout {
         padding: 18px;
-        spacing: 12px;
+        spacing: 10px;
         HorizontalLayout {
+            spacing: 4px;
             Text {
                 text: "Показать экран или окно";
                 color: Theme.text-strong;
@@ -258,6 +278,11 @@ export component SharePicker inherits Dialog {
                 font-weight: 700;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
+            }
+            IconButton {
+                icon: Icons.retry;
+                tooltip: "Обновить список окон и экранов";
+                clicked => { X3.picker-refresh(); }
             }
             IconButton {
                 icon: Icons.close;
@@ -271,12 +296,18 @@ export component SharePicker inherits Dialog {
             Segment {
                 text: "Экраны";
                 selected: X3.picker-tab == 0;
-                clicked => { X3.picker-tab = 0; }
+                clicked => {
+                    X3.picker-tab = 0;
+                    X3.picker-tab-changed(0);
+                }
             }
             Segment {
                 text: "Окна";
                 selected: X3.picker-tab == 1;
-                clicked => { X3.picker-tab = 1; }
+                clicked => {
+                    X3.picker-tab = 1;
+                    X3.picker-tab-changed(1);
+                }
             }
         }
         sv := ScrollView {
@@ -311,6 +342,7 @@ export component SharePicker inherits Dialog {
                 y: (parent.height - self.height) / 2;
                 checked <=> X3.picker-audio;
                 label: "Со звуком";
+                toggled(on) => { X3.picker-audio-changed(on); }
             }
             VerticalLayout {
                 alignment: center;
@@ -328,6 +360,29 @@ export component SharePicker inherits Dialog {
                     wrap: word-wrap;
                 }
             }
+            if X3.picker-selected-window && X3.picker-audio && !X3.picker-audio-unavailable: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    border-radius: 8px;
+                    background: Theme.bg-input;
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 2px;
+                        Segment {
+                            text: "Окно";
+                            pad-x: 8px;
+                            selected: !X3.picker-whole-mode;
+                            clicked => { X3.picker-whole-mode-changed(false); }
+                        }
+                        Segment {
+                            text: "Весь ПК";
+                            pad-x: 8px;
+                            selected: X3.picker-whole-mode;
+                            clicked => { X3.picker-whole-mode-changed(true); }
+                        }
+                    }
+                }
+            }
             if X3.picker-audio-unavailable: VerticalLayout {
                 alignment: center;
                 AppButton {
@@ -337,38 +392,121 @@ export component SharePicker inherits Dialog {
                 }
             }
         }
-        HorizontalLayout {
+        VerticalLayout {
             spacing: 8px;
-            Text {
-                text: "Качество";
-                color: Theme.text-muted;
-                font-size: 13px;
-                vertical-alignment: center;
-            }
-            Rectangle {
-                border-radius: 8px;
-                background: Theme.bg-input;
-                HorizontalLayout {
-                    padding: 3px;
-                    spacing: 2px;
-                    Segment { text: "Авто"; selected: X3.picker-quality == 0; clicked => { X3.picker-quality = 0; } }
-                    Segment { text: "Чёткость"; selected: X3.picker-quality == 1; clicked => { X3.picker-quality = 1; } }
-                    Segment { text: "60 к/с"; selected: X3.picker-quality == 2; clicked => { X3.picker-quality = 2; } }
-                    Segment { text: "120 к/с"; selected: X3.picker-quality == 3; clicked => { X3.picker-quality = 3; } }
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Пресет";
+                    color: Theme.text-muted;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    border-radius: 8px;
+                    background: Theme.bg-input;
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 2px;
+                        Segment { text: "Игры · 1080p60"; pad-x: 8px; selected: X3.picker-res == 0 && X3.picker-fps == 0 && X3.picker-bitrate == 0 && X3.picker-quality == 0; clicked => { X3.picker-quality-changed(0); } }
+                        Segment { text: "Текст · 1440p30"; pad-x: 8px; selected: X3.picker-res == 0 && X3.picker-fps == 0 && X3.picker-bitrate == 0 && X3.picker-quality == 1; clicked => { X3.picker-quality-changed(1); } }
+                        Segment { text: "Экономия · 720p"; pad-x: 8px; selected: X3.picker-res == 0 && X3.picker-fps == 0 && X3.picker-bitrate == 0 && X3.picker-quality == 2; clicked => { X3.picker-quality-changed(2); } }
+                        Segment { text: "Макс · 1440p120"; pad-x: 8px; selected: X3.picker-res == 0 && X3.picker-fps == 0 && X3.picker-bitrate == 0 && X3.picker-quality == 3; clicked => { X3.picker-quality-changed(3); } }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Toggle {
+                    y: (parent.height - self.height) / 2;
+                    checked <=> X3.picker-adaptive;
+                    label: "Адаптация к сети";
+                    toggled(on) => { X3.picker-adaptive-changed(on); }
+                }
+                Text {
+                    text: "Автоподстройка";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
                 }
             }
-            Rectangle { horizontal-stretch: 1; }
-            AppButton {
-                text: "Отмена";
-                kind: ButtonKind.ghost;
-                clicked => { root.close(); }
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Разр.";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    border-radius: 8px;
+                    background: Theme.bg-input;
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 2px;
+                        Segment { text: "720p"; pad-x: 7px; selected: X3.picker-res == 1 || (X3.picker-res == 0 && X3.picker-quality == 2); clicked => { X3.picker-res-changed(1); } }
+                        Segment { text: "1080p"; pad-x: 7px; selected: X3.picker-res == 2 || (X3.picker-res == 0 && X3.picker-quality == 0); clicked => { X3.picker-res-changed(2); } }
+                        Segment { text: "1440p"; pad-x: 7px; selected: X3.picker-res == 3 || (X3.picker-res == 0 && (X3.picker-quality == 1 || X3.picker-quality == 3)); clicked => { X3.picker-res-changed(3); } }
+                    }
+                }
+                Text {
+                    text: "FPS";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    border-radius: 8px;
+                    background: Theme.bg-input;
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 2px;
+                        Segment { text: "30"; pad-x: 7px; selected: X3.picker-fps == 30 || (X3.picker-fps == 0 && (X3.picker-quality == 1 || X3.picker-quality == 2)); clicked => { X3.picker-fps-changed(30); } }
+                        Segment { text: "60"; pad-x: 7px; selected: X3.picker-fps == 60 || (X3.picker-fps == 0 && X3.picker-quality == 0); clicked => { X3.picker-fps-changed(60); } }
+                        Segment { text: "120"; pad-x: 7px; selected: X3.picker-fps == 120 || (X3.picker-fps == 0 && X3.picker-quality == 3); clicked => { X3.picker-fps-changed(120); } }
+                    }
+                }
+                Text {
+                    text: "Мбит/с";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    border-radius: 8px;
+                    background: Theme.bg-input;
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 2px;
+                        Segment { text: "Авто"; pad-x: 6px; selected: X3.picker-bitrate == 0; clicked => { X3.picker-bitrate-changed(0); } }
+                        Segment { text: "4"; pad-x: 6px; selected: X3.picker-bitrate == 4000; clicked => { X3.picker-bitrate-changed(4000); } }
+                        Segment { text: "8"; pad-x: 6px; selected: X3.picker-bitrate == 8000; clicked => { X3.picker-bitrate-changed(8000); } }
+                        Segment { text: "12"; pad-x: 6px; selected: X3.picker-bitrate == 12000; clicked => { X3.picker-bitrate-changed(12000); } }
+                        Segment { text: "20"; pad-x: 6px; selected: X3.picker-bitrate == 20000; clicked => { X3.picker-bitrate-changed(20000); } }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
-            AppButton {
-                text: "Показать";
-                icon: Icons.screen-share;
-                kind: ButtonKind.primary;
-                enabled: X3.picker-selected != "";
-                clicked => { X3.picker-start(); }
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: X3.picker-quality-note;
+                    color: Theme.text-faint;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                AppButton {
+                    text: "Отмена";
+                    kind: ButtonKind.ghost;
+                    clicked => { root.close(); }
+                }
+                AppButton {
+                    text: "Показать";
+                    icon: Icons.screen-share;
+                    kind: ButtonKind.primary;
+                    enabled: X3.picker-selected != "";
+                    clicked => { X3.picker-start(); }
+                }
             }
         }
     }

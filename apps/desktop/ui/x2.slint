@@ -195,6 +195,7 @@ export global X2 {
     callback select-toggle(string, bool);
     callback selection-forward();
     callback selection-copy();
+    callback copy-text(string);
     callback selection-delete(bool);
     callback selection-cancel();
 
@@ -476,8 +477,14 @@ export component FriendsPage inherits Rectangle {
                         vertical-stretch: 1;
                         for f in X2.friends: Rectangle {
                             height: 62px;
-                            friend-touch := TouchArea {
-                                double-clicked => { X2.message-user(f.id); }
+                            ContextMenuArea {
+                                Menu {
+                                    MenuItem { title: "Копировать @" + f.username; activated => { X2.copy-text("@" + f.username); } }
+                                    MenuItem { title: "Копировать имя"; activated => { X2.copy-text(f.name); } }
+                                }
+                                friend-touch := TouchArea {
+                                    double-clicked => { X2.message-user(f.id); }
+                                }
                             }
                             Rectangle {
                                 y: 0px;
@@ -783,6 +790,11 @@ export component PhotoViewer inherits Rectangle {
     viewer-keys := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape { X2.viewer-close(); return accept; }
+            if event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С" || (!event.modifiers.shift && event.text == Key.Insert)) {
+                X2.viewer-copy();
+                return accept;
+            }
             if event.text == Key.LeftArrow { root.zoom = 1; root.pan-x = 0; root.pan-y = 0; X2.viewer-step(-1); return accept; }
             if event.text == Key.RightArrow { root.zoom = 1; root.pan-x = 0; root.pan-y = 0; X2.viewer-step(1); return accept; }
             if event.text == "+" || event.text == "=" { root.zoom = min(4, root.zoom * 1.25); return accept; }
@@ -1001,11 +1013,22 @@ export component ProfileCard inherits Rectangle {
                 font-weight: 700;
                 overflow: elide;
             }
-            Text {
-                text: "@" + X2.card-username + (X2.card-status != "" ? " · " + X2.card-status : "");
-                color: Theme.text-muted;
-                font-size: 13px;
-                wrap: word-wrap;
+            Rectangle {
+                height: card-user-text.preferred-height;
+                card-user-text := Text {
+                    width: 100%;
+                    text: "@" + X2.card-username + (X2.card-status != "" ? " · " + X2.card-status : "");
+                    color: Theme.text-muted;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                ContextMenuArea {
+                    Menu {
+                        MenuItem { title: "Копировать @" + X2.card-username; activated => { X2.copy-text("@" + X2.card-username); } }
+                        MenuItem { title: "Копировать имя"; activated => { X2.copy-text(X2.card-name); } }
+                        if X2.card-status != "": MenuItem { title: "Копировать статус"; activated => { X2.copy-text(X2.card-status); } }
+                    }
+                }
             }
             if X2.card-about != "": Rectangle {
                 border-radius: 8px;
@@ -1020,6 +1043,11 @@ export component ProfileCard inherits Rectangle {
                         color: Theme.text-normal;
                         font-size: 13px;
                         wrap: word-wrap;
+                    }
+                }
+                ContextMenuArea {
+                    Menu {
+                        MenuItem { title: "Копировать «О себе»"; activated => { X2.copy-text(X2.card-about); } }
                     }
                 }
             }
@@ -1074,9 +1102,14 @@ export component PinsList inherits Rectangle {
                 height: 58px;
                 border-radius: 6px;
                 background: pin-touch.has-hover ? Theme.hover : transparent;
-                pin-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.done(); X2.jump-pin(p.message-id); }
+                ContextMenuArea {
+                    Menu {
+                        if p.text != "": MenuItem { title: "Копировать текст"; activated => { X2.copy-text(p.text); } }
+                    }
+                    pin-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.done(); X2.jump-pin(p.message-id); }
+                    }
                 }
                 HorizontalLayout {
                     padding: 8px;
@@ -1205,9 +1238,14 @@ export component GlobalSearchPage inherits Rectangle {
             vertical-stretch: 1;
             for h in X2.search-hits: Rectangle {
                 height: 64px;
-                hit-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { X2.open-hit(h.conversation-id, h.message-id, h.sequence); }
+                ContextMenuArea {
+                    Menu {
+                        if h.text != "": MenuItem { title: "Копировать текст"; activated => { X2.copy-text(h.text); } }
+                    }
+                    hit-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { X2.open-hit(h.conversation-id, h.message-id, h.sequence); }
+                    }
                 }
                 Rectangle {
                     x: 8px;

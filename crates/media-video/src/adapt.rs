@@ -4,11 +4,12 @@
 //! Once a second the owner feeds what the uplink reports — loss of our main video in the
 //! server's receiver reports and frames the pacer had to drop — and gets back a new
 //! target (size, fps, bitrate) when it should change. The bitrate moves multiplicatively
-//! (−30 % at ≥ 10 % loss or pacer drops, held at 2–10 %, +8 % after 3 clean seconds, never above the preset); the picture
+//! (−20 % after 2 consecutive reports ≥ 10 % or pacer drops, −30 % immediately at ≥ 25 %,
+//! held at 3–10 %, +15 % after 2 clean seconds, never above the preset); the picture
 //! follows the bitrate down a ladder of sizes at the preset frame rate (preset size →
 //! 1080p → 720p → 540p) and only below the smallest size lowers the frame rate (½ steps,
-//! not below 15 fps). Going down happens at once (at most every 2 s), going up a rung at
-//! most every 10 s, so a size change (a new encoder and a keyframe) stays rare.
+//! not below 15 fps). Going down waits at least 3 s between rung changes, going up a rung
+//! at least 6 s, so a size change (a new encoder and a keyframe) stays rare.
 
 use std::time::{Duration, Instant};
 
@@ -82,6 +83,8 @@ pub struct Adapter {
     max_kbps: u32,
     rung: usize,
     kbps: f64,
+    bad_reports: u32,
+    pacing_streak: u32,
     clean_since: Option<Instant>,
     last_raise: Option<Instant>,
     last_down: Option<Instant>,
@@ -89,12 +92,14 @@ pub struct Adapter {
 }
 
 impl Adapter {
-    /// Like GCC's loss controller: above 10 % back off, 2–10 % hold, below 2 % grow.
+    /// Two consecutive reports ≥ 10 % (or one ≥ 25 %) back off; 3–10 % hold; ≤ 3 % grow.
     pub const DOWN_LOSS: f32 = 0.10;
-    pub const CLEAN_LOSS: f32 = 0.02;
-    pub const RAISE_AFTER: Duration = Duration::from_secs(3);
-    pub const DOWN_EVERY: Duration = Duration::from_secs(2);
-    pub const UP_EVERY: Duration = Duration::from_secs(10);
+    pub const SEVERE_LOSS: f32 = 0.25;
+    pub const DOWN_REPORTS: u32 = 2;
+    pub const CLEAN_LOSS: f32 = 0.03;
+    pub const RAISE_AFTER: Duration = Duration::from_secs(2);
+    pub const DOWN_EVERY: Duration = Duration::from_secs(3);
+    pub const UP_EVERY: Duration = Duration::from_secs(6);
 
     /// Starts at the preset (the best rung, the preset bitrate).
     pub fn new(src: (u32, u32), preset: Rung, preset_kbps: u32) -> Self {
@@ -103,6 +108,8 @@ impl Adapter {
             max_kbps: preset_kbps.max(1),
             rung: 0,
             kbps: f64::from(preset_kbps.max(1)),
+            bad_reports: 0,
+            pacing_streak: 0,
             clean_since: None,
             last_raise: None,
             last_down: None,
@@ -130,22 +137,39 @@ impl Adapter {
         pacing_drops: bool,
     ) -> Option<Target> {
         let before = self.target();
-        let congested = pacing_drops || loss.is_some_and(|l| l >= Self::DOWN_LOSS);
+        let severe = loss.is_some_and(|l| l >= Self::SEVERE_LOSS);
+        if loss.is_some_and(|l| l >= Self::DOWN_LOSS) {
+            self.bad_reports = self.bad_reports.saturating_add(1);
+        } else {
+            self.bad_reports = 0;
+        }
+        if pacing_drops {
+            self.pacing_streak = self.pacing_streak.saturating_add(1);
+        } else {
+            self.pacing_streak = 0;
+        }
+        let congested = severe
+            || self.bad_reports >= Self::DOWN_REPORTS
+            || self.pacing_streak >= Self::DOWN_REPORTS;
         let floor = f64::from(self.ladder.last().expect("ladder").min_kbps().max(100));
         if congested {
-            self.kbps = (self.kbps * 0.7).max(floor);
+            let factor = if severe { 0.70 } else { 0.80 };
+            self.kbps = (self.kbps * factor).max(floor);
             self.clean_since = None;
-        } else if loss.is_none_or(|l| l <= Self::CLEAN_LOSS) {
+        } else if self.bad_reports == 0
+            && self.pacing_streak == 0
+            && loss.is_none_or(|l| l <= Self::CLEAN_LOSS)
+        {
             let since = *self.clean_since.get_or_insert(now);
             let raised_long_ago = self
                 .last_raise
                 .is_none_or(|t| now.saturating_duration_since(t) >= Self::RAISE_AFTER);
             if now.saturating_duration_since(since) >= Self::RAISE_AFTER && raised_long_ago {
-                self.kbps = (self.kbps * 1.08).min(f64::from(self.max_kbps));
+                self.kbps = (self.kbps * 1.15).min(f64::from(self.max_kbps));
                 self.last_raise = Some(now);
             }
         } else {
-            // Some loss, not congestion: hold.
+            // Transient blip or mild loss: hold steady without tanking quality.
             self.clean_since = None;
         }
         // The best rung the bitrate pays for.
@@ -229,9 +253,14 @@ mod tests {
         assert_eq!(a.target().rung, QHD120);
         // Clean at the preset: nothing to do.
         assert_eq!(a.update(s(1), Some(0.0), false), None);
-        // Heavy loss for a while: bitrate falls, then the size, the frame rate last.
+        // A single spike (loss or pacing drop) holds quality instead of plunging.
+        assert_eq!(a.update(s(2), Some(0.15), false), None);
+        assert_eq!(a.update(s(3), Some(0.0), false), None);
+        assert_eq!(a.update(s(4), None, true), None);
+        assert_eq!(a.update(s(5), Some(0.0), false), None);
+        // Heavy sustained loss: bitrate falls, then the size, the frame rate last.
         let mut seen = Vec::new();
-        for n in 2..20 {
+        for n in 6..30 {
             if let Some(t) = a.update(s(n), Some(0.15), false) {
                 seen.push(t);
             }
@@ -242,9 +271,9 @@ mod tests {
         let size_540 = seen.iter().position(|t| t.rung.width == 960);
         assert!(size_540.is_some() && fps_drop.is_some());
         assert!(size_540 < fps_drop, "resolution goes before fps: {seen:?}");
-        // Recovery: clean reports raise the bitrate and climb one rung per 10 s.
+        // Recovery: clean reports raise the bitrate and climb one rung per 6 s.
         let mut climbed = Vec::new();
-        for n in 20..400 {
+        for n in 30..200 {
             if let Some(t) = a.update(s(n), Some(0.0), false) {
                 climbed.push((n, t.rung));
             }
@@ -257,12 +286,13 @@ mod tests {
             .map(|w| w[1].0)
             .collect();
         assert!(
-            ups.windows(2).all(|w| w[1] - w[0] >= 10),
-            "one rung per 10 s at most: {ups:?}"
+            ups.windows(2).all(|w| w[1] - w[0] >= 6),
+            "one rung per 6 s at most: {ups:?}"
         );
-        // Pacer drops count as congestion.
+        // Sustained pacer drops count as congestion.
         let before = a.target().bitrate_kbps;
-        a.update(s(400), None, true);
+        a.update(s(200), None, true);
+        a.update(s(201), None, true);
         assert!(a.target().bitrate_kbps < before);
     }
 }

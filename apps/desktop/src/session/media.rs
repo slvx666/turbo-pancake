@@ -92,10 +92,21 @@ impl Core {
                 }
             }
             CallEvent::State(state) => {
+                let transport = media.transport;
                 media.state = state.clone();
                 if let CallState::Failed(reason) = state {
                     self.media_failed(format!("медиа: {reason}"));
                 } else if state == CallState::Connected {
+                    if transport == MediaTransport::Udp {
+                        self.udp_worked = true;
+                        self.udp_probing = false;
+                        self.udp_probes = 0;
+                        self.udp_probe_at = None;
+                    } else {
+                        self.schedule_udp_probe();
+                    }
+                    self.media_failures = 0;
+                    self.media_retry_at = None;
                     self.snap.last_error = None;
                 }
             }
@@ -109,20 +120,65 @@ impl Core {
         }
     }
 
-    /// The media session failed: switch transport (Auto) and start over while in the room.
+    /// Schedules a rare background probe to switch back from Tunnel to UDP in `Auto` mode.
+    pub(super) fn schedule_udp_probe(&mut self) {
+        self.udp_probe_at = None;
+        if self.cfg.transport != TransportPref::Auto || self.server_no_udp {
+            return;
+        }
+        if self
+            .joined
+            .as_deref()
+            .is_some_and(|r| r.starts_with(proto::ECHO_ROOM_PREFIX))
+        {
+            return;
+        }
+        let delays: &[Duration] = if self.udp_worked {
+            &UDP_PROBE_WORKED_DELAYS
+        } else {
+            &UDP_PROBE_COLD_DELAYS
+        };
+        if let Some(&delay) = delays.get(self.udp_probes as usize) {
+            self.udp_probe_at = Some(Instant::now() + delay);
+        }
+    }
+
+    /// The media session failed: switch transport (Auto) with short backoff while in the room.
     pub(super) fn media_failed(&mut self, reason: String) {
         let Some(transport) = self.media.as_ref().map(|m| m.transport) else {
             return;
         };
         self.snap.last_error = Some(reason);
         self.end_media();
+        if self.udp_probing && self.cfg.transport == TransportPref::Auto {
+            // Probe failed: return straight back to the TCP tunnel without double-retrying UDP.
+            self.udp_probing = false;
+            self.media_failures = 0;
+            self.media_retry_at = None;
+            self.next_transport = MediaTransport::Tunnel;
+            self.start_media();
+            return;
+        }
+        self.media_failures = self.media_failures.saturating_add(1);
         if self.cfg.transport == TransportPref::Auto {
             self.next_transport = match transport {
+                // If UDP already worked here and just blipped once, retry UDP once before
+                // dropping to the TCP tunnel.
+                MediaTransport::Udp if self.udp_worked && self.media_failures == 1 => {
+                    MediaTransport::Udp
+                }
                 MediaTransport::Udp => MediaTransport::Tunnel,
                 MediaTransport::Tunnel => MediaTransport::Udp,
             };
         }
-        self.start_media();
+        // First switch happens right away (fast fallback when UDP is blocked); repeated
+        // failures back off briefly instead of storming the server.
+        if self.media_failures <= 1 {
+            self.start_media();
+        } else {
+            let secs = (1u64 << (self.media_failures - 2).min(2)).min(4);
+            self.media_retry_at = Some(Instant::now() + Duration::from_millis(secs * 500));
+        }
     }
 
     pub(super) fn start_audio(&mut self) {

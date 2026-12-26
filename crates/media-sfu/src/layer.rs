@@ -60,10 +60,10 @@ pub fn choose(
 /// Decides from the viewer's receiver reports (loss of the forwarded main stream, about
 /// once a second) whether its network carries the high layer.
 ///
-/// Down: two reports in a row with ≥ 8 % loss, or one with ≥ 20 %. Up: after the hold
-/// time, 8 reports in a row with ≤ 2 % loss. On the low layer the link has room, so a
+/// Down: three reports in a row with ≥ 12 % loss, or one with ≥ 30 %. Up: after the hold
+/// time, 4 reports in a row with ≤ 3 % loss. On the low layer the link has room, so a
 /// clean low layer does not prove the high one fits: an upgrade that falls back within
-/// [`NetworkPolicy::PROBE_FAIL`] counts as failed and doubles the hold (up to 64 s).
+/// [`NetworkPolicy::PROBE_FAIL`] counts as failed and doubles the hold (up to 30 s).
 #[derive(Debug, Clone)]
 pub struct NetworkPolicy {
     high_ok: bool,
@@ -81,12 +81,13 @@ impl Default for NetworkPolicy {
 }
 
 impl NetworkPolicy {
-    pub const DOWN_LOSS: f32 = 0.08;
-    pub const DOWN_LOSS_NOW: f32 = 0.20;
-    pub const UP_LOSS: f32 = 0.02;
-    pub const UP_REPORTS: u32 = 8;
-    pub const FIRST_HOLD: Duration = Duration::from_secs(8);
-    pub const MAX_HOLD: Duration = Duration::from_secs(64);
+    pub const DOWN_LOSS: f32 = 0.12;
+    pub const DOWN_LOSS_NOW: f32 = 0.30;
+    pub const DOWN_REPORTS: u32 = 3;
+    pub const UP_LOSS: f32 = 0.03;
+    pub const UP_REPORTS: u32 = 4;
+    pub const FIRST_HOLD: Duration = Duration::from_secs(5);
+    pub const MAX_HOLD: Duration = Duration::from_secs(30);
     pub const PROBE_FAIL: Duration = Duration::from_secs(10);
 
     pub fn new() -> Self {
@@ -112,7 +113,7 @@ impl NetworkPolicy {
             } else {
                 0
             };
-            if loss >= Self::DOWN_LOSS_NOW || self.bad_reports >= 2 {
+            if loss >= Self::DOWN_LOSS_NOW || self.bad_reports >= Self::DOWN_REPORTS {
                 let failed_probe = self
                     .upgraded_at
                     .is_some_and(|t| now.saturating_duration_since(t) < Self::PROBE_FAIL);
@@ -173,39 +174,41 @@ mod tests {
         let s = |n: u64| t0 + Duration::from_secs(n);
         let mut p = NetworkPolicy::new();
         assert!(p.allows_high());
-        // One bad report is noise.
-        assert!(!p.report(s(1), 0.10));
-        assert!(!p.report(s(2), 0.0));
+        // Short noise does not drop the layer.
+        assert!(!p.report(s(1), 0.15));
+        assert!(!p.report(s(2), 0.15));
+        assert!(!p.report(s(3), 0.0));
         assert!(p.allows_high());
-        // Two in a row: down.
-        assert!(!p.report(s(3), 0.10));
-        assert!(p.report(s(4), 0.10));
+        // Three bad reports in a row: down.
+        assert!(!p.report(s(4), 0.15));
+        assert!(!p.report(s(5), 0.15));
+        assert!(p.report(s(6), 0.15));
         assert!(!p.allows_high());
-        // Clean reports, but the hold (8 s from t=4) is not over before t=12.
-        for n in 5..12 {
+        // Clean reports, but the hold (5 s from t=6) is not over before t=11.
+        for n in 7..11 {
             assert!(!p.report(s(n), 0.0), "t={n}");
         }
-        assert!(p.report(s(12), 0.0), "8 clean reports and the hold is over");
+        assert!(p.report(s(11), 0.0), "4 clean reports and the hold is over");
         assert!(p.allows_high());
-        // The probe fails at once (heavy loss): down, hold doubles to 16 s.
-        assert!(p.report(s(13), 0.30));
-        for n in 14..29 {
+        // The probe fails at once (heavy loss): down, hold doubles to 10 s.
+        assert!(p.report(s(12), 0.35));
+        for n in 13..22 {
             assert!(!p.report(s(n), 0.0), "t={n}");
         }
-        assert!(p.report(s(29), 0.0));
+        assert!(p.report(s(22), 0.0));
         // Stays up for longer than PROBE_FAIL: the next drop starts from the first hold.
-        assert!(!p.report(s(45), 0.0));
-        assert!(p.report(s(46), 0.25));
-        for n in 47..54 {
+        assert!(!p.report(s(33), 0.0));
+        assert!(p.report(s(34), 0.35));
+        for n in 35..39 {
             assert!(!p.report(s(n), 0.0), "t={n}");
         }
-        assert!(p.report(s(54), 0.0));
+        assert!(p.report(s(39), 0.0));
         // Moderate loss resets the clean streak.
         let mut q = NetworkPolicy::new();
         q.report(s(0), 0.5);
-        for n in 1..9 {
-            q.report(s(n), if n == 5 { 0.05 } else { 0.0 });
+        for n in 1..6 {
+            q.report(s(n), if n == 3 { 0.08 } else { 0.0 });
         }
-        assert!(!q.allows_high(), "streak broken at t=5");
+        assert!(!q.allows_high(), "streak broken at t=3");
     }
 }

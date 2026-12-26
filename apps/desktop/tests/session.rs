@@ -1293,3 +1293,150 @@ fn previews_and_watched_layer() {
         x.quit();
     }
 }
+
+#[test]
+fn saved_user_volumes_persist_across_leave_and_new_peer_id() {
+    let _serial = serial();
+    let (addr, _server) = server(None, Config::default());
+    let (mut a, mut b) = pair(addr, "vol-room", Opts::default(), talking(Opts::default()));
+    let bob_peer_1 = a.last.members[0].peer_id.clone();
+
+    // Saved volume for user "u-bob" applies as soon as peer_id -> user_id is known.
+    a.send(Command::SetSavedUserVolumes(vec![("u-bob".into(), 0.4)]));
+    a.send(Command::SetPeerUsers(vec![(
+        bob_peer_1.clone(),
+        "u-bob".into(),
+    )]));
+    a.wait("saved volume applied", 5, |s| {
+        s.members
+            .first()
+            .is_some_and(|m| (m.volume - 0.4).abs() < 0.01)
+    });
+
+    // Updating the member volume updates the saved override; leaving and rejoining with a
+    // new peer_id reapplies the updated volume.
+    a.send(Command::SetMemberVolume(bob_peer_1, 1.6));
+    a.wait("updated volume shown", 5, |s| {
+        s.members
+            .first()
+            .is_some_and(|m| (m.volume - 1.6).abs() < 0.01)
+    });
+    b.send(Command::Leave);
+    a.wait("b left", 5, |s| s.members.is_empty());
+    b.send(Command::Join("vol-room".into()));
+    a.wait("b rejoined", 15, |s| s.members.len() == 1);
+    let bob_peer_2 = a.last.members[0].peer_id.clone();
+    a.send(Command::SetPeerUsers(vec![(
+        bob_peer_2.clone(),
+        "u-bob".into(),
+    )]));
+    a.wait("updated volume reapplied after rejoin", 5, |s| {
+        s.members
+            .first()
+            .is_some_and(|m| (m.volume - 1.6).abs() < 0.01)
+    });
+
+    // Resetting to 100 % removes the saved override even after another leave/rejoin.
+    a.send(Command::SetMemberVolume(bob_peer_2, 1.0));
+    a.wait("reset to 100%", 5, |s| {
+        s.members
+            .first()
+            .is_some_and(|m| (m.volume - 1.0).abs() < 0.01)
+    });
+    a.quit();
+    b.quit();
+    assert!(a.released() && b.released());
+}
+
+#[test]
+fn rapid_mute_unmute_over_tunnel_with_gate_keeps_call_alive() {
+    let _serial = serial();
+    let config = Config {
+        media_udp: false,
+        ..Config::default()
+    };
+    let (addr, _server) = server(None, config);
+    let opts = || {
+        talking(Opts {
+            transport: TransportPref::Tunnel,
+            voice_gate: Some(-40.0),
+            ..Opts::default()
+        })
+    };
+    let (mut a, mut b) = pair(addr, "mute-room", opts(), opts());
+    let initial_sessions = a.last.media_sessions;
+    b.wait("audio starts over tunnel", 15, |s| played(s) >= 25);
+
+    for i in 0..20 {
+        a.send(Command::SetMuted(i % 2 == 0));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    a.send(Command::SetMuted(false));
+
+    let before = b.played();
+    b.wait("audio continues after rapid mute toggles", 15, |s| {
+        s.in_call() && played(s) >= before + 40
+    });
+    assert!(a.last.in_call());
+    assert_eq!(
+        a.last.media_sessions, initial_sessions,
+        "no reconnect on mute"
+    );
+    assert_eq!(a.transport(), Some(MediaTransport::Tunnel));
+    a.quit();
+    b.quit();
+    assert!(a.released() && b.released());
+}
+
+#[test]
+fn stream_volume_is_independent_of_member_volume_and_persists_per_user() {
+    let _serial = serial();
+    let (addr, _server) = server(None, Config::default());
+    let (mut a, mut b) = pair(
+        addr,
+        "stream-vol",
+        Opts::default(),
+        talking(Opts::default()),
+    );
+    let bob_peer_1 = a.last.members[0].peer_id.clone();
+
+    a.send(Command::SetSavedStreamVolumes(vec![("u-bob".into(), 0.5)]));
+    a.send(Command::SetPeerUsers(vec![(
+        bob_peer_1.clone(),
+        "u-bob".into(),
+    )]));
+    a.send(Command::SetMemberVolume(bob_peer_1.clone(), 0.0));
+    a.send(Command::Watch(Some(bob_peer_1.clone())));
+    a.wait(
+        "stream volume applied independently of muted voice",
+        5,
+        |s| {
+            s.members.first().is_some_and(|m| m.volume == 0.0)
+                && (s.share_volume - 0.5).abs() < 0.01
+        },
+    );
+
+    a.send(Command::SetStreamVolume(bob_peer_1, 1.35));
+    a.send(Command::SetShareMuted(true));
+    a.wait("stream muted without losing saved volume", 5, |s| {
+        s.share_muted && (s.share_volume - 1.35).abs() < 0.01
+    });
+
+    b.send(Command::Leave);
+    a.wait("b left", 5, |s| s.members.is_empty());
+    b.send(Command::Join("stream-vol".into()));
+    a.wait("b rejoined", 15, |s| s.members.len() == 1);
+    let bob_peer_2 = a.last.members[0].peer_id.clone();
+    a.send(Command::SetPeerUsers(vec![(
+        bob_peer_2.clone(),
+        "u-bob".into(),
+    )]));
+    a.send(Command::Watch(Some(bob_peer_2)));
+    a.wait("stream volume restored after rejoin", 5, |s| {
+        (s.share_volume - 1.35).abs() < 0.01
+    });
+
+    a.quit();
+    b.quit();
+    assert!(a.released() && b.released());
+}

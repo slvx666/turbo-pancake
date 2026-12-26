@@ -105,6 +105,7 @@ export component DeviceMenu inherits Rectangle {
     callback volume-changed(float);
     callback profile-selected(int);
     callback open-settings;
+    callback refresh;
     width: 280px;
     height: menu.preferred-height;
     border-radius: 8px;
@@ -117,10 +118,19 @@ export component DeviceMenu inherits Rectangle {
         spacing: 2px;
         HorizontalLayout {
             padding-left: 8px;
+            padding-right: 4px;
             height: 26px;
             SectionHeader {
                 text: root.input ? "УСТРОЙСТВО ВВОДА" : "УСТРОЙСТВО ВЫВОДА";
                 vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            IconButton {
+                size: 22px;
+                icon-size: 13px;
+                icon: Icons.retry;
+                tooltip: "Обновить список устройств";
+                clicked => { root.refresh(); }
             }
         }
         for d[i] in root.devices: ChoiceRow {
@@ -267,18 +277,27 @@ export component RightPanel inherits Rectangle {
                 font-weight: 700;
                 overflow: elide;
             }
-            HorizontalLayout {
-                spacing: 0px;
-                Text {
-                    text: "@" + root.username + " · ";
-                    color: Theme.text-muted;
-                    font-size: 13px;
+            Rectangle {
+                height: 20px;
+                HorizontalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: "@" + root.username + " · ";
+                        color: Theme.text-muted;
+                        font-size: 13px;
+                    }
+                    Text {
+                        text: root.online ? "в сети" : "не в сети";
+                        color: root.online ? Theme.success-text : Theme.text-muted;
+                        font-size: 13px;
+                        horizontal-stretch: 1;
+                    }
                 }
-                Text {
-                    text: root.online ? "в сети" : "не в сети";
-                    color: root.online ? Theme.success-text : Theme.text-muted;
-                    font-size: 13px;
-                    horizontal-stretch: 1;
+                ContextMenuArea {
+                    Menu {
+                        MenuItem { title: "Копировать @" + root.username; activated => { X2.copy-text("@" + root.username); } }
+                        MenuItem { title: "Копировать имя"; activated => { X2.copy-text(root.title); } }
+                    }
                 }
             }
             Rectangle { height: 10px; }
@@ -303,6 +322,13 @@ export component RightPanel inherits Rectangle {
                         color: Theme.text-normal;
                         font-size: 13px;
                         wrap: word-wrap;
+                    }
+                }
+                ContextMenuArea {
+                    enabled: X2.chat-about != "" || root.common-groups != "";
+                    Menu {
+                        if X2.chat-about != "": MenuItem { title: "Копировать «О себе»"; activated => { X2.copy-text(X2.chat-about); } }
+                        if root.common-groups != "": MenuItem { title: "Копировать общие группы"; activated => { X2.copy-text(root.common-groups); } }
                     }
                 }
             }
@@ -1039,6 +1065,8 @@ export component NewGroupDialog inherits Rectangle {
                                 size: 30px;
                                 initials: f.initials;
                                 color-index: f.avatar;
+                                picture: f.picture;
+                                has-picture: f.has-picture;
                             }
                             VerticalLayout {
                                 alignment: center;

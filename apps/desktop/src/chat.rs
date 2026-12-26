@@ -18,6 +18,48 @@ pub fn http_base(server: &str) -> String {
     }
 }
 
+/// Normalizes a user-entered server address into a WebSocket signaling URL.
+/// Accepts `wss://host:port/v1/signal`, `https://host:port`, `ws://...`, `http://...`,
+/// `host:port`, or bare `host` (defaults to `wss://...:7878/v1/signal`).
+pub fn normalize_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Введите адрес сервера".into());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("В адресе сервера не должно быть пробелов".into());
+    }
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
+        ("wss://", r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        ("wss://", r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        ("ws://", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("ws://", r)
+    } else if trimmed.contains("://") {
+        return Err("Поддерживаются адреса wss://, https://, ws:// или ip:порт".into());
+    } else {
+        let host = if trimmed.starts_with('[') || trimmed.contains(':') || trimmed.contains('/') {
+            trimmed.to_owned()
+        } else {
+            format!("{trimmed}:7878")
+        };
+        return Ok(format!(
+            "wss://{}/v1/signal",
+            host.strip_suffix("/v1/signal").unwrap_or(&host)
+        ));
+    };
+    if rest.is_empty() {
+        return Err("Введите адрес сервера".into());
+    }
+    let base = rest.strip_suffix("/v1/signal").unwrap_or(rest);
+    if base.is_empty() {
+        return Err("Введите адрес сервера".into());
+    }
+    Ok(format!("{scheme}{base}/v1/signal"))
+}
+
 /// Host and port only (shown on the sign-in screen).
 pub fn server_label(http: &str) -> String {
     http.split("://").nth(1).unwrap_or(http).to_owned()
@@ -788,6 +830,23 @@ pub fn error_text(e: &str) -> String {
     }
 }
 
+/// Russian text for client errors with extra context about the configured server.
+pub fn error_text_for_server(e: &str, http: &str) -> String {
+    if e.starts_with("server unreachable") {
+        let label = server_label(http);
+        if http.contains("127.0.0.1") || http.contains("localhost") {
+            return format!(
+                "Сервер недоступен ({label}). В публичной сборке с GitHub адрес сервера не встроен — нажмите «Настроить сервер» ниже и укажите адрес сервера и файл ca.pem."
+            );
+        }
+        return format!("Сервер недоступен ({label}). Проверьте адрес, порт 7878 и интернет.");
+    }
+    if e.contains("server certificate is not trusted") {
+        return "Сертификат сервера не доверенный. Нажмите «Настроить сервер» ниже и выберите файл ca.pem от владельца сервера.".into();
+    }
+    error_text(e)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,6 +1164,40 @@ mod tests {
         assert_eq!(
             error_text(&rows[4].error),
             "Вы не можете писать этому пользователю"
+        );
+    }
+
+    #[test]
+    fn normalize_server_url_and_hints() {
+        assert_eq!(
+            normalize_server_url("198.51.100.10").unwrap(),
+            "wss://198.51.100.10:7878/v1/signal"
+        );
+        assert_eq!(
+            normalize_server_url("example.com:8443").unwrap(),
+            "wss://example.com:8443/v1/signal"
+        );
+        assert_eq!(
+            normalize_server_url("https://example.com:7878/").unwrap(),
+            "wss://example.com:7878/v1/signal"
+        );
+        assert_eq!(
+            normalize_server_url("ws://127.0.0.1:7878/v1/signal").unwrap(),
+            "ws://127.0.0.1:7878/v1/signal"
+        );
+        assert!(normalize_server_url("").is_err());
+        assert!(normalize_server_url("ftp://bad").is_err());
+        assert!(normalize_server_url("bad host").is_err());
+        assert!(
+            error_text_for_server("server unreachable: refused", "http://127.0.0.1:7878")
+                .contains("Настроить сервер")
+        );
+        assert!(
+            error_text_for_server(
+                "server certificate is not trusted",
+                "https://example.com:7878"
+            )
+            .contains("ca.pem")
         );
     }
 }

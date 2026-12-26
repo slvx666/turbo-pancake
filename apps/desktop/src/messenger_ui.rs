@@ -84,6 +84,8 @@ struct UiState {
     read_before: Option<i64>,
     /// What the server can do (`None` until the first connect answered).
     server: Option<ServerInfo>,
+    /// Server HTTP base URL (for helpful connection/TLS error hints on sign-in).
+    server_http: String,
     /// The sidebar search text (filters the list).
     search: String,
     // ---- FEATURES_PLAN phase 1, mockup ----
@@ -130,7 +132,7 @@ fn sticker_image(id: &str, max: u32) -> Option<slint::Image> {
     if let Some(img) = STICKER_IMAGES.with_borrow(|c| c.0.get(&key).cloned()) {
         return Some(img);
     }
-    let (w, h, px) = stickers::decode(stickers::find(id)?, max)?;
+    let (w, h, px) = stickers::decode(&stickers::find(id)?, max)?;
     let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&px, w, h);
     let img = slint::Image::from_rgba8(buffer);
     STICKER_IMAGES.with_borrow_mut(|(map, order)| {
@@ -150,9 +152,10 @@ fn sticker_items(query: &str) -> ModelRc<StickerItem> {
     let items: Vec<StickerItem> = stickers::offered(query)
         .into_iter()
         .filter_map(|s| {
+            let img = sticker_image(s.id.as_ref(), 72)?;
             Some(StickerItem {
-                id: s.id.into(),
-                image: sticker_image(s.id, 72)?,
+                id: s.id.as_ref().into(),
+                image: img,
             })
         })
         .collect();
@@ -197,6 +200,7 @@ pub fn start(
     window.set_server_label(chat::server_label(&http).into());
     let target = credentials::target(&http, &script.profile);
     STATE.with_borrow_mut(|s| {
+        s.server_http = http.clone();
         s.queued_sends = script.send.clone();
         s.queued_block = script.block;
         s.chat_log = script.chat_log;
@@ -347,6 +351,74 @@ fn device_name() -> String {
         .collect()
 }
 
+/// Looks up the stable account `user_id` for a signaling `peer_id` in the active call.
+pub fn user_id_for_peer(peer_id: &str) -> Option<String> {
+    STATE.with_borrow(|s| {
+        let call_id = s.participation.as_ref()?.call.as_ref()?.call_id.as_str();
+        s.calls
+            .iter()
+            .find(|c| c.call_id == call_id)
+            .or_else(|| s.participation.as_ref()?.call.as_ref())
+            .and_then(|c| c.participants.iter().find(|p| p.peer_id == peer_id))
+            .map(|p| p.user_id.clone())
+            .filter(|id| !id.is_empty())
+    })
+}
+
+/// Looks up the loaded avatar picture for a signaling `peer_id` in the active call.
+pub fn picture_for_peer(peer_id: &str) -> Option<slint::Image> {
+    let hash = STATE.with_borrow(|s| {
+        let call_id = s.participation.as_ref()?.call.as_ref()?.call_id.as_str();
+        let call = s
+            .calls
+            .iter()
+            .find(|c| c.call_id == call_id)
+            .or_else(|| s.participation.as_ref()?.call.as_ref())?;
+        let user_id = call
+            .participants
+            .iter()
+            .find(|p| p.peer_id == peer_id)
+            .map(|p| p.user_id.as_str())?;
+        s.conversations
+            .iter()
+            .find_map(|c| c.members.iter().find(|m| m.user_id == user_id))
+            .map(|m| m.avatar.clone())
+            .filter(|h| !h.is_empty())
+    })?;
+    x2::avatar(&hash, false)
+}
+
+/// Pushes the active call's `peer_id -> user_id` mapping to the media session so saved
+/// per-user playback volumes apply automatically when peers join or reconnect.
+fn sync_peer_users(media: Option<&CommandSender>) {
+    let Some(media) = media else { return };
+    let pairs: Vec<(String, String)> = STATE.with_borrow(|s| {
+        let Some(call_id) = s
+            .participation
+            .as_ref()
+            .and_then(|p| p.call.as_ref())
+            .map(|c| c.call_id.as_str())
+        else {
+            return Vec::new();
+        };
+        s.calls
+            .iter()
+            .find(|c| c.call_id == call_id)
+            .or_else(|| s.participation.as_ref().and_then(|p| p.call.as_ref()))
+            .map(|c| {
+                c.participants
+                    .iter()
+                    .filter(|p| !p.peer_id.is_empty() && !p.user_id.is_empty())
+                    .map(|p| (p.peer_id.clone(), p.user_id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if !pairs.is_empty() {
+        media.send(MediaCommand::SetPeerUsers(pairs));
+    }
+}
+
 fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>) {
     x3::wire(window, service, media.clone());
     x35::wire(window, media.clone());
@@ -399,21 +471,16 @@ fn wire(window: &MainWindow, service: &Rc<Service>, media: Option<CommandSender>
     });
     let weak = window.as_weak();
     window.on_copy_text(move |text| {
-        let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string()));
         if let Some(w) = weak.upgrade() {
-            w.set_chat_notice(
-                if ok.is_ok() {
-                    "Скопировано"
-                } else {
-                    "Не удалось скопировать"
-                }
-                .into(),
-            );
+            copy_text(&w, &text);
         }
     });
     window.on_open_link(|link| open_link(&link));
     let weak = window.as_weak();
     window.on_open_stickers(move || {
+        if !stickers::available() {
+            stickers::reload();
+        }
         if let Some(w) = weak.upgrade() {
             w.set_stickers(sticker_items(""));
         }
@@ -1150,7 +1217,7 @@ fn to_row(r: chat::MessageRowData) -> MessageRow {
         new_divider: r.new_divider,
         emoji_only: r.emoji_only,
         link: r.link.into(),
-        sticker_animated: stickers::find(&r.sticker).is_some_and(stickers::animated),
+        sticker_animated: stickers::find(&r.sticker).is_some_and(|s| stickers::animated(&s)),
         sticker_id: r.sticker.as_str().into(),
         reply_key: r.reply_key.into(),
         has_emoji_image: emoji_image.is_some(),
@@ -1216,6 +1283,18 @@ fn send_file(w: &MainWindow, service: &Service, path: PathBuf, body: String) {
         body,
         reply_to_id,
     });
+}
+
+pub(super) fn copy_text(w: &MainWindow, text: &str) {
+    let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_owned()));
+    w.set_chat_notice(
+        if ok.is_ok() {
+            "Скопировано"
+        } else {
+            "Не удалось скопировать"
+        }
+        .into(),
+    );
 }
 
 fn paste_image(window: &slint::Weak<MainWindow>) -> bool {
@@ -1588,6 +1667,8 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             });
             if stop && let Some(media) = media {
                 media.send(MediaCommand::Leave);
+            } else {
+                sync_peer_users(media);
             }
             update_calls(w);
             // People in voice are shown next to each conversation.
@@ -1631,6 +1712,7 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             });
             w.invoke_open_voice();
             w.set_find_error("".into());
+            sync_peer_users(media);
             update_calls(w);
             if STATE.with_borrow_mut(|s| std::mem::take(&mut s.script.trial_switch)) {
                 let weak = w.as_weak();
@@ -1774,9 +1856,11 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                 STATE.with_borrow(|s| cache_dir(&s.script.profile).map(|p| p.join("clipboard")));
             STATE.with_borrow_mut(|s| {
                 let (log, queued) = (s.chat_log, std::mem::take(&mut s.queued_sends));
+                let http = std::mem::take(&mut s.server_http);
                 *s = UiState::default();
                 s.chat_log = log;
                 s.queued_sends = queued;
+                s.server_http = http;
             });
             if let Some(path) = clipboard {
                 let _ = std::fs::remove_dir_all(path);
@@ -1785,7 +1869,8 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             w.set_signed_in(false);
             w.set_auth_busy(false);
             if reason != "signed out" {
-                w.set_auth_error(chat::error_text(&reason).into());
+                let http = STATE.with_borrow(|s| s.server_http.clone());
+                w.set_auth_error(chat::error_text_for_server(&reason, &http).into());
             }
             alerts::with(|a| {
                 a.set_unread_total(0);
@@ -1925,12 +2010,17 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                 .collect();
             let blocked: Vec<BlockedRow> = blocked
                 .iter()
-                .map(|u| BlockedRow {
-                    id: u.user_id.clone().into(),
-                    name: u.display_name.clone().into(),
-                    username: u.username.clone().into(),
-                    initials: chat::initials(&u.display_name).into(),
-                    avatar: chat::avatar_index(&u.user_id),
+                .map(|u| {
+                    let pic = x2::avatar(&u.avatar, false);
+                    BlockedRow {
+                        id: u.user_id.clone().into(),
+                        name: u.display_name.clone().into(),
+                        username: u.username.clone().into(),
+                        initials: chat::initials(&u.display_name).into(),
+                        avatar: chat::avatar_index(&u.user_id),
+                        has_picture: pic.is_some(),
+                        picture: pic.unwrap_or_default(),
+                    }
                 })
                 .collect();
             w.set_account_sessions(ModelRc::new(VecModel::from(rows)));
@@ -1954,7 +2044,10 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             w.set_server_can_clear(info.has("clear_history"));
             w.set_server_members_manage(info.has("member_manage"));
             w.set_server_extras(info.has("reactions"));
-            w.set_stickers_available(info.has("stickers") && !stickers::STICKERS.is_empty());
+            if !stickers::available() {
+                stickers::reload();
+            }
+            w.set_stickers_available(info.has("stickers") && stickers::available());
             x2::server(w, &info);
             x3::server(w, &info);
             x35::server(w, &info);
@@ -1997,6 +2090,13 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
             conversation_id,
             messages,
         } => x2::export_ready(w, conversation_id, messages),
+        Update::VoiceStateFailed {
+            call_id,
+            muted,
+            deafened,
+            sharing,
+            camera,
+        } => x3::voice_state_failed(call_id, muted, deafened, sharing, camera),
         Update::Error(e) => {
             let text: SharedString = chat::error_text(&e).into();
             let x = w.global::<crate::X2>();
@@ -2016,8 +2116,14 @@ fn apply(w: &MainWindow, u: Update, media: Option<&CommandSender>) {
                     w.set_find_error(text);
                 }
             } else {
+                let http = STATE.with_borrow(|s| s.server_http.clone());
                 w.set_auth_busy(false);
-                w.set_auth_error(text);
+                w.set_auth_error(chat::error_text_for_server(&e, &http).into());
+                if e.starts_with("server unreachable")
+                    || e.contains("server certificate is not trusted")
+                {
+                    w.set_server_settings_open(true);
+                }
             }
             if log {
                 println!("TURBO_PANCAKE_CHAT error=\"{}\"", e.replace('"', "'"));
@@ -2331,7 +2437,7 @@ fn sticker_frame(id: &str) -> slint::Image {
     if decode {
         let id = id.to_owned();
         std::thread::spawn(move || {
-            let frames = stickers::find(&id).and_then(|s| stickers::frames(s, 160));
+            let frames = stickers::find(&id).and_then(|s| stickers::frames(&s, 160));
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(frames) = frames else {
                     // A still picture after all: nothing to play.
@@ -2642,16 +2748,18 @@ fn jump_to(w: &MainWindow, key: &str) {
 
 /// "Новая группа": friends are the people with a direct chat (FEATURES_PLAN 2.2).
 fn show_picks(w: &MainWindow) {
-    let (rows, title) = STATE.with_borrow(|s| {
-        let rows: Vec<FriendPick> = s
+    let (picks, title): (Vec<(String, String, bool, String)>, String) = STATE.with_borrow(|s| {
+        let picks = s
             .picks
             .iter()
-            .map(|(username, name, picked)| FriendPick {
-                username: username.clone().into(),
-                name: name.clone().into(),
-                initials: chat::initials(name).into(),
-                avatar: chat::avatar_index(username),
-                picked: *picked,
+            .map(|(username, name, picked)| {
+                let hash = s
+                    .conversations
+                    .iter()
+                    .find(|c| c.kind != v1::ConversationKind::Group && c.peer_username == *username)
+                    .map(|c| c.avatar.clone())
+                    .unwrap_or_default();
+                (username.clone(), name.clone(), *picked, hash)
             })
             .collect();
         let names: Vec<String> = s
@@ -2660,8 +2768,23 @@ fn show_picks(w: &MainWindow) {
             .filter(|p| p.2)
             .map(|p| p.1.clone())
             .collect();
-        (rows, chat::default_group_title(&names))
+        (picks, chat::default_group_title(&names))
     });
+    let rows: Vec<FriendPick> = picks
+        .into_iter()
+        .map(|(username, name, picked, hash)| {
+            let pic = x2::avatar(&hash, false);
+            FriendPick {
+                initials: chat::initials(&name).into(),
+                avatar: chat::avatar_index(&username),
+                username: username.into(),
+                name: name.into(),
+                has_picture: pic.is_some(),
+                picture: pic.unwrap_or_default(),
+                picked,
+            }
+        })
+        .collect();
     w.set_friend_picks(ModelRc::new(VecModel::from(rows)));
     w.set_new_group_title(title.into());
 }
@@ -2749,23 +2872,34 @@ fn show_card(w: &MainWindow, incoming: Option<&IncomingCall>) {
         });
         return;
     };
-    let (caller, place, group, in_call) = STATE.with_borrow(|s| {
+    let (caller, caller_avatar, place, group, in_call) = STATE.with_borrow(|s| {
         let conv = s.conversations.iter().find(|c| c.id == conversation_id);
         let call = s.calls.iter().find(|c| c.call_id == call_id);
         let starter = call.map(|c| c.started_by.clone()).unwrap_or_default();
         let group = conv.is_some_and(|c| c.kind == v1::ConversationKind::Group);
-        let caller = conv
-            .and_then(|c| c.members.iter().find(|m| m.user_id == starter))
+        let member = conv.and_then(|c| c.members.iter().find(|m| m.user_id == starter));
+        let caller = member
             .map(|m| m.display_name.clone())
             .or_else(|| conv.map(|c| c.title.clone()))
             .unwrap_or_else(|| "Кто-то".into());
+        let caller_avatar = member
+            .map(|m| m.avatar.clone())
+            .or_else(|| (!group).then(|| conv.map(|c| c.avatar.clone())).flatten())
+            .unwrap_or_default();
         let place = if group {
             conv.map(|c| c.title.clone()).unwrap_or_default()
         } else {
             String::new()
         };
-        (caller, place, group, s.participation.is_some())
+        (
+            caller,
+            caller_avatar,
+            place,
+            group,
+            s.participation.is_some(),
+        )
     });
+    let caller_pic = x2::avatar(&caller_avatar, false);
     let created = CARD.with_borrow_mut(|slot| {
         if slot.is_none() {
             *slot = IncomingWindow::new().ok();
@@ -2828,6 +2962,8 @@ fn show_card(w: &MainWindow, incoming: Option<&IncomingCall>) {
         card.set_place(place.into());
         card.set_initials(chat::initials(&card.get_caller()).into());
         card.set_avatar(chat::avatar_index(&conversation_id));
+        card.set_has_picture(caller_pic.is_some());
+        card.set_picture(caller_pic.unwrap_or_default());
         card.set_group(group);
         card.set_in_call(in_call);
         if card.show().is_ok() {

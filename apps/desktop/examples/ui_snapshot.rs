@@ -488,7 +488,7 @@ fn rows(list: &[MessageView]) -> ModelRc<MessageRow> {
                 link: r.link.into(),
                 has_sticker: !r.sticker.is_empty(),
                 sticker_image: turbo_pancake_desktop::stickers::find(&r.sticker)
-                    .and_then(|s| turbo_pancake_desktop::stickers::decode(s, 160))
+                    .and_then(|s| turbo_pancake_desktop::stickers::decode(&s, 160))
                     .map(|(w, h, px)| {
                         Image::from_rgba8(
                             slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
@@ -733,6 +733,10 @@ fn members() -> ModelRc<MemberRow> {
         info: info.into(),
         initials: chat::initials(name).into(),
         avatar: chat::avatar_index(id),
+        picture: Image::default(),
+        has_picture: false,
+        sharing: false,
+        stream_volume: 100.0,
         video: Image::default(),
         has_video: false,
         video_ssrc: 0,
@@ -754,6 +758,10 @@ fn camera_members() -> ModelRc<MemberRow> {
         info: "звук · 38 мс".into(),
         initials: chat::initials(name).into(),
         avatar: chat::avatar_index(id),
+        picture: Image::default(),
+        has_picture: false,
+        sharing: false,
+        stream_volume: 100.0,
         video: video.map(|c| fake_face(640, 360, c)).unwrap_or_default(),
         has_video: video.is_some(),
         video_ssrc: if video.is_some() { 11 } else { 0 },
@@ -1056,6 +1064,8 @@ fn fill(ui: &MainWindow, scene: Scene) {
                     name: n.into(),
                     initials: chat::initials(n).into(),
                     avatar: chat::avatar_index(u),
+                    picture: Image::default(),
+                    has_picture: false,
                     picked,
                 };
                 ui.set_friend_picks(ModelRc::new(VecModel::from(vec![
@@ -1148,6 +1158,7 @@ fn fill(ui: &MainWindow, scene: Scene) {
                         preview: Image::default(),
                         has_preview: false,
                         preview_ssrc: 0,
+                        stream_volume: 100.0,
                     },
                     ShareRow {
                         peer_id: "u-gleb".into(),
@@ -1157,6 +1168,7 @@ fn fill(ui: &MainWindow, scene: Scene) {
                         preview: fake_screen(320, 180),
                         has_preview: true,
                         preview_ssrc: 7,
+                        stream_volume: 80.0,
                     },
                 ];
                 ui.set_shares(ModelRc::new(VecModel::from(shares)));
@@ -1370,6 +1382,8 @@ fn fill_picker(ui: &MainWindow, window_without_sound: bool) {
         src("w:3", "Музыка", "player.exe · свёрнуто", true, false),
     ])));
     x.set_picker_quality(0);
+    x.set_picker_adaptive(true);
+    x.set_picker_quality_note(turbo_pancake_desktop::view::share_preset_note(0, true).into());
     if window_without_sound {
         x.set_picker_tab(1);
         x.set_picker_selected("w:2".into());

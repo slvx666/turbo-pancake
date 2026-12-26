@@ -46,6 +46,8 @@ impl Core {
                     crate::alerts::with(|a| a.peer_left());
                 }
                 self.member_volumes.remove(&l.peer_id);
+                self.stream_volumes.remove(&l.peer_id);
+                self.peer_users.remove(&l.peer_id);
                 self.shares.remove(&l.peer_id);
                 self.cameras_on.remove(&l.peer_id);
                 self.sync_cameras();
@@ -271,6 +273,14 @@ impl Core {
                     .as_ref()
                     .is_some_and(|m| env.request_id != 0 && m.offer_rid == env.request_id)
                 {
+                    if self
+                        .media
+                        .as_ref()
+                        .is_some_and(|m| m.transport == MediaTransport::Udp)
+                    {
+                        self.server_no_udp = true;
+                        self.udp_probe_at = None;
+                    }
                     // Offer rejected (e.g. no UDP on the server): try the other way.
                     self.media_failed(msg);
                 } else {

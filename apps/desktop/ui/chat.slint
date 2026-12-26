@@ -379,6 +379,7 @@ export component Sidebar inherits Rectangle {
     callback output-volume-changed(float);
     callback input-profile-selected(int);
     callback open-voice-settings;
+    callback refresh-audio-devices;
     // Offscreen snapshots only: opens a device menu ("mic" / "out").
     in property <string> show-popup;
     changed show-popup => {
@@ -420,6 +421,7 @@ export component Sidebar inherits Rectangle {
             device-selected(i) => { root.input-selected(i); }
             volume-changed(v) => { root.input-gain-changed(v); }
             profile-selected(i) => { root.input-profile-selected(i); }
+            refresh => { root.refresh-audio-devices(); }
             open-settings => {
                 mic-menu.close();
                 root.open-voice-settings();
@@ -439,6 +441,7 @@ export component Sidebar inherits Rectangle {
             volume: root.output-volume;
             device-selected(i) => { root.output-selected(i); }
             volume-changed(v) => { root.output-volume-changed(v); }
+            refresh => { root.refresh-audio-devices(); }
             open-settings => {
                 out-menu.close();
                 root.open-voice-settings();
@@ -533,6 +536,8 @@ export component Sidebar inherits Rectangle {
                         size: 32px;
                         initials: root.user-initials;
                         color-index: root.user-avatar;
+                        picture: X2.self-picture;
+                        has-picture: X2.self-has-picture;
                         ring-color: Theme.bg-base;
                         presence: root.signed-in ? (root.connection-status == "В сети" ? 1 : 2) : 0;
                     }
@@ -929,7 +934,10 @@ export component Sidebar inherits Rectangle {
                         }
                         DeviceChevron {
                             label: "Микрофон: устройство и громкость";
-                            clicked => { mic-menu.show(); }
+                            clicked => {
+                                root.refresh-audio-devices();
+                                mic-menu.show();
+                            }
                         }
                     }
                 }
@@ -951,7 +959,10 @@ export component Sidebar inherits Rectangle {
                         }
                         DeviceChevron {
                             label: "Звук: устройство и громкость";
-                            clicked => { out-menu.show(); }
+                            clicked => {
+                                root.refresh-audio-devices();
+                                out-menu.show();
+                            }
                         }
                     }
                 }
@@ -985,8 +996,14 @@ export component AuthPanel inherits Rectangle {
     in property <string> error;
     in property <bool> busy;
     in property <string> server;
+    in-out property <bool> server-settings-open;
+    in-out property <string> server-url-input;
+    in-out property <string> server-ca-input;
+    in property <string> server-notice;
     callback login(string, string);
     callback register(string, string, string);
+    callback pick-server-ca();
+    callback save-server(string, string);
     in-out property <bool> register-mode;
     background: Theme.bg-content;
     clip: true;
@@ -1018,12 +1035,68 @@ export component AuthPanel inherits Rectangle {
                             font-weight: 700;
                             horizontal-alignment: center;
                         }
-                        Text {
-                            text: "Сервер: " + root.server;
-                            color: Theme.text-muted;
-                            font-size: 12px;
-                            horizontal-alignment: center;
-                            overflow: elide;
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 6px;
+                            Text {
+                                text: "Сервер: " + root.server;
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            AppButton {
+                                text: root.server-settings-open ? "Скрыть" : "Настроить сервер";
+                                kind: ButtonKind.link;
+                                small: true;
+                                enabled: !root.busy;
+                                clicked => { root.server-settings-open = !root.server-settings-open; }
+                            }
+                        }
+                        if root.server-settings-open: Rectangle {
+                            border-radius: 10px;
+                            background: Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                SectionHeader { text: "АДРЕС СЕРВЕРА"; }
+                                Field {
+                                    placeholder: "wss://адрес:7878/v1/signal";
+                                    text <=> root.server-url-input;
+                                    enabled: !root.busy;
+                                }
+                                SectionHeader { text: "СЕРТИФИКАТ CA (ЕСЛИ ПРИВАТНЫЙ)"; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Field {
+                                        placeholder: "путь к ca.pem (необязательно)";
+                                        text <=> root.server-ca-input;
+                                        enabled: !root.busy;
+                                    }
+                                    AppButton {
+                                        text: "Обзор…";
+                                        small: true;
+                                        enabled: !root.busy;
+                                        clicked => { root.pick-server-ca(); }
+                                    }
+                                }
+                                if root.server-notice != "": Text {
+                                    text: root.server-notice;
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                                AppButton {
+                                    text: "Сохранить сервер";
+                                    small: true;
+                                    enabled: !root.busy;
+                                    clicked => {
+                                        root.save-server(root.server-url-input, root.server-ca-input);
+                                    }
+                                }
+                            }
                         }
                         Rectangle { height: 8px; }
                         SectionHeader { text: "ИМЯ ПОЛЬЗОВАТЕЛЯ"; }
@@ -1286,6 +1359,8 @@ component MessageItem inherits Rectangle {
                         size: 40px;
                         initials: root.msg.initials;
                         color-index: root.msg.avatar;
+                        picture: root.msg.picture;
+                        has-picture: root.msg.has-picture;
                     }
                     if root.msg.grouped: Rectangle {
                         width: 40px;
@@ -1330,14 +1405,48 @@ component MessageItem inherits Rectangle {
                                 font-italic: true;
                             }
                         }
-                        // Read-only text input: the text can be selected and copied (Ctrl+C).
-                        if !root.msg.deleted && root.msg.body != "": TextInput {
-                            text: root.msg.body;
-                            read-only: true;
-                            wrap: word-wrap;
-                            color: root.busy ? Theme.text-muted : Theme.text-normal;
-                            selection-background-color: Theme.accent.with-alpha(0.45);
-                            single-line: false;
+                        // Read-only text input: the text can be selected and copied (Ctrl+C, right-click).
+                        if !root.msg.deleted && root.msg.body != "": Rectangle {
+                            height: body-input.preferred-height;
+                            ContextMenuArea {
+                                Menu {
+                                    MenuItem {
+                                        title: "Копировать";
+                                        activated => { body-input.copy(); }
+                                    }
+                                    MenuItem {
+                                        title: "Выделить всё";
+                                        activated => { body-input.select-all(); }
+                                    }
+                                    MenuItem {
+                                        title: "Копировать всё сообщение";
+                                        activated => { X2.copy-text(root.msg.body); }
+                                    }
+                                }
+                                body-input := TextInput {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: root.msg.body;
+                                    read-only: true;
+                                    wrap: word-wrap;
+                                    color: root.busy ? Theme.text-muted : Theme.text-normal;
+                                    selection-background-color: Theme.accent.with-alpha(0.45);
+                                    single-line: false;
+                                    key-pressed(event) => {
+                                        if !event.modifiers.alt && !event.modifiers.meta {
+                                            if event.modifiers.control && (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С" || (!event.modifiers.shift && event.text == Key.Insert)) {
+                                                self.copy();
+                                                return accept;
+                                            }
+                                            if event.modifiers.control && (event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф") {
+                                                self.select-all();
+                                                return accept;
+                                            }
+                                        }
+                                        reject
+                                    }
+                                }
+                            }
                         }
                         if root.msg.attachment-id != "" && !root.msg.deleted: Rectangle {
                             width: 340px;
@@ -1846,6 +1955,8 @@ export component ChatPanel inherits Rectangle {
             user-name: root.user-name;
             user-initials: root.user-initials;
             user-avatar: root.user-avatar;
+            user-picture: X2.self-picture;
+            user-has-picture: X2.self-has-picture;
             self-speaking: root.self-speaking;
             members: root.call-members;
             shares: root.call-shares;
@@ -2096,6 +2207,8 @@ export component ChatPanel inherits Rectangle {
                                 initials: root.initials;
                                 color-index: root.avatar;
                                 group: root.group;
+                                picture: X2.chat-picture;
+                                has-picture: X2.chat-has-picture;
                             }
                         }
                         Text {
@@ -2248,100 +2361,147 @@ export component ChatPanel inherits Rectangle {
                                     clicked => { root.attach(); }
                                 }
                             }
-                            flick := Flickable {
+                            Rectangle {
                                 horizontal-stretch: 1;
                                 height: min(max(input.preferred-height, 22px), 160px) + 24px;
-                                content-height: max(self.height, input.preferred-height + 24px);
-                                interactive: false;
-                                Text {
-                                    x: 0px;
-                                    y: 12px;
-                                    width: flick.width;
-                                    text: root.compose-text == "" && input.preedit-text == ""
-                                        ? (root.compose-mode == "edit" ? "Изменить сообщение"
-                                            : root.group ? "Написать в «" + root.title + "»" : "Написать @" + root.username)
-                                        : "";
-                                    color: Theme.text-faint;
-                                    overflow: elide;
-                                    accessible-role: none;
-                                }
-                                input := TextInput {
-                                    // Rust asks to put the cursor at a byte offset (mention
-                                    // picked, Ctrl+B / Ctrl+I).
-                                    property <int> cursor-tick: X2.cursor-tick;
-                                    changed cursor-tick => {
-                                        self.set-selection-offsets(X2.cursor-request, X2.cursor-request);
-                                        self.focus();
+                                ContextMenuArea {
+                                    Menu {
+                                        MenuItem {
+                                            title: "Вырезать";
+                                            activated => { input.cut(); }
+                                        }
+                                        MenuItem {
+                                            title: "Копировать";
+                                            activated => { input.copy(); }
+                                        }
+                                        MenuItem {
+                                            title: "Вставить";
+                                            activated => {
+                                                if !root.paste-image() {
+                                                    input.paste();
+                                                }
+                                            }
+                                        }
+                                        MenuItem {
+                                            title: "Выделить всё";
+                                            activated => { input.select-all(); }
+                                        }
                                     }
-                                    x: 0px;
-                                    y: 12px;
-                                    width: flick.width;
-                                    height: max(self.preferred-height, 22px);
-                                    text <=> root.compose-text;
-                                    wrap: word-wrap;
-                                    single-line: false;
-                                    color: Theme.text-strong;
-                                    selection-background-color: Theme.accent.with-alpha(0.45);
-                                    accessible-placeholder-text: "Сообщение";
-                                    // Enter sends, Shift+Enter starts a new line, Esc cancels a reply/edit.
-                                    key-pressed(event) => {
-                                        if event.modifiers.control && event.text == "v" && root.paste-image() {
-                                            return accept;
+                                    flick := Flickable {
+                                        width: 100%;
+                                        height: 100%;
+                                        content-height: max(self.height, input.preferred-height + 24px);
+                                        interactive: false;
+                                        Text {
+                                            x: 0px;
+                                            y: 12px;
+                                            width: flick.width;
+                                            text: root.compose-text == "" && input.preedit-text == ""
+                                                ? (root.compose-mode == "edit" ? "Изменить сообщение"
+                                                    : root.group ? "Написать в «" + root.title + "»" : "Написать @" + root.username)
+                                                : "";
+                                            color: Theme.text-faint;
+                                            overflow: elide;
+                                            accessible-role: none;
                                         }
-                                        // @ suggestions: ↑ ↓ pick, Enter / Tab insert, Esc closes.
-                                        if X2.mentions.length > 0 {
-                                            if event.text == Key.UpArrow {
-                                                X2.mention-index = max(0, X2.mention-index - 1);
-                                                return accept;
+                                        input := TextInput {
+                                            // Rust asks to put the cursor at a byte offset (mention
+                                            // picked, Ctrl+B / Ctrl+I).
+                                            property <int> cursor-tick: X2.cursor-tick;
+                                            changed cursor-tick => {
+                                                self.set-selection-offsets(X2.cursor-request, X2.cursor-request);
+                                                self.focus();
                                             }
-                                            if event.text == Key.DownArrow {
-                                                X2.mention-index = min(min(4, X2.mentions.length - 1), X2.mention-index + 1);
-                                                return accept;
+                                            x: 0px;
+                                            y: 12px;
+                                            width: flick.width;
+                                            height: max(self.preferred-height, 22px);
+                                            text <=> root.compose-text;
+                                            wrap: word-wrap;
+                                            single-line: false;
+                                            color: Theme.text-strong;
+                                            selection-background-color: Theme.accent.with-alpha(0.45);
+                                            accessible-placeholder-text: "Сообщение";
+                                            // Enter sends, Shift+Enter starts a new line, Esc cancels a reply/edit.
+                                            key-pressed(event) => {
+                                                if !event.modifiers.alt && !event.modifiers.meta {
+                                                    if (event.modifiers.control && (event.text == "v" || event.text == "V" || event.text == "м" || event.text == "М"))
+                                                        || (event.modifiers.shift && !event.modifiers.control && event.text == Key.Insert) {
+                                                        if !root.paste-image() {
+                                                            self.paste();
+                                                        }
+                                                        return accept;
+                                                    }
+                                                    if event.modifiers.control && (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С" || (!event.modifiers.shift && event.text == Key.Insert)) {
+                                                        self.copy();
+                                                        return accept;
+                                                    }
+                                                    if (event.modifiers.control && (event.text == "x" || event.text == "X" || event.text == "ч" || event.text == "Ч"))
+                                                        || (event.modifiers.shift && !event.modifiers.control && event.text == Key.Delete) {
+                                                        self.cut();
+                                                        return accept;
+                                                    }
+                                                    if event.modifiers.control && (event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф") {
+                                                        self.select-all();
+                                                        return accept;
+                                                    }
+                                                }
+                                                // @ suggestions: ↑ ↓ pick, Enter / Tab insert, Esc closes.
+                                                if X2.mentions.length > 0 {
+                                                    if event.text == Key.UpArrow {
+                                                        X2.mention-index = max(0, X2.mention-index - 1);
+                                                        return accept;
+                                                    }
+                                                    if event.text == Key.DownArrow {
+                                                        X2.mention-index = min(min(4, X2.mentions.length - 1), X2.mention-index + 1);
+                                                        return accept;
+                                                    }
+                                                    if event.text == Key.Return || event.text == Key.Tab {
+                                                        X2.mention-pick(X2.mention-index);
+                                                        return accept;
+                                                    }
+                                                    if event.text == Key.Escape {
+                                                        X2.mentions = [];
+                                                        return accept;
+                                                    }
+                                                }
+                                                // Ctrl+B bold, Ctrl+I italic (FEATURES_PLAN 2.9).
+                                                if event.modifiers.control && (event.text == "b" || event.text == "B" || event.text == "и" || event.text == "И") {
+                                                    X2.format-wrap(self.text, self.anchor-position-byte-offset, self.cursor-position-byte-offset, "**");
+                                                    return accept;
+                                                }
+                                                if event.modifiers.control && (event.text == "i" || event.text == "I" || event.text == "ш" || event.text == "Ш") {
+                                                    X2.format-wrap(self.text, self.anchor-position-byte-offset, self.cursor-position-byte-offset, "__");
+                                                    return accept;
+                                                }
+                                                if event.text == Key.Return && !event.modifiers.shift {
+                                                    if self.text != "" {
+                                                        root.send(self.text);
+                                                    }
+                                                    return accept;
+                                                }
+                                                if event.text == Key.Escape && root.compose-mode != "" {
+                                                    root.cancel-compose();
+                                                    return accept;
+                                                }
+                                                if event.text == Key.UpArrow && self.text == "" && root.compose-mode == "" && root.edit-last() {
+                                                    return accept;
+                                                }
+                                                reject
                                             }
-                                            if event.text == Key.Return || event.text == Key.Tab {
-                                                X2.mention-pick(X2.mention-index);
-                                                return accept;
+                                            edited => {
+                                                root.draft-changed(self.text);
+                                                if self.text != "" { root.typing(); }
+                                                X2.composer-edited(self.text, self.cursor-position-byte-offset);
                                             }
-                                            if event.text == Key.Escape {
-                                                X2.mentions = [];
-                                                return accept;
+                                            // Keep the cursor's line visible inside the 160 px box.
+                                            cursor-position-changed(p) => {
+                                                if 12px + p.y + flick.content-y < 0px {
+                                                    flick.content-y = min(0px, -p.y);
+                                                } else if 12px + p.y + 22px + flick.content-y > flick.height {
+                                                    flick.content-y = max(flick.height - flick.content-height, flick.height - p.y - 46px);
+                                                }
                                             }
-                                        }
-                                        // Ctrl+B bold, Ctrl+I italic (FEATURES_PLAN 2.9).
-                                        if event.modifiers.control && (event.text == "b" || event.text == "B" || event.text == "и" || event.text == "И") {
-                                            X2.format-wrap(self.text, self.anchor-position-byte-offset, self.cursor-position-byte-offset, "**");
-                                            return accept;
-                                        }
-                                        if event.modifiers.control && (event.text == "i" || event.text == "I" || event.text == "ш" || event.text == "Ш") {
-                                            X2.format-wrap(self.text, self.anchor-position-byte-offset, self.cursor-position-byte-offset, "__");
-                                            return accept;
-                                        }
-                                        if event.text == Key.Return && !event.modifiers.shift {
-                                            if self.text != "" {
-                                                root.send(self.text);
-                                            }
-                                            return accept;
-                                        }
-                                        if event.text == Key.Escape && root.compose-mode != "" {
-                                            root.cancel-compose();
-                                            return accept;
-                                        }
-                                        if event.text == Key.UpArrow && self.text == "" && root.compose-mode == "" && root.edit-last() {
-                                            return accept;
-                                        }
-                                        reject
-                                    }
-                                    edited => {
-                                        root.draft-changed(self.text);
-                                        if self.text != "" { root.typing(); }
-                                        X2.composer-edited(self.text, self.cursor-position-byte-offset);
-                                    }
-                                    // Keep the cursor's line visible inside the 160 px box.
-                                    cursor-position-changed(p) => {
-                                        if 12px + p.y + flick.content-y < 0px {
-                                            flick.content-y = min(0px, -p.y);
-                                        } else if 12px + p.y + 22px + flick.content-y > flick.height {
-                                            flick.content-y = max(flick.height - flick.content-height, flick.height - p.y - 46px);
                                         }
                                     }
                                 }

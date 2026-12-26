@@ -48,6 +48,7 @@ enum Out {
 pub(crate) struct PeerHandle {
     display_name: String,
     tx: mpsc::Sender<Out>,
+    media_tx: mpsc::Sender<Out>,
     kill: Arc<Notify>,
 }
 
@@ -67,9 +68,10 @@ impl PeerHandle {
         // `Closed` means the peer task is already shutting down and will clean up itself.
     }
 
-    /// Media datagrams: a full queue drops (the receiver conceals), never disconnects.
+    /// Media datagrams travel on their own bounded queue, so a burst of tunneled video
+    /// never fills the control queue or disconnects the peer (drops instead).
     fn send_media(&self, body: S) {
-        let _ = self.tx.try_send(Out::Frame {
+        let _ = self.media_tx.try_send(Out::Frame {
             request_id: 0,
             body,
         });
@@ -371,6 +373,7 @@ struct Session {
     /// This connection has a media session in the SFU.
     media: bool,
     me_tx: mpsc::Sender<Out>,
+    media_tx: mpsc::Sender<Out>,
     kill: Arc<Notify>,
 }
 
@@ -391,6 +394,7 @@ impl Session {
         PeerHandle {
             display_name: self.display_name.clone(),
             tx: self.me_tx.clone(),
+            media_tx: self.media_tx.clone(),
             kill: self.kill.clone(),
         }
     }
@@ -413,10 +417,26 @@ async fn connection(socket: WebSocket, state: AppState, _permit: OwnedSemaphoreP
     let cfg = state.config.clone();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Out>(cfg.outbound_queue);
+    let (media_tx, mut media_rx) = mpsc::channel::<Out>(cfg.outbound_queue.max(512));
 
     let mut writer = tokio::spawn(async move {
         let mut event_id = 0u64;
-        while let Some(out) = rx.recv().await {
+        loop {
+            // Control frames always go before tunneled media datagrams.
+            let out = tokio::select! {
+                biased;
+                ctrl = rx.recv() => match ctrl {
+                    Some(o) => o,
+                    None => break,
+                },
+                media = media_rx.recv() => match media {
+                    Some(o) => o,
+                    None => match rx.recv().await {
+                        Some(o) => o,
+                        None => break,
+                    },
+                },
+            };
             match out {
                 Out::Frame { request_id, body } => {
                     event_id += 1;
@@ -448,6 +468,7 @@ async fn connection(socket: WebSocket, state: AppState, _permit: OwnedSemaphoreP
         room: None,
         media: false,
         me_tx: tx,
+        media_tx,
         kill: Arc::new(Notify::new()),
     };
 

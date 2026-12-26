@@ -9,6 +9,8 @@ export component CallStrip inherits Rectangle {
     in property <string> user-name;
     in property <string> user-initials;
     in property <int> user-avatar;
+    in property <image> user-picture;
+    in property <bool> user-has-picture;
     in property <bool> self-speaking;
     in property <[MemberRow]> members;
     in property <[ShareRow]> shares;
@@ -130,6 +132,8 @@ export component CallStrip inherits Rectangle {
                 size: 22px;
                 initials: root.user-initials;
                 color-index: root.user-avatar;
+                picture: root.user-picture;
+                has-picture: root.user-has-picture;
             }
             Text {
                 text: root.user-name + " (вы)";
@@ -154,6 +158,8 @@ export component CallStrip inherits Rectangle {
                         size: 22px;
                         initials: m.initials;
                         color-index: m.avatar;
+                        picture: m.picture;
+                        has-picture: m.has-picture;
                     }
                     Text {
                         text: m.name + (m.speaking ? " · говорит" : "");

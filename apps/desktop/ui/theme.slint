@@ -862,6 +862,33 @@ export component Field inherits Rectangle {
                     }
                     accepted => { root.accepted(self.text); }
                     edited => { root.edited(self.text); }
+                    key-pressed(event) => {
+                        if !event.modifiers.alt && !event.modifiers.meta {
+                            if (event.modifiers.control && (event.text == "c" || event.text == "C" || event.text == "с" || event.text == "С" || (!event.modifiers.shift && event.text == Key.Insert))) {
+                                if root.input-type != InputType.password {
+                                    self.copy();
+                                }
+                                return accept;
+                            }
+                            if (event.modifiers.control && (event.text == "x" || event.text == "X" || event.text == "ч" || event.text == "Ч"))
+                                || (event.modifiers.shift && !event.modifiers.control && event.text == Key.Delete) {
+                                if root.input-type != InputType.password {
+                                    self.cut();
+                                }
+                                return accept;
+                            }
+                            if (event.modifiers.control && (event.text == "v" || event.text == "V" || event.text == "м" || event.text == "М"))
+                                || (event.modifiers.shift && !event.modifiers.control && event.text == Key.Insert) {
+                                self.paste();
+                                return accept;
+                            }
+                            if event.modifiers.control && (event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф") {
+                                self.select-all();
+                                return accept;
+                            }
+                        }
+                        reject
+                    }
                 }
             }
         }

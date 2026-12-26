@@ -17,6 +17,8 @@ export component IncomingWindow inherits Window {
     in property <string> place;
     in property <string> initials;
     in property <int> avatar;
+    in property <image> picture;
+    in property <bool> has-picture;
     in property <bool> group;
     // Already in another call: "Завершить текущий и принять".
     in property <bool> in-call;
@@ -65,6 +67,8 @@ export component IncomingWindow inherits Window {
                         size: 44px;
                         initials: root.initials;
                         color-index: root.avatar;
+                        picture: root.picture;
+                        has-picture: root.has-picture;
                         group: false;
                     }
                 }

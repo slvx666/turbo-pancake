@@ -120,7 +120,7 @@ impl CallConfig {
             advertise: None,
             connect_timeout: Duration::from_secs(10),
             reconnect_timeout: Duration::from_secs(10),
-            silence_timeout: Duration::from_secs(3),
+            silence_timeout: Duration::from_secs(5),
             send_loss: 0.0,
             recv_loss: 0.0,
             stun_servers: Vec::new(),
@@ -257,6 +257,8 @@ pub struct CallStats {
     pub preview_frames_sent: u64,
     pub preview_packets_sent: u64,
     pub preview_packets_received: u64,
+    pub screen_audio_packets_sent: u64,
+    pub screen_audio_packets_received: u64,
     /// Camera access units sent (both layers) and camera RTP received.
     pub camera_frames_sent: u64,
     pub camera_packets_received: u64,
@@ -904,6 +906,7 @@ impl Worker {
             let mut api = self.peer.rtc.direct_api();
             if let Some(tx) = api.stream_tx_by_mid(mid, None) {
                 tx.write_rtp(write);
+                self.st.screen_audio_packets_sent += 1;
             }
         }
     }
@@ -1162,6 +1165,9 @@ impl Worker {
                         });
                     }
                     return;
+                }
+                if mid.is_some() && mid == self.screen_audio_mid {
+                    self.st.screen_audio_packets_received += 1;
                 }
                 (self.on_audio)(AudioIn {
                     ssrc: *p.header.ssrc,

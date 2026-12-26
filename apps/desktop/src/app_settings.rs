@@ -133,6 +133,10 @@ pub struct AppSettings {
     pub auto_gain: bool,
     /// Volume of a watched share's sound, percent (0–200).
     pub share_volume: u8,
+    /// Watched share audio muted independently of speaker mute.
+    pub share_muted: bool,
+    /// Saved per-user stream playback volumes (`user_id` -> percent 0..=200; 100 omitted).
+    pub stream_volumes: Vec<(String, u8)>,
     /// Recently sent emoji, newest first.
     pub recent_emoji: Vec<String>,
     /// UI sounds the user switched off, by `sounds::Cue` key.
@@ -156,11 +160,37 @@ pub struct AppSettings {
     pub hotkeys: Vec<(String, String)>,
     /// "Now playing" is shared with friends (FEATURES_PLAN 3.10, off by default).
     pub share_activity: bool,
-    /// Share picker quality: 0 auto, 1 clarity, 2 60 fps, 3 120 fps.
+    /// Share picker quality: 0 1080p60, 1 1440p30, 2 720p30, 3 1440p120.
     pub share_quality: u32,
+    /// Optional custom share resolution: 0 preset, 1 720p, 2 1080p, 3 1440p.
+    pub share_res: u32,
+    /// Optional custom share frame rate: 0 preset, 30, 60, or 120.
+    pub share_fps: u32,
+    /// Optional custom share bitrate in kbps: 0 preset/auto, else 2500..=20000.
+    pub share_bitrate_kbps: u32,
+    /// Send computer / window audio with screen shares.
+    pub share_audio: bool,
+    /// Adapt screen share quality to network conditions.
+    pub share_adaptive: bool,
+    /// Preferred watched layer: 0 auto, 1 high, 2 low.
+    pub watch_layer: u32,
+    /// Show preview thumbnails grid of other shares.
+    pub previews_visible: bool,
+    /// Microphone muted state remembered across restarts.
+    pub muted: bool,
+    /// Output deafened state remembered across restarts.
+    pub deafened: bool,
+    /// Last selected share picker tab: 0 screens, 1 windows.
+    pub picker_tab: u32,
+    /// Saved per-user playback volumes (`user_id` -> percent 0..=200; 100 omitted).
+    pub member_volumes: Vec<(String, u8)>,
     // ---- 2.x phase 3.5 ----
     /// The chosen camera's device id ("" = the first one).
     pub camera: String,
+    /// Saved server signaling URL (`""` = build-time default or local loopback).
+    pub server_url: String,
+    /// Saved path to a private CA PEM file (`""` = build-time CA or public web PKI).
+    pub server_ca: String,
 }
 
 impl Default for AppSettings {
@@ -189,6 +219,8 @@ impl Default for AppSettings {
             input_profile: InputProfile::default(),
             auto_gain: false,
             share_volume: 100,
+            share_muted: false,
+            stream_volumes: Vec::new(),
             recent_emoji: Vec::new(),
             muted_cues: Vec::new(),
             quiet_hours: false,
@@ -202,7 +234,63 @@ impl Default for AppSettings {
             hotkeys: Vec::new(),
             share_activity: false,
             share_quality: 0,
+            share_res: 0,
+            share_fps: 0,
+            share_bitrate_kbps: 0,
+            share_audio: true,
+            share_adaptive: true,
+            watch_layer: 0,
+            previews_visible: true,
+            muted: false,
+            deafened: false,
+            picker_tab: 0,
+            member_volumes: Vec::new(),
             camera: String::new(),
+            server_url: String::new(),
+            server_ca: String::new(),
+        }
+    }
+}
+
+/// Key for saved per-user volumes (UUID or short id, no separators).
+fn volume_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ';' | ':' | '='))
+        .take(64)
+        .collect()
+}
+
+fn parse_volumes(raw: &str) -> Vec<(String, u8)> {
+    raw.split(';')
+        .filter_map(|pair| pair.split_once(':'))
+        .filter_map(|(uid, pct)| {
+            let uid = volume_key(uid.trim());
+            let pct = pct.trim().parse::<u16>().ok()?.min(200) as u8;
+            (!uid.is_empty() && pct != 100).then_some((uid, pct))
+        })
+        .take(200)
+        .collect()
+}
+
+fn format_volumes(list: &[(String, u8)]) -> String {
+    list.iter()
+        .map(|(u, v)| format!("{}:{}", volume_key(u), (*v).min(200)))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn set_volume_entry(list: &mut Vec<(String, u8)>, user_id: &str, percent: u8) {
+    let key = volume_key(user_id);
+    if key.is_empty() {
+        return;
+    }
+    let pct = percent.min(200);
+    list.retain(|(u, _)| u != &key);
+    if pct != 100 {
+        list.push((key, pct));
+        if list.len() > 200 {
+            list.remove(0);
         }
     }
 }
@@ -334,6 +422,10 @@ impl AppSettings {
                         s.share_volume = v.min(200) as u8;
                     }
                 }
+                "share_muted" => s.share_muted = value.unwrap_or(s.share_muted),
+                "stream_volumes" => {
+                    s.stream_volumes = parse_volumes(raw);
+                }
                 "recent_emoji" => s.recent_emoji = token_list(raw, RECENT_EMOJI_MAX),
                 "muted_cues" => s.muted_cues = token_list(raw, 32),
                 "quiet_hours" => s.quiet_hours = value.unwrap_or(s.quiet_hours),
@@ -383,7 +475,45 @@ impl AppSettings {
                         s.share_quality = v.min(3);
                     }
                 }
+                "share_res" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.share_res = v.min(3);
+                    }
+                }
+                "share_fps" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.share_fps = match v {
+                            30 | 60 | 120 => v,
+                            _ => 0,
+                        };
+                    }
+                }
+                "share_bitrate_kbps" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.share_bitrate_kbps = if v == 0 { 0 } else { v.clamp(2_500, 20_000) };
+                    }
+                }
+                "share_audio" => s.share_audio = value.unwrap_or(s.share_audio),
+                "share_adaptive" => s.share_adaptive = value.unwrap_or(s.share_adaptive),
+                "watch_layer" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.watch_layer = v.min(2);
+                    }
+                }
+                "previews_visible" => s.previews_visible = value.unwrap_or(s.previews_visible),
+                "muted" => s.muted = value.unwrap_or(s.muted),
+                "deafened" => s.deafened = value.unwrap_or(s.deafened),
+                "picker_tab" => {
+                    if let Ok(v) = raw.parse::<u32>() {
+                        s.picker_tab = v.min(1);
+                    }
+                }
+                "member_volumes" => {
+                    s.member_volumes = parse_volumes(raw);
+                }
                 "camera" => s.camera = long_value(raw),
+                "server_url" => s.server_url = device_id(raw),
+                "server_ca" => s.server_ca = device_id(raw),
                 _ => {}
             }
         }
@@ -413,7 +543,7 @@ impl AppSettings {
             self.feed_bubbles,
         ) + &format!(
             "sidebar_width={}\nsidebar_narrow={}\nright_panel={}\nwindow={}\ninput_gain={}\n\
-             input_profile={}\nauto_gain={}\nshare_volume={}\nrecent_emoji={}\nmuted_cues={}\n",
+             input_profile={}\nauto_gain={}\nshare_volume={}\nshare_muted={}\nstream_volumes={}\nrecent_emoji={}\nmuted_cues={}\n",
             self.sidebar_width,
             self.sidebar_narrow,
             self.right_panel,
@@ -425,6 +555,8 @@ impl AppSettings {
             self.input_profile.index(),
             self.auto_gain,
             self.share_volume,
+            self.share_muted,
+            format_volumes(&self.stream_volumes),
             self.recent_emoji.join(","),
             self.muted_cues.join(","),
         ) + &format!(
@@ -446,7 +578,20 @@ ptt_delay={}
 hotkeys={}
 share_activity={}
 share_quality={}
+share_res={}
+share_fps={}
+share_bitrate_kbps={}
+share_audio={}
+share_adaptive={}
+watch_layer={}
+previews_visible={}
+muted={}
+deafened={}
+picker_tab={}
+member_volumes={}
 camera={}
+server_url={}
+server_ca={}
 ",
             self.ptt,
             short_value(&self.ptt_key),
@@ -458,8 +603,31 @@ camera={}
                 .join(";"),
             self.share_activity,
             self.share_quality,
+            self.share_res,
+            self.share_fps,
+            self.share_bitrate_kbps,
+            self.share_audio,
+            self.share_adaptive,
+            self.watch_layer,
+            self.previews_visible,
+            self.muted,
+            self.deafened,
+            self.picker_tab,
+            format_volumes(&self.member_volumes),
             long_value(&self.camera),
+            device_id(&self.server_url),
+            device_id(&self.server_ca),
         )
+    }
+
+    /// Saves a user's playback volume (percent 0..=200); 100 removes the override.
+    pub fn set_member_volume(&mut self, user_id: &str, percent: u8) {
+        set_volume_entry(&mut self.member_volumes, user_id, percent);
+    }
+
+    /// Saves a user's stream playback volume (percent 0..=200); 100 removes the override.
+    pub fn set_stream_volume(&mut self, user_id: &str, percent: u8) {
+        set_volume_entry(&mut self.stream_volumes, user_id, percent);
     }
 
     /// Puts `emoji` first in the recent list (no duplicates, bounded).
@@ -536,6 +704,8 @@ mod tests {
             input_profile: InputProfile::Studio,
             auto_gain: true,
             share_volume: 60,
+            share_muted: true,
+            stream_volumes: vec![("user-1".into(), 120)],
             recent_emoji: vec!["👍".into(), "😂".into()],
             muted_cues: vec!["message".into()],
             quiet_hours: true,
@@ -552,16 +722,60 @@ mod tests {
             ],
             share_activity: true,
             share_quality: 3,
+            share_res: 2,
+            share_fps: 60,
+            share_bitrate_kbps: 12_000,
+            share_audio: false,
+            share_adaptive: false,
+            watch_layer: 2,
+            previews_visible: false,
+            muted: true,
+            deafened: true,
+            picker_tab: 1,
+            member_volumes: vec![("user-1".into(), 45), ("user-2".into(), 160)],
             camera: r"\\?\USB#VID_046D&PID_085C&MI_00#7&1B2C#{e5323777-f976-4f5b-9b55-b94699c46e44}\global".into(),
+            server_url: "wss://example.com:7878/v1/signal".into(),
+            server_ca: r"C:\keys\ca.pem".into(),
         };
         assert_eq!(AppSettings::parse(&s.to_text()), s);
         assert_eq!(AppSettings::parse(""), AppSettings::default());
         // Phase 3 defaults: no push-to-talk, nothing shared, delay clamped.
         let d = AppSettings::default();
         assert!(!d.ptt && !d.share_activity && d.hotkeys.is_empty());
+        assert!(d.share_audio && d.share_adaptive && d.previews_visible);
+        assert!(!d.share_muted && d.stream_volumes.is_empty());
+        assert_eq!((d.share_res, d.share_fps, d.share_bitrate_kbps), (0, 0, 0));
+        assert!(!d.muted && !d.deafened && d.member_volumes.is_empty());
         assert_eq!(d.ptt_delay, 200);
         assert_eq!(AppSettings::parse("ptt_delay=99999").ptt_delay, 2000);
         assert_eq!(AppSettings::parse("share_quality=9").share_quality, 3);
+        assert_eq!(AppSettings::parse("share_res=9").share_res, 3);
+        assert_eq!(AppSettings::parse("share_fps=77").share_fps, 0);
+        assert_eq!(
+            AppSettings::parse("share_bitrate_kbps=99999").share_bitrate_kbps,
+            20_000
+        );
+        assert_eq!(
+            AppSettings::parse("share_bitrate_kbps=100").share_bitrate_kbps,
+            2_500
+        );
+        assert_eq!(AppSettings::parse("watch_layer=9").watch_layer, 2);
+        assert_eq!(AppSettings::parse("picker_tab=9").picker_tab, 1);
+        assert_eq!(
+            AppSettings::parse("member_volumes=u1:250;u2:100;bad;:10;u3:0").member_volumes,
+            vec![("u1".to_owned(), 200), ("u3".to_owned(), 0)]
+        );
+        assert_eq!(
+            AppSettings::parse("stream_volumes=u1:250;u2:100;u3:35").stream_volumes,
+            vec![("u1".to_owned(), 200), ("u3".to_owned(), 35)]
+        );
+        let mut mv = AppSettings::default();
+        mv.set_member_volume("abc", 75);
+        mv.set_member_volume("abc", 100);
+        assert!(mv.member_volumes.is_empty());
+        mv.set_stream_volume("abc", 40);
+        mv.set_stream_volume("abc", 100);
+        assert!(mv.stream_volumes.is_empty());
         assert_eq!(
             AppSettings::parse("hotkeys=mute:Ctrl+M;bad;:x;leave:").hotkeys,
             vec![("mute".to_owned(), "Ctrl+M".to_owned())]

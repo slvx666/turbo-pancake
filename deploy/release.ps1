@@ -152,6 +152,22 @@ function Set-Var([string]$k, [string]$v) { if ($v) { [Environment]::SetEnvironme
 $t0 = [DateTime]::UtcNow
 try {
     foreach ($k in $buildVars.Keys) { Set-Var $k $buildVars[$k] }
+    $stickerDir = if ($env:TURBO_PANCAKE_STICKERS_DIR) { $env:TURBO_PANCAKE_STICKERS_DIR } else { Join-Path $workspacePath 'assets/stickers' }
+    $stickerCount = 0
+    $stickerManifest = Join-Path $stickerDir 'stickers.json'
+    if (Test-Path $stickerManifest -PathType Leaf) {
+        try {
+            $sj = Get-Content -Raw $stickerManifest | ConvertFrom-Json
+            $stickerCount = @($sj.stickers).Count
+        } catch {
+            $stickerCount = 0
+        }
+    }
+    if ($stickerCount -eq 0) {
+        Write-Host "release: note: no stickers found in $stickerDir (public builds omit third-party stickers; users can place them in %LOCALAPPDATA%\turbo-pancake\stickers\)"
+    } else {
+        Write-Host "release: embedding $stickerCount stickers from $stickerDir"
+    }
     Write-Host "== build $Version (client, launcher, signing tool)"
     Cargo @('build', '--release', '--locked', '--target-dir', $TargetDir,
             '-p', 'turbo-pancake-launcher', '-p', 'turbo-pancake-desktop', '-p', 'turbo-pancake-update-tool') 'client'

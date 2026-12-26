@@ -425,6 +425,14 @@ pub enum Update {
         conversation_id: String,
         messages: Vec<MessageView>,
     },
+    /// Transient failure of `SetVoiceState`: the UI clears its optimistic cache and retries.
+    VoiceStateFailed {
+        call_id: String,
+        muted: bool,
+        deafened: bool,
+        sharing: bool,
+        camera: bool,
+    },
 }
 
 /// See [`Update::Incoming`].
@@ -859,9 +867,9 @@ impl Worker {
                 deafened,
                 sharing,
                 camera,
-            } => {
-                if let Some(engine) = &self.engine {
-                    let _ = engine
+            } => match &self.engine {
+                Some(engine) => {
+                    if let Err(e) = engine
                         .api
                         .set_voice_state(
                             &call_id,
@@ -871,9 +879,28 @@ impl Worker {
                             sharing,
                             camera,
                         )
-                        .await;
+                        .await
+                        && e.is_transient()
+                    {
+                        self.emit(Update::VoiceStateFailed {
+                            call_id,
+                            muted,
+                            deafened,
+                            sharing,
+                            camera,
+                        });
+                    }
                 }
-            }
+                None => {
+                    self.emit(Update::VoiceStateFailed {
+                        call_id,
+                        muted,
+                        deafened,
+                        sharing,
+                        camera,
+                    });
+                }
+            },
             Command::SetActivity { text } => {
                 if let Some(engine) = &self.engine {
                     let _ = engine.api.set_activity(&text).await;

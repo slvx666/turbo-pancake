@@ -94,6 +94,14 @@ pub use camera::{CameraView, SELF_CAMERA};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
+/// Rare background attempts to return from the TCP tunnel back to UDP in `Auto` mode.
+const UDP_PROBE_WORKED_DELAYS: [Duration; 4] = [
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
+const UDP_PROBE_COLD_DELAYS: [Duration; 2] = [Duration::from_secs(120), Duration::from_secs(300)];
 
 /// Which way media travels to the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +206,10 @@ pub enum Command {
     SetDeafened(bool),
     /// Local playback gain of one member (by peer id), 0.0–4.0, on top of the call volume.
     SetMemberVolume(String, f32),
+    /// Saved per-user playback volumes (`user_id` -> gain 0.0–4.0); survive reconnects and restarts.
+    SetSavedUserVolumes(Vec<(String, f32)>),
+    /// Maps active call signaling `peer_id` -> stable account `user_id` so saved volumes apply.
+    SetPeerUsers(Vec<(String, String)>),
     /// Voice activation threshold in dBFS; `None` = always send.
     SetVoiceGate(Option<f32>),
     /// Microphone gain before processing, 0.0–2.0 (FEATURES_PLAN 1.5).
@@ -205,9 +217,14 @@ pub enum Command {
     /// Microphone check: hear the own processed microphone. Outside a call it opens the
     /// devices for the check only (no network) and closes them when it ends.
     MicTest(bool),
-    /// Local volume of the watched share's sound, 0.0–2.0, on top of the member's
-    /// volume (FEATURES_PLAN 1.11).
+    /// Local volume of the watched share's sound (fallback when no per-user override), 0.0–2.0.
     SetShareVolume(f32),
+    /// Independent mute switch for watched share audio (preserves saved stream volume).
+    SetShareMuted(bool),
+    /// Local stream playback gain of one member (by peer id), 0.0–2.0, independent of voice volume.
+    SetStreamVolume(String, f32),
+    /// Saved per-user stream playback volumes (`user_id` -> gain 0.0–2.0).
+    SetSavedStreamVolumes(Vec<(String, f32)>),
     /// Push-to-talk mode (FEATURES_PLAN 3.2): the microphone sends only while the key is
     /// held ([`Command::PushToTalk`]); off = voice activation or always.
     SetPushToTalkMode(bool),
@@ -315,6 +332,8 @@ pub struct ShareView {
     /// Its preview stream on our media session while we receive it (key of the
     /// preview pictures).
     pub preview_ssrc: Option<u32>,
+    /// Local playback gain set for this share's sound, 0.0–2.0 (independent of voice volume).
+    pub stream_volume: f32,
 }
 
 /// Everything the UI shows, published by the session thread.
@@ -331,6 +350,8 @@ pub struct Snapshot {
     pub members: Vec<Member>,
     pub media: Option<MediaStatus>,
     pub deafened: bool,
+    pub share_volume: f32,
+    pub share_muted: bool,
     pub engine: Option<EngineStatus>,
     pub call: Option<CallStats>,
     pub signaling_rtt_ms: Option<f64>,
@@ -559,7 +580,7 @@ struct ShareState {
 /// Pacing of our main video for a target bitrate: room for keyframes above the average,
 /// at least the S3 rate (two repair rounds inside str0m's window on a LAN).
 fn pacing_bps(kbps: u32) -> u32 {
-    (kbps.saturating_mul(1600)).max(12_000_000)
+    (kbps.saturating_mul(2000)).max(12_000_000)
 }
 
 struct Core {
@@ -572,6 +593,10 @@ struct Core {
     share_restarts: RestartBudget,
     /// When to start the share again, and with what.
     share_retry: Option<(Instant, ShareConfig)>,
+    /// Automatic restarts of system audio capture after a device error.
+    audio_restarts: RestartBudget,
+    /// When to retry starting system audio capture.
+    audio_retry_at: Option<Instant>,
     /// Worst loss on the way from the server to the other members (`VoiceFeedback`).
     listeners_loss: f32,
     /// Voice encoder resilience following the measured loss.
@@ -592,8 +617,16 @@ struct Core {
     member_order: u64,
     /// Other members' streams on our media session: peer id → SSRC (= engine peer id).
     tracks: HashMap<String, u32>,
-    /// Per-member playback gain set by the user: peer id → gain.
+    /// Per-member playback gain set by the user in this call: peer id → gain.
     member_volumes: HashMap<String, f32>,
+    /// Persistent per-user playback gains (survive reconnects and leaving calls): user id → gain.
+    saved_user_volumes: HashMap<String, f32>,
+    /// Per-member stream playback gain in this call: peer id → gain.
+    stream_volumes: HashMap<String, f32>,
+    /// Persistent per-user stream playback gains: user id → gain.
+    saved_stream_volumes: HashMap<String, f32>,
+    /// Active call's mapping: peer id → stable account user id.
+    peer_users: HashMap<String, String>,
     input_gain: f32,
     mic_test: bool,
     share_audio_source: SystemAudioSource,
@@ -601,10 +634,23 @@ struct Core {
     ptt_mode: bool,
     ptt_open: bool,
     share_volume: f32,
+    share_muted: bool,
     audio: Option<Audio>,
     media: Option<Media>,
     /// Transport of the next media session.
     next_transport: MediaTransport,
+    /// Whether UDP reached `CallState::Connected` in the current room.
+    udp_worked: bool,
+    /// Server explicitly rejected a UDP offer on this connection.
+    server_no_udp: bool,
+    /// Background probe to return from Tunnel to UDP in `Auto` mode.
+    udp_probe_at: Option<Instant>,
+    udp_probes: u32,
+    udp_probing: bool,
+    /// Consecutive media failures (for backoff before retrying).
+    media_failures: u32,
+    /// Earliest time to restart a failed media session.
+    media_retry_at: Option<Instant>,
     generation: u64,
     call_tx: mpsc::UnboundedSender<(u64, CallEvent)>,
     call_rx: Option<mpsc::UnboundedReceiver<(u64, CallEvent)>>,
@@ -694,6 +740,8 @@ impl Core {
         Self {
             share_restarts: RestartBudget::default(),
             share_retry: None,
+            audio_restarts: RestartBudget::default(),
+            audio_retry_at: None,
             listeners_loss: 0.0,
             voice_adapter: LossAdapter::new(cfg.engine.encoder),
             voice_adapt_at: Instant::now(),
@@ -715,15 +763,27 @@ impl Core {
             member_order: 0,
             tracks: HashMap::new(),
             member_volumes: HashMap::new(),
+            saved_user_volumes: HashMap::new(),
+            stream_volumes: HashMap::new(),
+            saved_stream_volumes: HashMap::new(),
+            peer_users: HashMap::new(),
             input_gain: 1.0,
             mic_test: false,
             share_audio_source: SystemAudioSource::AllExceptSelf,
             ptt_mode: false,
             ptt_open: false,
             share_volume: 1.0,
+            share_muted: false,
             audio: None,
             media: None,
             next_transport,
+            udp_worked: false,
+            server_no_udp: false,
+            udp_probe_at: None,
+            udp_probes: 0,
+            udp_probing: false,
+            media_failures: 0,
+            media_retry_at: None,
             generation: 0,
             call_tx,
             call_rx: Some(call_rx),
@@ -957,6 +1017,13 @@ impl Core {
         self.dirty = true;
         // A new connection may take another network path: start with UDP again.
         self.next_transport = first_transport(self.cfg.transport);
+        self.udp_worked = false;
+        self.server_no_udp = false;
+        self.udp_probe_at = None;
+        self.udp_probes = 0;
+        self.udp_probing = false;
+        self.media_failures = 0;
+        self.media_retry_at = None;
         if let Some(room) = self.want_room.clone() {
             self.send_join(room);
         }
@@ -1033,6 +1100,15 @@ impl Core {
         // watched share cannot follow. Our own share keeps running and is announced again.
         self.unwatch();
         self.member_volumes.clear();
+        self.stream_volumes.clear();
+        self.peer_users.clear();
+        self.udp_worked = false;
+        self.server_no_udp = false;
+        self.udp_probe_at = None;
+        self.udp_probes = 0;
+        self.udp_probing = false;
+        self.media_failures = 0;
+        self.media_retry_at = None;
         self.outbox.clear();
         self.snap.peer_id = None;
         self.snap.signaling_rtt_ms = None;
@@ -1158,6 +1234,40 @@ impl Core {
                 };
                 self.sync_playback_volume();
             }
+            Command::SetShareMuted(muted) => {
+                self.share_muted = muted;
+                self.sync_playback_volume();
+            }
+            Command::SetStreamVolume(peer, v) => {
+                let gain = if v.is_finite() {
+                    v.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
+                self.stream_volumes.insert(peer.clone(), gain);
+                if let Some(uid) = self.peer_users.get(&peer).cloned() {
+                    if (gain - 1.0).abs() < 0.005 {
+                        self.saved_stream_volumes.remove(&uid);
+                    } else {
+                        self.saved_stream_volumes.insert(uid, gain);
+                    }
+                }
+                self.sync_playback_volume();
+            }
+            Command::SetSavedStreamVolumes(list) => {
+                self.saved_stream_volumes = list
+                    .into_iter()
+                    .filter_map(|(u, v)| {
+                        let g = if v.is_finite() {
+                            v.clamp(0.0, 2.0)
+                        } else {
+                            1.0
+                        };
+                        ((g - 1.0).abs() >= 0.005).then_some((u, g))
+                    })
+                    .collect();
+                self.sync_playback_volume();
+            }
             Command::SetMuted(m) => {
                 if m != self.cfg.engine.muted {
                     crate::alerts::with(|a| a.mute_changed(m));
@@ -1200,7 +1310,37 @@ impl Core {
                 self.sync_playback_volume();
             }
             Command::SetMemberVolume(peer, v) => {
-                self.member_volumes.insert(peer, v.clamp(0.0, 4.0));
+                let gain = v.clamp(0.0, 4.0);
+                self.member_volumes.insert(peer.clone(), gain);
+                if let Some(uid) = self.peer_users.get(&peer).cloned() {
+                    if (gain - 1.0).abs() < 0.005 {
+                        self.saved_user_volumes.remove(&uid);
+                    } else {
+                        self.saved_user_volumes.insert(uid, gain);
+                    }
+                }
+                self.sync_playback_volume();
+            }
+            Command::SetSavedUserVolumes(list) => {
+                self.saved_user_volumes = list
+                    .into_iter()
+                    .filter_map(|(u, v)| {
+                        let g = v.clamp(0.0, 4.0);
+                        ((g - 1.0).abs() >= 0.005).then_some((u, g))
+                    })
+                    .collect();
+                self.sync_playback_volume();
+            }
+            Command::SetPeerUsers(pairs) => {
+                self.peer_users = pairs.into_iter().collect();
+                for (peer, uid) in &self.peer_users {
+                    if let Some(&saved) = self.saved_user_volumes.get(uid) {
+                        self.member_volumes.entry(peer.clone()).or_insert(saved);
+                    }
+                    if let Some(&saved) = self.saved_stream_volumes.get(uid) {
+                        self.stream_volumes.entry(peer.clone()).or_insert(saved);
+                    }
+                }
                 self.sync_playback_volume();
             }
             Command::SetVoiceGate(g) => {
@@ -1224,6 +1364,8 @@ impl Core {
             }
             Command::SetShareAudio(on) => {
                 self.cfg.share_audio = on;
+                self.audio_restarts = RestartBudget::default();
+                self.audio_retry_at = None;
                 if self.share.is_some() {
                     self.sync_system_audio();
                 }
@@ -1231,6 +1373,8 @@ impl Core {
             Command::SetShareAudioSource(source) => {
                 if source != self.share_audio_source {
                     self.share_audio_source = source;
+                    self.audio_restarts = RestartBudget::default();
+                    self.audio_retry_at = None;
                     // A running capture of the other source stops; the next sync (now or
                     // with the share) starts the right one.
                     if let Some(c) = self.system_audio.take() {
@@ -1278,19 +1422,52 @@ impl Core {
         }
     }
 
+    /// Local volume set for a member (ephemeral peer override or persistent user override).
+    fn member_volume(&self, peer: &str) -> f32 {
+        self.member_volumes
+            .get(peer)
+            .copied()
+            .or_else(|| {
+                self.peer_users
+                    .get(peer)
+                    .and_then(|u| self.saved_user_volumes.get(u).copied())
+            })
+            .unwrap_or(1.0)
+    }
+
     /// Engine gain of a member's stream: call volume × their own volume.
     fn gain(&self, peer: &str) -> f32 {
         if self.deafened {
             return 0.0;
         }
-        let own = self.member_volumes.get(peer).copied().unwrap_or(1.0);
+        let own = self.member_volume(peer);
         (self.remote_volume * own).clamp(0.0, 4.0)
     }
 
-    /// Engine gain of the watched share's sound: the member's gain × the share volume.
+    /// Local stream volume set for a member (independent of their voice volume).
+    pub(super) fn stream_volume(&self, peer: &str) -> f32 {
+        self.stream_volumes
+            .get(peer)
+            .copied()
+            .or_else(|| {
+                self.peer_users
+                    .get(peer)
+                    .and_then(|u| self.saved_stream_volumes.get(u).copied())
+            })
+            .unwrap_or(self.share_volume)
+    }
+
+    /// Engine gain of the watched share's sound: call volume × the share's own volume
+    /// (decoupled from the streamer's voice volume so muting a speaker keeps stream audio).
     pub(super) fn share_gain(&self) -> f32 {
-        let member = self.watching.as_deref().map_or(0.0, |p| self.gain(p));
-        (member * self.share_volume).clamp(0.0, 4.0)
+        if self.deafened || self.share_muted {
+            return 0.0;
+        }
+        let own = self
+            .watching
+            .as_deref()
+            .map_or(self.share_volume, |p| self.stream_volume(p));
+        (self.remote_volume * own).clamp(0.0, 4.0)
     }
 
     fn sync_playback_volume(&mut self) {
@@ -1344,6 +1521,15 @@ impl Core {
         self.members.clear();
         self.tracks.clear();
         self.member_volumes.clear();
+        self.stream_volumes.clear();
+        self.peer_users.clear();
+        self.udp_worked = false;
+        self.udp_probe_at = None;
+        self.udp_probes = 0;
+        self.udp_probing = false;
+        self.media_failures = 0;
+        self.media_retry_at = None;
+        self.audio_retry_at = None;
         // Our call ends for us (sound only once the server had confirmed it).
         crate::alerts::with(|a| a.call_left());
         let room = self.joined.take().or_else(|| self.want_room.clone());
@@ -1371,6 +1557,44 @@ impl Core {
             if self.share.is_none() {
                 let why = self.snap.last_error.clone().unwrap_or_default();
                 self.retry_share(config, &why);
+            }
+        }
+        if let Some(at) = self.media_retry_at
+            && Instant::now() >= at
+            && self.media.is_none()
+            && self.joined.is_some()
+            && self.online
+        {
+            self.media_retry_at = None;
+            self.start_media();
+        }
+        if let Some(at) = self.udp_probe_at
+            && Instant::now() >= at
+            && self.cfg.transport == TransportPref::Auto
+            && !self.server_no_udp
+            && self.joined.is_some()
+            && self.online
+            && self.media.as_ref().is_some_and(|m| {
+                m.transport == MediaTransport::Tunnel && m.state == CallState::Connected
+            })
+            && !self
+                .joined
+                .as_deref()
+                .is_some_and(|r| r.starts_with(proto::ECHO_ROOM_PREFIX))
+        {
+            self.udp_probe_at = None;
+            self.udp_probes = self.udp_probes.saturating_add(1);
+            self.udp_probing = true;
+            self.next_transport = MediaTransport::Udp;
+            self.end_media();
+            self.start_media();
+        }
+        if self.share.is_some() && self.cfg.share_audio {
+            let dead = self.system_audio.as_ref().is_some_and(|c| !c.is_running());
+            let retry_due = self.audio_retry_at.is_some_and(|at| Instant::now() >= at);
+            if dead || (self.system_audio.is_none() && retry_due) {
+                self.audio_retry_at = None;
+                self.sync_system_audio();
             }
         }
         self.adapt_share();
@@ -1415,6 +1639,7 @@ impl Core {
                             .contains(peer)
                             .then(|| self.preview_tracks.get(peer).map(|(s, _)| *s))
                             .flatten(),
+                        stream_volume: self.stream_volume(peer),
                     },
                 ))
             })
@@ -1422,6 +1647,11 @@ impl Core {
         shares.sort_by_key(|(o, _)| *o);
         self.snap.shares = shares.into_iter().map(|(_, s)| s).collect();
         self.snap.deafened = self.deafened;
+        self.snap.share_muted = self.share_muted;
+        self.snap.share_volume = self
+            .watching
+            .as_deref()
+            .map_or(self.share_volume, |p| self.stream_volume(p));
         self.snap.room = self.want_room.clone();
         self.snap.joined = self.joined.is_some();
         self.snap.engine = self.audio.as_ref().map(|a| a.engine.status());
@@ -1445,7 +1675,7 @@ impl Core {
                     peer_id: peer.clone(),
                     name: name.clone(),
                     ssrc,
-                    volume: self.member_volumes.get(peer).copied().unwrap_or(1.0),
+                    volume: self.member_volume(peer),
                     stream: ssrc
                         .and_then(|s| streams?.iter().find(|p| p.peer == PeerId::from(s)).cloned()),
                 }
@@ -1464,5 +1694,69 @@ fn first_transport(pref: TransportPref) -> MediaTransport {
     match pref {
         TransportPref::Tunnel => MediaTransport::Tunnel,
         TransportPref::Auto | TransportPref::Udp => MediaTransport::Udp,
+    }
+}
+
+#[cfg(test)]
+mod volume_and_probe_tests {
+    use super::*;
+
+    fn test_core() -> Core {
+        let cfg = SessionConfig::new("ws://127.0.0.1:1/v1/signal", "tester");
+        let starter: EngineStarter = Box::new(|_| Err(AudioError::Device("unused".into())));
+        Core::new(cfg, starter, Box::new(|_| {}))
+    }
+
+    #[test]
+    fn share_gain_is_independent_of_member_volume_and_mute() {
+        let mut core = test_core();
+        core.watching = Some("peer-1".into());
+        core.peer_users.insert("peer-1".into(), "user-1".into());
+        core.member_volumes.insert("peer-1".into(), 0.0);
+        core.saved_stream_volumes.insert("user-1".into(), 0.75);
+        assert!((core.gain("peer-1") - 0.0).abs() < 1e-6);
+        assert!((core.share_gain() - 0.75).abs() < 1e-6);
+
+        core.remote_volume = 1.2;
+        assert!((core.share_gain() - 0.9).abs() < 1e-6);
+
+        core.share_muted = true;
+        assert_eq!(core.share_gain(), 0.0);
+        assert!((core.stream_volume("peer-1") - 0.75).abs() < 1e-6);
+
+        core.share_muted = false;
+        core.deafened = true;
+        assert_eq!(core.share_gain(), 0.0);
+    }
+
+    #[test]
+    fn udp_probe_respects_server_cap_echo_rooms_and_attempt_limits() {
+        let mut core = test_core();
+        core.joined = Some("call_1".into());
+        core.udp_worked = true;
+        core.schedule_udp_probe();
+        assert!(core.udp_probe_at.is_some());
+
+        core.server_no_udp = true;
+        core.schedule_udp_probe();
+        assert!(core.udp_probe_at.is_none());
+
+        core.server_no_udp = false;
+        core.joined = Some(format!("{}abc", proto::ECHO_ROOM_PREFIX));
+        core.schedule_udp_probe();
+        assert!(core.udp_probe_at.is_none());
+
+        core.joined = Some("call_1".into());
+        core.udp_probes = UDP_PROBE_WORKED_DELAYS.len() as u32;
+        core.schedule_udp_probe();
+        assert!(core.udp_probe_at.is_none());
+
+        core.udp_worked = false;
+        core.udp_probes = 0;
+        core.schedule_udp_probe();
+        assert!(core.udp_probe_at.is_some());
+        core.udp_probes = UDP_PROBE_COLD_DELAYS.len() as u32;
+        core.schedule_udp_probe();
+        assert!(core.udp_probe_at.is_none());
     }
 }

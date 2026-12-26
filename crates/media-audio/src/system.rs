@@ -113,6 +113,10 @@ impl SystemAudioCapture {
         self.stats.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     pub fn stop(mut self) {
         self.shutdown();
     }
@@ -432,18 +436,17 @@ mod imp {
                 Ok((client, capture, event))
             }
         })();
-        let (client, capture, event) = match setup.and_then(|s| Ok((s, Packer::new()?))) {
-            Ok((s, p)) => {
-                let _ = ready.send(Ok(()));
-                (s, p)
-            }
-            Err(e) => {
-                let _ = ready.send(Err(e));
-                return;
-            }
-        }
-        .0;
-        let mut packer = Packer::new().expect("checked above");
+        let ((client, capture, event), mut packer) =
+            match setup.and_then(|s| Ok((s, Packer::new()?))) {
+                Ok((s, p)) => {
+                    let _ = ready.send(Ok(()));
+                    (s, p)
+                }
+                Err(e) => {
+                    let _ = ready.send(Err(e));
+                    return;
+                }
+            };
         let mut st = SystemAudioStats {
             excludes_self: source == SystemAudioSource::AllExceptSelf,
             process_only: matches!(source, SystemAudioSource::Process(_)),
