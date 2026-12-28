@@ -185,6 +185,10 @@ impl Client {
             Update::CallReady { participation, .. } => self.ready = Some(participation),
             Update::EchoReady { participation, .. } => self.echo = Some(participation),
             Update::CallEvent(_) => {}
+            Update::VoiceStateFailed { call_id, .. } => {
+                self.errors
+                    .push(format!("Failed to update voice state for {call_id}"));
+            }
             Update::Status(s) => self.status = s,
             Update::SignedIn { user, token } => {
                 self.user = Some(user);
