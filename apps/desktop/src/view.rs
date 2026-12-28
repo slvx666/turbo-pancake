@@ -79,7 +79,11 @@ pub fn share_preset_custom(
     }
     c.adaptive = adaptive;
     if size.0 > 0 && size.1 > 0 {
+        // Fit dimensions and frame rate to the source, preserving the selected
+        // bitrate budget. The network adapter can still lower the rate at runtime.
+        let budget = c.bitrate_kbps;
         c = c.fitted(size, refresh_hz);
+        c.bitrate_kbps = budget;
     }
     c
 }

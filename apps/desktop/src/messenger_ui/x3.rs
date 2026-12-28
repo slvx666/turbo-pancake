@@ -227,6 +227,15 @@ fn current_picker_config(
     refresh_hz: u32,
 ) -> ShareConfig {
     let x = w.global::<X3>();
+    if x.get_picker_res() == 0 && x.get_picker_fps() == 0 && x.get_picker_bitrate() == 0 {
+        return picker_config(
+            source,
+            x.get_picker_quality(),
+            size,
+            refresh_hz,
+            x.get_picker_adaptive(),
+        );
+    }
     turbo_pancake_desktop::view::share_preset_custom(
         source,
         x.get_picker_quality(),

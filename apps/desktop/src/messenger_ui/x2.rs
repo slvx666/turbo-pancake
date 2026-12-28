@@ -156,16 +156,15 @@ pub fn avatar(hash: &str, group: bool) -> Option<slint::Image> {
         // cached SignedIn before Update::Server permanently poisons the hash).
         return None;
     }
-    if let Some(path) = existing_path {
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Some(p) = pictures::avatar(&bytes, 128, group)
-        {
-            let img = image(&p);
-            STATE.with_borrow_mut(|s| {
-                s.x.avatars.insert((hash.to_owned(), group), img.clone());
-            });
-            return Some(img);
-        }
+    if let Some(path) = existing_path
+        && let Ok(bytes) = std::fs::read(&path)
+        && let Some(p) = pictures::avatar(&bytes, 128, group)
+    {
+        let img = image(&p);
+        STATE.with_borrow_mut(|s| {
+            s.x.avatars.insert((hash.to_owned(), group), img.clone());
+        });
+        return Some(img);
     }
     let ask = STATE.with_borrow_mut(|s| s.x.avatar_requested.insert(hash.to_owned()));
     if ask {
