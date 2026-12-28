@@ -1,0 +1,141 @@
+name: Windows connected installer
+on:
+  push:
+    branches: ['release/windows-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      # Toolchain version comes from rust-toolchain.toml. llvm-tools (rust-objcopy) is
+      # needed by the bundled WebRTC APM build the desktop client links (ADR 0006).
+      - name: Install toolchain + llvm-tools
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add llvm-tools
+
+      - name: meson + ninja (WebRTC APM build)
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tp-tools/venv" || python -m venv "$RUNNER_TEMP/tp-tools/venv"
+          if [ "$RUNNER_OS" = Windows ]; then bin="$RUNNER_TEMP/tp-tools/venv/Scripts"; else bin="$RUNNER_TEMP/tp-tools/venv/bin"; fi
+          "$bin/python" -m pip install --quiet meson ninja
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "TURBO_PANCAKE_TOOLS=$RUNNER_TEMP/tp-tools" >> "$GITHUB_ENV"
+
+      # cmake crate + Visual Studio generator autodetection drops /O2 from libopus;
+      # naming the generator explicitly keeps CMake's Release flags (ADR 0006).
+      # `nm` (llvm-nm) is needed by the APM meson build.
+      - name: Windows tools (CMake generator, nm)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          vs=$("$vswhere" -latest -property installationPath)
+          llvm="$(cygpath "$vs")/VC/Tools/Llvm/x64/bin"
+          [ -x "$llvm/llvm-nm.exe" ] || llvm="/c/Program Files/LLVM/bin"
+          mkdir -p "$RUNNER_TEMP/tp-tools/bin"
+          cp "$llvm/llvm-nm.exe" "$RUNNER_TEMP/tp-tools/bin/nm.exe"
+          major=$("$vswhere" -latest -property installationVersion | cut -d. -f1)
+          case "$major" in 16) year=2019 ;; 17) year=2022 ;; 18) year=2026 ;; *) echo "unknown VS $major"; exit 1 ;; esac
+          echo "CMAKE_GENERATOR=Visual Studio $major $year" >> "$GITHUB_ENV"
+          # Short target dir: the APM meson build's object paths under
+          # target/release/build/.../out exceed MAX_PATH (LNK1181 on CI run 41454787623).
+          echo "CARGO_TARGET_DIR=D:/t" >> "$GITHUB_ENV"
+          echo "CMAKE_GENERATOR=Visual Studio $major $year"
+
+      - name: Build installer with the public service configuration
+        shell: pwsh
+        env:
+          SIGNAL_URL: ${{ vars.TP_PUBLIC_SIGNAL }}
+          CA_BASE64: ${{ vars.TP_PUBLIC_CA_BASE64 }}
+        run: |
+          if ($env:SIGNAL_URL -notmatch '^wss://[^/]+/v1/signal$' -or !$env:CA_BASE64) { throw 'Missing service configuration' }
+          $ca = Join-Path $env:RUNNER_TEMP 'ca.pem'
+          [IO.File]::WriteAllBytes($ca, [Convert]::FromBase64String($env:CA_BASE64))
+          $pem = Get-Content -Raw $ca
+          if ($pem -match 'PRIVATE KEY' -or $pem -notmatch 'BEGIN CERTIFICATE') { throw 'Expected a public certificate' }
+          try {
+            & ./deploy/release.ps1 -Version 2.0.2 -DefaultServer $env:SIGNAL_URL -DefaultServerCa $ca -TargetDir D:/t -Out D:/dist
+          } finally {
+            Get-ChildItem D:/t/release-logs/*.log | ForEach-Object { Get-Content $_ -Tail 20 }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: D:/dist/windows/turbo-pancake-setup-*.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-source
+          path: D:/dist/server/
+          if-no-files-found: error
+
+  checks:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # Toolchain version comes from rust-toolchain.toml. llvm-tools (rust-objcopy) is
+      # needed by the bundled WebRTC APM build the desktop client links (ADR 0006).
+      - name: Install toolchain + llvm-tools
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add llvm-tools
+
+      - name: meson + ninja (WebRTC APM build)
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tp-tools/venv" || python -m venv "$RUNNER_TEMP/tp-tools/venv"
+          if [ "$RUNNER_OS" = Windows ]; then bin="$RUNNER_TEMP/tp-tools/venv/Scripts"; else bin="$RUNNER_TEMP/tp-tools/venv/bin"; fi
+          "$bin/python" -m pip install --quiet meson ninja
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "TURBO_PANCAKE_TOOLS=$RUNNER_TEMP/tp-tools" >> "$GITHUB_ENV"
+
+      # cmake crate + Visual Studio generator autodetection drops /O2 from libopus;
+      # naming the generator explicitly keeps CMake's Release flags (ADR 0006).
+      # `nm` (llvm-nm) is needed by the APM meson build.
+      - name: Windows tools (CMake generator, nm)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          vs=$("$vswhere" -latest -property installationPath)
+          llvm="$(cygpath "$vs")/VC/Tools/Llvm/x64/bin"
+          [ -x "$llvm/llvm-nm.exe" ] || llvm="/c/Program Files/LLVM/bin"
+          mkdir -p "$RUNNER_TEMP/tp-tools/bin"
+          cp "$llvm/llvm-nm.exe" "$RUNNER_TEMP/tp-tools/bin/nm.exe"
+          major=$("$vswhere" -latest -property installationVersion | cut -d. -f1)
+          case "$major" in 16) year=2019 ;; 17) year=2022 ;; 18) year=2026 ;; *) echo "unknown VS $major"; exit 1 ;; esac
+          echo "CMAKE_GENERATOR=Visual Studio $major $year" >> "$GITHUB_ENV"
+          # Short target dir: the APM meson build's object paths under
+          # target/release/build/.../out exceed MAX_PATH (LNK1181 on CI run 41454787623).
+          echo "CARGO_TARGET_DIR=D:/t" >> "$GITHUB_ENV"
+          echo "CMAKE_GENERATOR=Visual Studio $major $year"
+
+      - name: fmt
+        run: cargo fmt --all -- --check
+
+      # Messenger tests start a throw-away PostgreSQL cluster (crates/pg-test) from the
+      # binaries preinstalled on the runner image (PGBIN); the service itself stays off.
+      - name: PostgreSQL binaries (messenger tests)
+        shell: bash
+        run: |
+          [ -n "$PGBIN" ] && [ -x "$PGBIN/initdb" -o -x "$PGBIN/initdb.exe" ] || { echo "PGBIN not usable: '$PGBIN'"; exit 1; }
+          "$PGBIN/postgres" --version
+          echo "TURBO_PANCAKE_PG_BIN=$PGBIN" >> "$GITHUB_ENV"
+
+      - name: Workspace tests
+        shell: pwsh
+        run: pwsh -NoProfile -File ./benchmarks/scripts/apm-env.ps1 cargo test --workspace --locked
+      - name: Clippy
+        if: always()
+        shell: pwsh
+        run: pwsh -NoProfile -File ./benchmarks/scripts/apm-env.ps1 cargo clippy --workspace --all-targets --locked -- -D warnings
