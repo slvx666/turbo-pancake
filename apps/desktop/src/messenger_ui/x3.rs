@@ -31,9 +31,6 @@ use crate::{HotkeyRow, MainWindow, ShareSourceRow, VoiceMemberRow, X3};
 type VoiceStateKey = (String, bool, bool, bool, bool);
 /// How long to wait before automatically retrying a transiently failed `SetVoiceState`.
 const VOICE_STATE_RETRY_DELAY: Duration = Duration::from_secs(2);
-const THUMB_SIDE: u32 = 320;
-/// Thumbnails are refreshed this often while the picker is open.
-const THUMB_REFRESH: Duration = Duration::from_millis(2000);
 
 /// One source the picker offers.
 #[derive(Clone, Debug)]
