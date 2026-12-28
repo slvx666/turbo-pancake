@@ -319,7 +319,7 @@ impl Member {
 }
 
 /// Another member's active share.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShareView {
     pub peer_id: String,
     pub name: String,
