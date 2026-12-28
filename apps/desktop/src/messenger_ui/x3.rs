@@ -234,9 +234,11 @@ fn current_picker_config(
         source,
         x.get_picker_quality(),
         x.get_picker_adaptive(),
-        x.get_picker_res().clamp(0, 3) as u32,
-        x.get_picker_fps().max(0) as u32,
-        x.get_picker_bitrate().max(0) as u32,
+        (
+            x.get_picker_res().clamp(0, 3) as u32,
+            x.get_picker_fps().max(0) as u32,
+            x.get_picker_bitrate().max(0) as u32,
+        ),
         size,
         refresh_hz,
     )

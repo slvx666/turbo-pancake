@@ -18,7 +18,7 @@ pub fn share_preset(
     size: (u32, u32),
     refresh_hz: u32,
 ) -> ShareConfig {
-    share_preset_custom(source, quality, adaptive, 0, 0, 0, size, refresh_hz)
+    share_preset_custom(source, quality, adaptive, (0, 0, 0), size, refresh_hz)
 }
 
 /// Unified screen-share quality preset index with optional Discord-style overrides:
@@ -29,9 +29,7 @@ pub fn share_preset_custom(
     source: ShareSource,
     quality: i32,
     adaptive: bool,
-    res: u32,
-    fps: u32,
-    bitrate_kbps: u32,
+    (res, fps, bitrate_kbps): (u32, u32, u32),
     size: (u32, u32),
     refresh_hz: u32,
 ) -> ShareConfig {
@@ -111,9 +109,7 @@ pub fn share_preset_note_custom(
             ShareSource::Synthetic,
             quality,
             adaptive,
-            res,
-            fps,
-            bitrate_kbps,
+            (res, fps, bitrate_kbps),
             (0, 0),
             0,
         );
@@ -920,9 +916,7 @@ mod tests {
             ShareSource::Synthetic,
             0,
             false,
-            1,
-            120,
-            12_000,
+            (1, 120, 12_000),
             (1920, 1080),
             60,
         );
@@ -930,8 +924,14 @@ mod tests {
         assert_eq!(cfg.bitrate_kbps, 12_000);
         assert!(!cfg.adaptive);
 
-        let auto_br =
-            share_preset_custom(ShareSource::Synthetic, 0, true, 3, 60, 0, (2560, 1440), 144);
+        let auto_br = share_preset_custom(
+            ShareSource::Synthetic,
+            0,
+            true,
+            (3, 60, 0),
+            (2560, 1440),
+            144,
+        );
         assert_eq!(
             (auto_br.width, auto_br.height, auto_br.fps),
             (2560, 1440, 60)

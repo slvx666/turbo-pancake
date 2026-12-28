@@ -510,7 +510,7 @@ mod tests {
         // Builds without the private pack have none; with it, each one decodes.
         for s in STICKERS.iter().map(StickerRef::from_static) {
             assert!(valid_id(s.id.as_ref()));
-            let (w, h, px) = decode(&s, 64).expect(s.id.as_ref());
+            let (w, h, px) = decode(&s, 64).unwrap_or_else(|| panic!("{}", s.id));
             assert!(w <= 64 && h <= 64 && px.len() == (w * h * 4) as usize);
         }
         assert!(offered("").iter().all(|s| !s.hidden));
@@ -519,7 +519,7 @@ mod tests {
             .map(StickerRef::from_static)
             .filter(animated)
         {
-            let f = frames(&s, 64).expect(s.id.as_ref());
+            let f = frames(&s, 64).unwrap_or_else(|| panic!("{}", s.id));
             assert!(f.len() > 1 && f.len() <= MAX_FRAMES);
             assert!(f.iter().all(|f| f.width <= 64 && f.delay_ms >= 20));
         }

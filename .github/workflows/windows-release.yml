@@ -142,7 +142,7 @@ jobs:
 
       - name: Workspace tests
         shell: pwsh
-        run: pwsh -NoProfile -File ./benchmarks/scripts/apm-env.ps1 cargo test --workspace --locked --keep-going
+        run: pwsh -NoProfile -File ./benchmarks/scripts/apm-env.ps1 cargo test --workspace --locked --no-fail-fast
       - name: Clippy
         if: always()
         shell: pwsh
