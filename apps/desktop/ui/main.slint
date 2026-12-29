@@ -661,7 +661,7 @@ component CallView inherits Rectangle {
                 }
                 if share-ctx.sh-self: PanelAction {
                     text: "Остановить трансляцию";
-                    icon: Icons.stop;
+                    icon: Icons.screen-off;
                     clicked => {
                         root.stop-share();
                         share-ctx.close();
@@ -1109,7 +1109,7 @@ component CallView inherits Rectangle {
                                         if watch-stage.is-self: AppButton {
                                             y: (parent.height - self.height) / 2;
                                             text: "Остановить";
-                                            icon: Icons.stop;
+                                            icon: Icons.screen-off;
                                             kind: ButtonKind.danger;
                                             small: true;
                                             clicked => { root.stop-share(); }
