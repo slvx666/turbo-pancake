@@ -449,18 +449,37 @@ pub fn render(s: &Snapshot) -> CallView {
         ),
         None => String::new(),
     };
-    let shares: Vec<ShareRowView> = s
-        .shares
-        .iter()
-        .map(|sh| ShareRowView {
-            peer_id: sh.peer_id.clone(),
-            name: sh.name.clone(),
-            info: format!("{}×{} · {} к/с", sh.width, sh.height, sh.fps),
-            watching: watching == sh.peer_id,
-            preview_ssrc: sh.preview_ssrc,
-            stream_volume_pct: (sh.stream_volume * 100.0).clamp(0.0, 200.0),
-        })
-        .collect();
+    let mut shares: Vec<ShareRowView> = Vec::with_capacity(s.shares.len() + 1);
+    if let Some(st) = &s.sharing {
+        let (w, h, fps) = if st.width > 0 {
+            (st.width, st.height, st.encoded_fps.round() as u32)
+        } else {
+            s.share_config
+                .as_ref()
+                .map_or((0, 0, 0), |c| (c.width, c.height, c.fps))
+        };
+        let info = if w > 0 && h > 0 {
+            format!("{w}×{h} · {fps} к/с")
+        } else {
+            "Запуск…".to_string()
+        };
+        shares.push(ShareRowView {
+            peer_id: crate::session::SELF_SHARE.to_owned(),
+            name: "Ваш экран".to_owned(),
+            info,
+            watching: watching == crate::session::SELF_SHARE,
+            preview_ssrc: None,
+            stream_volume_pct: 100.0,
+        });
+    }
+    shares.extend(s.shares.iter().map(|sh| ShareRowView {
+        peer_id: sh.peer_id.clone(),
+        name: sh.name.clone(),
+        info: format!("{}×{} · {} к/с", sh.width, sh.height, sh.fps),
+        watching: watching == sh.peer_id,
+        preview_ssrc: sh.preview_ssrc,
+        stream_volume_pct: (sh.stream_volume * 100.0).clamp(0.0, 200.0),
+    }));
     let requested = match s.watch_layer {
         WatchLayer::Auto => "авто",
         WatchLayer::High => "высокое",
@@ -468,6 +487,9 @@ pub fn render(s: &Snapshot) -> CallView {
     };
     let layer_info = match (&s.watching, &s.layer) {
         (None, _) => String::new(),
+        (Some(p), _) if p == crate::session::SELF_SHARE => {
+            "Ваш экран · предпросмотр трансляции".to_string()
+        }
         (Some(_), None) => format!("Качество: {requested} · ожидание ответа сервера"),
         (Some(_), Some(l)) => {
             let got = if l.high {

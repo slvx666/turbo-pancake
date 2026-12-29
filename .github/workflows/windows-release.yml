@@ -66,7 +66,7 @@ jobs:
           $pem = Get-Content -Raw $ca
           if ($pem -match 'PRIVATE KEY' -or $pem -notmatch 'BEGIN CERTIFICATE') { throw 'Expected a public certificate' }
           try {
-            & ./deploy/release.ps1 -Version 2.0.2 -DefaultServer $env:SIGNAL_URL -DefaultServerCa $ca -TargetDir D:/t -Out D:/dist
+            & ./deploy/release.ps1 -Version 2.0.3 -DefaultServer $env:SIGNAL_URL -DefaultServerCa $ca -TargetDir D:/t -Out D:/dist
           } finally {
             Get-ChildItem D:/t/release-logs/*.log | ForEach-Object { Get-Content $_ -Tail 120 }
           }

@@ -58,7 +58,7 @@ mod watch;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -91,6 +91,11 @@ use v1::{client_envelope::Body as C, server_envelope::Body as S};
 use share::RestartBudget;
 
 pub use camera::{CameraView, SELF_CAMERA};
+
+/// Reserved peer id used when watching our own screen share locally.
+pub const SELF_SHARE: &str = "__self__";
+/// Reserved SSRC for packets of our own screen share decoded in the local viewer.
+pub const SELF_SHARE_SSRC: u32 = 0x7FFF_0001;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -690,6 +695,7 @@ struct Core {
     watch_layer: WatchLayer,
     layer: Option<LayerState>,
     watching: Option<String>,
+    self_share_watch: Arc<AtomicBool>,
     viewer: Option<Viewer>,
     /// SSRC of the watched share (0 = none), checked on the call thread.
     watched_ssrc: Arc<AtomicU32>,
@@ -815,6 +821,7 @@ impl Core {
             watch_layer: WatchLayer::Auto,
             layer: None,
             watching: None,
+            self_share_watch: Arc::default(),
             viewer: None,
             watched_ssrc: Arc::default(),
             viewer_route: Arc::default(),
@@ -1388,7 +1395,7 @@ impl Core {
             Command::Watch(peer) => self.watch(peer),
             Command::SetWatchLayer(layer) => {
                 self.watch_layer = layer;
-                if self.watching.is_some() {
+                if self.watching.as_deref().is_some_and(|p| p != SELF_SHARE) {
                     self.subscribe();
                 }
             }

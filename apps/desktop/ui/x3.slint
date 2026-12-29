@@ -209,11 +209,13 @@ component SourceTile inherits Rectangle {
     in property <bool> selected;
     callback clicked;
     callback activated;
-    height: 156px;
+    height: 158px;
     border-radius: 10px;
-    background: touch.has-hover ? Theme.hover : transparent;
-    border-width: root.selected ? 2px : 0px;
-    border-color: Theme.accent;
+    background: root.selected ? Theme.accent.transparentize(0.88) : touch.has-hover ? Theme.hover : Theme.bg-tile.transparentize(0.35);
+    border-width: root.selected ? 2px : 1px;
+    border-color: root.selected ? Theme.accent : touch.has-hover ? Theme.border-strong : Theme.border;
+    animate border-color { duration: Theme.fast; }
+    animate background { duration: Theme.fast; }
     accessible-role: button;
     accessible-label: root.item.name;
     accessible-action-default => { root.clicked(); }
@@ -222,7 +224,7 @@ component SourceTile inherits Rectangle {
         spacing: 6px;
         Rectangle {
             height: 106px;
-            border-radius: 6px;
+            border-radius: 7px;
             background: Theme.dark ? #0b0c0e : #d9dde1;
             clip: true;
             if root.item.has-picture: Image {
@@ -235,6 +237,20 @@ component SourceTile inherits Rectangle {
                 icon: root.item.window ? Icons.app : Icons.screen;
                 size: 30px;
                 tint: Theme.text-faint;
+            }
+            if root.selected: Rectangle {
+                x: parent.width - self.width - 6px;
+                y: 6px;
+                width: 22px;
+                height: 22px;
+                border-radius: 11px;
+                background: Theme.accent;
+                Icon {
+                    icon: Icons.check;
+                    size: 13px;
+                    stroke: 2.5px;
+                    tint: #ffffff;
+                }
             }
         }
         Text {
@@ -258,7 +274,7 @@ component SourceTile inherits Rectangle {
     }
 }
 
-// "Показать экран или окно" (FEATURES_PLAN 2.5, 3.4): live thumbnails while it is open.
+// "Демонстрация экрана" (Discord-style Go Live modal): live thumbnails while open.
 export component SharePicker inherits Dialog {
     box-width: 760px;
     box-height: 690px;
@@ -272,7 +288,7 @@ export component SharePicker inherits Dialog {
         HorizontalLayout {
             spacing: 4px;
             Text {
-                text: "Показать экран или окно";
+                text: "Демонстрация экрана";
                 color: Theme.text-strong;
                 font-size: 18px;
                 font-weight: 700;
@@ -501,7 +517,7 @@ export component SharePicker inherits Dialog {
                     clicked => { root.close(); }
                 }
                 AppButton {
-                    text: "Показать";
+                    text: "В эфир";
                     icon: Icons.screen-share;
                     kind: ButtonKind.primary;
                     enabled: X3.picker-selected != "";

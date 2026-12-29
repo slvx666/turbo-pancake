@@ -242,13 +242,15 @@ component ShareCard inherits Rectangle {
                     Icon {
                         icon: Icons.screen;
                         size: 22px;
-                        tint: #6d707b;
+                        tint: root.share.peer-id == "__self__" ? Theme.accent-text : #6d707b;
                     }
                 }
                 Text {
-                    text: root.share.watching ? "Вы смотрите этот экран" : (root.previews-visible ? "Загружается…" : "Миниатюры скрыты");
-                    color: #8b8e97;
-                    font-size: 12px;
+                    text: root.share.peer-id == "__self__"
+                        ? (root.share.watching ? "Предпросмотр открыт" : "Нажмите, чтобы смотреть")
+                        : (root.share.watching ? "Вы смотрите этот экран" : (root.previews-visible ? "Загружается…" : "Миниатюры скрыты"));
+                    color: #9ba0aa;
+                    font-size: 11px;
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
@@ -269,7 +271,7 @@ component ShareCard inherits Rectangle {
                     border-radius: 15px;
                     background: root.share.watching ? #ffffff : Theme.accent;
                     hint := Text {
-                        text: root.share.watching ? "Перестать смотреть" : "Смотреть";
+                        text: root.share.watching ? "Свернуть" : "Смотреть";
                         color: root.share.watching ? #16171b : #ffffff;
                         font-size: 13px;
                         font-weight: 700;
@@ -291,7 +293,7 @@ component ShareCard inherits Rectangle {
                     overflow: elide;
                 }
                 Text {
-                    text: root.share.watching ? "вы смотрите" : root.share.info;
+                    text: root.share.watching ? "вы смотрите" : (root.share.peer-id == "__self__" ? "вы в эфире · " + root.share.info : root.share.info);
                     color: root.share.watching ? Theme.accent-text : Theme.text-muted;
                     font-size: 11px;
                     overflow: elide;
@@ -604,15 +606,16 @@ component CallView inherits Rectangle {
     // Right click on a share card: Discord-style stream controls.
     share-ctx := PopupWindow {
         property <bool> has-sh: root.menu-share >= 0 && root.menu-share < root.shares.length;
+        property <bool> sh-self: self.has-sh && root.shares[root.menu-share].peer-id == "__self__";
         property <bool> sh-watching: self.has-sh && root.shares[root.menu-share].watching;
         x: min(root.width - 260px, root.share-ctx-x);
         y: min(root.height - 340px, root.share-ctx-y);
         width: 252px;
-        height: self.sh-watching ? 320px : 176px;
+        height: self.sh-self ? (self.sh-watching ? 188px : 112px) : (self.sh-watching ? 320px : 176px);
         close-policy: close-on-click-outside;
         Rectangle {
             width: 252px;
-            height: share-ctx.sh-watching ? 320px : 176px;
+            height: share-ctx.height;
             border-radius: 8px;
             background: Theme.bg-elevated;
             border-width: 1px;
@@ -623,23 +626,23 @@ component CallView inherits Rectangle {
                 padding: 8px;
                 spacing: 4px;
                 Text {
-                    text: "Трансляция: " + share-ctx-box.sh.name;
+                    text: share-ctx.sh-self ? "Ваш экран" : ("Трансляция: " + share-ctx-box.sh.name);
                     color: Theme.text-strong;
                     font-weight: 700;
                     overflow: elide;
                 }
-                Text {
+                if !share-ctx.sh-self: Text {
                     text: "Громкость трансляции · " + (root.share-muted ? "выкл." : round(share-ctx-box.sh.stream-volume) + " %");
                     color: Theme.text-muted;
                     font-size: 12px;
                 }
-                Slider {
+                if !share-ctx.sh-self: Slider {
                     minimum: 0;
                     maximum: 200;
                     value: share-ctx-box.sh.stream-volume;
                     changed(v) => { root.stream-volume-changed(share-ctx-box.sh.peer-id, v); }
                 }
-                PanelAction {
+                if !share-ctx.sh-self: PanelAction {
                     text: root.share-muted ? "Включить звук трансляции" : "Заглушить трансляцию";
                     icon: root.share-muted ? Icons.speaker : Icons.headphones-off;
                     clicked => {
@@ -649,20 +652,28 @@ component CallView inherits Rectangle {
                     }
                 }
                 PanelAction {
-                    text: share-ctx-box.sh.watching ? "Перестать смотреть" : "Смотреть";
+                    text: share-ctx-box.sh.watching ? "Свернуть просмотр" : "Смотреть";
                     icon: Icons.screen;
                     clicked => {
                         root.watch(share-ctx-box.sh.watching ? "" : share-ctx-box.sh.peer-id);
                         share-ctx.close();
                     }
                 }
-                if share-ctx-box.sh.watching: Rectangle { height: 1px; background: Theme.separator; }
-                if share-ctx-box.sh.watching: Text {
+                if share-ctx.sh-self: PanelAction {
+                    text: "Остановить трансляцию";
+                    icon: Icons.stop;
+                    clicked => {
+                        root.stop-share();
+                        share-ctx.close();
+                    }
+                }
+                if share-ctx-box.sh.watching && !share-ctx.sh-self: Rectangle { height: 1px; background: Theme.separator; }
+                if share-ctx-box.sh.watching && !share-ctx.sh-self: Text {
                     text: "Качество просмотра";
                     color: Theme.text-muted;
                     font-size: 11px;
                 }
-                if share-ctx-box.sh.watching: ComboBox {
+                if share-ctx-box.sh.watching && !share-ctx.sh-self: ComboBox {
                     model: ["Качество: авто", "Высокое", "Низкое"];
                     current-index <=> root.layer-index;
                     selected => { root.layer-selected(root.layer-index); }
@@ -930,159 +941,218 @@ component CallView inherits Rectangle {
                             }
                         }
                     }
-                    // The watched share, large, with its actions in an overlay bar.
-                    if root.show-screens && root.watching != "": Rectangle {
+                    // The watched share (yours or a peer's), Discord-style dark stage with floating overlays.
+                    if root.show-screens && root.watching != "": watch-stage := Rectangle {
+                        property <bool> is-self: root.watching == "__self__";
+                        property <bool> show-ui: stage-touch.has-hover || dock-touch.has-hover || !root.has-picture || root.share-window-open;
                         vertical-stretch: 3;
-                        min-height: 140px;
+                        min-height: 160px;
                         border-radius: 12px;
                         background: #000000;
                         clip: true;
-                        if root.has-picture && !root.share-window-open: Image {
-                            width: parent.width;
-                            height: parent.height;
-                            source: root.picture;
-                            image-fit: contain;
-                            accessible-role: image;
-                            accessible-label: "трансляция экрана";
-                        }
-                        if root.share-window-open || !root.has-picture: VerticalLayout {
-                            alignment: center;
-                            spacing: 8px;
-                            HorizontalLayout {
+                        stage-touch := TouchArea {
+                            if root.has-picture && !root.share-window-open: Image {
+                                width: parent.width;
+                                height: parent.height;
+                                source: root.picture;
+                                image-fit: contain;
+                                accessible-role: image;
+                                accessible-label: watch-stage.is-self ? "ваша трансляция экрана" : "трансляция экрана";
+                            }
+                            if root.share-window-open || !root.has-picture: VerticalLayout {
                                 alignment: center;
-                                Icon {
-                                    icon: root.share-window-open ? Icons.popout : Icons.screen;
-                                    size: 32px;
-                                    tint: #6d707b;
-                                }
-                            }
-                            Text {
-                                text: root.share-window-open ? "Трансляция показана в отдельном окне" : "Ожидание трансляции…";
-                                color: #9b9ea8;
-                                horizontal-alignment: center;
-                            }
-                        }
-                        Rectangle {
-                            y: 0px;
-                            height: 44px;
-                            background: @linear-gradient(180deg, #000000b0 0%, #00000000 100%);
-                            HorizontalLayout {
-                                padding-left: 12px;
-                                padding-right: 8px;
-                                padding-top: 6px;
-                                padding-bottom: 6px;
                                 spacing: 8px;
-                                Pill {
-                                    y: (parent.height - self.height) / 2;
-                                    text: "В ЭФИРЕ";
-                                    font-size: 10px;
-                                    bg: Theme.danger;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        icon: root.share-window-open ? Icons.popout : Icons.screen;
+                                        size: 32px;
+                                        tint: #6d707b;
+                                    }
                                 }
                                 Text {
-                                    text: "Экран: " + root.watching-name;
-                                    color: #ffffff;
-                                    font-size: 15px;
-                                    font-weight: 700;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                    horizontal-stretch: 1;
+                                    text: root.share-window-open
+                                        ? "Трансляция показана в отдельном окне"
+                                        : (watch-stage.is-self ? "Запуск предпросмотра вашей трансляции…" : "Ожидание трансляции…");
+                                    color: #9b9ea8;
+                                    horizontal-alignment: center;
                                 }
-                                // The share's own sound for me (independent of speaker voice volume).
-                                if !root.compact: HorizontalLayout {
-                                    spacing: 4px;
-                                    width: 174px;
-                                    IconButton {
-                                        size: 26px;
-                                        icon-size: 15px;
-                                        icon: root.share-muted || root.share-volume == 0 ? Icons.headphones-off : Icons.speaker;
-                                        tint: root.share-muted ? Theme.danger-text : #dfe1e5;
-                                        tooltip: root.share-muted ? "Включить звук трансляции" : "Заглушить трансляцию";
-                                        clicked => {
-                                            root.share-muted = !root.share-muted;
-                                            root.share-muted-changed(root.share-muted);
-                                        }
-                                    }
-                                    Slider {
-                                        minimum: 0;
-                                        maximum: 200;
-                                        value <=> root.share-volume;
-                                        changed(v) => { root.share-volume-changed(v); }
-                                        accessible-label: "Громкость звука трансляции";
+                            }
+                            // Top-left floating badge (Discord-style LIVE pill + stream title).
+                            Rectangle {
+                                x: 12px;
+                                y: 12px;
+                                width: min(parent.width - 24px, top-badge.preferred-width);
+                                height: 32px;
+                                border-radius: 10px;
+                                background: #111214cc;
+                                border-width: 1px;
+                                border-color: #ffffff18;
+                                opacity: watch-stage.show-ui ? 1 : 0;
+                                animate opacity { duration: 150ms; }
+                                top-badge := HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 12px;
+                                    spacing: 8px;
+                                    Pill {
+                                        y: (parent.height - self.height) / 2;
+                                        text: "В ЭФИРЕ";
+                                        font-size: 10px;
+                                        bg: Theme.danger;
                                     }
                                     Text {
-                                        width: 38px;
-                                        text: root.share-muted ? "выкл" : round(root.share-volume) + "%";
-                                        color: root.share-muted ? Theme.danger-text : #dfe1e5;
+                                        text: watch-stage.is-self ? "Ваш экран" : root.watching-name;
+                                        color: #ffffff;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    if root.viewer-info != "" && !root.compact: Text {
+                                        text: "· " + root.viewer-info;
+                                        color: #b5bac1;
                                         font-size: 11px;
                                         vertical-alignment: center;
+                                        overflow: elide;
                                     }
                                 }
-                                if !root.compact: ComboBox {
-                                    width: 150px;
-                                    model: ["Качество: авто", "Высокое", "Низкое"];
-                                    current-index <=> root.layer-index;
-                                    selected => { root.layer-selected(root.layer-index); }
-                                }
-                                AppButton {
-                                    text: "На весь экран";
-                                    icon: Icons.fullscreen;
-                                    small: true;
-                                    clicked => { root.open-share-window(true); }
-                                }
-                                if !root.compact: AppButton {
-                                    text: "В окне";
-                                    icon: Icons.popout;
-                                    small: true;
-                                    enabled: !root.share-window-open;
-                                    clicked => { root.open-share-window(false); }
-                                }
-                                AppButton {
-                                    text: "Поверх окон";
-                                    icon: Icons.pip;
-                                    small: true;
-                                    clicked => { X3.pip-share(); }
-                                }
-                                AppButton {
-                                    text: "Закрыть";
-                                    icon: Icons.close;
-                                    small: true;
-                                    clicked => { root.watch(""); }
+                            }
+                            // Bottom floating Discord-style control dock.
+                            Rectangle {
+                                x: (parent.width - self.width) / 2;
+                                y: parent.height - self.height - 14px;
+                                width: min(parent.width - 24px, dock-row.preferred-width);
+                                height: 44px;
+                                border-radius: 14px;
+                                background: #111214e0;
+                                border-width: 1px;
+                                border-color: #ffffff20;
+                                opacity: watch-stage.show-ui ? 1 : 0;
+                                animate opacity { duration: 150ms; }
+                                dock-touch := TouchArea {
+                                    dock-row := HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 6px;
+                                        if !watch-stage.is-self && !root.compact: HorizontalLayout {
+                                            spacing: 4px;
+                                            IconButton {
+                                                y: (parent.height - self.height) / 2;
+                                                size: 30px;
+                                                icon-size: 16px;
+                                                icon: root.share-muted || root.share-volume == 0 ? Icons.headphones-off : Icons.speaker;
+                                                tint: root.share-muted ? Theme.danger-text : #e3e5e8;
+                                                tooltip: root.share-muted ? "Включить звук трансляции" : "Заглушить трансляцию";
+                                                clicked => {
+                                                    root.share-muted = !root.share-muted;
+                                                    root.share-muted-changed(root.share-muted);
+                                                }
+                                            }
+                                            Slider {
+                                                y: (parent.height - self.height) / 2;
+                                                width: 96px;
+                                                minimum: 0;
+                                                maximum: 200;
+                                                value <=> root.share-volume;
+                                                changed(v) => { root.share-volume-changed(v); }
+                                                accessible-label: "Громкость звука трансляции";
+                                            }
+                                            Text {
+                                                width: 34px;
+                                                text: root.share-muted ? "выкл" : round(root.share-volume) + "%";
+                                                color: root.share-muted ? Theme.danger-text : #dbdee1;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        if !watch-stage.is-self && !root.compact: ComboBox {
+                                            y: (parent.height - self.height) / 2;
+                                            width: 136px;
+                                            model: ["Качество: авто", "Высокое", "Низкое"];
+                                            current-index <=> root.layer-index;
+                                            selected => { root.layer-selected(root.layer-index); }
+                                        }
+                                        if !watch-stage.is-self && !root.compact: Rectangle {
+                                            y: (parent.height - self.height) / 2;
+                                            width: 1px;
+                                            height: 22px;
+                                            background: #ffffff22;
+                                        }
+                                        if !root.compact: IconButton {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 30px;
+                                            icon-size: 16px;
+                                            icon: Icons.popout;
+                                            tint: #e3e5e8;
+                                            tooltip: "Открыть в отдельном окне";
+                                            enabled: !root.share-window-open;
+                                            clicked => { root.open-share-window(false); }
+                                        }
+                                        IconButton {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 30px;
+                                            icon-size: 16px;
+                                            icon: Icons.pip;
+                                            tint: #e3e5e8;
+                                            tooltip: "Поверх всех окон (PiP)";
+                                            clicked => { X3.pip-share(); }
+                                        }
+                                        IconButton {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 30px;
+                                            icon-size: 16px;
+                                            icon: Icons.fullscreen;
+                                            tint: #e3e5e8;
+                                            tooltip: "На весь экран";
+                                            clicked => { root.open-share-window(true); }
+                                        }
+                                        if watch-stage.is-self: AppButton {
+                                            y: (parent.height - self.height) / 2;
+                                            text: "Остановить";
+                                            icon: Icons.stop;
+                                            kind: ButtonKind.danger;
+                                            small: true;
+                                            clicked => { root.stop-share(); }
+                                        }
+                                        IconButton {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 30px;
+                                            icon-size: 16px;
+                                            icon: Icons.close;
+                                            tint: #e3e5e8;
+                                            tooltip: "Свернуть просмотр";
+                                            clicked => { root.watch(""); }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    if root.show-screens && root.watching != "" && (root.layer-info != "" || root.viewer-info != ""): Text {
-                        text: root.layer-info + (root.layer-info != "" && root.viewer-info != "" ? " · " : "") + root.viewer-info;
+                    if root.show-screens && root.watching != "" && root.layer-info != "": Text {
+                        text: root.layer-info;
                         color: Theme.text-faint;
                         font-size: 11px;
                         overflow: elide;
                     }
-                    // Other members' shares.
+                    // Streams strip (includes your own stream when sharing, like Discord).
                     if root.show-screens && (root.shares.length > 0 || root.compact): HorizontalLayout {
                         spacing: 10px;
                         height: 28px;
                         Text {
-                            text: "Показывают экран: " + root.shares.length;
+                            text: "Трансляции · " + root.shares.length;
                             color: Theme.text-strong;
-                            font-size: 14px;
+                            font-size: 13px;
                             font-weight: 700;
                             vertical-alignment: center;
-                        }
-                        Text {
-                            text: "нажмите, чтобы смотреть";
-                            color: Theme.text-muted;
-                            font-size: 13px;
-                            vertical-alignment: center;
-                            overflow: elide;
                             horizontal-stretch: 1;
                         }
-                        Text {
+                        if root.shares.length > 1 || (root.shares.length == 1 && !root.sharing): Text {
                             text: "Миниатюры";
                             color: Theme.text-muted;
                             font-size: 12px;
                             vertical-alignment: center;
                         }
-                        VerticalLayout {
+                        if root.shares.length > 1 || (root.shares.length == 1 && !root.sharing): VerticalLayout {
                             alignment: center;
                             Toggle {
                                 label: "Миниатюры";
@@ -1090,14 +1160,8 @@ component CallView inherits Rectangle {
                                 toggled => { root.previews-changed(root.previews-visible, root.preview-page); }
                             }
                         }
-                        if !root.compact: Text {
-                            text: "Размер";
-                            color: Theme.text-muted;
-                            font-size: 12px;
-                            vertical-alignment: center;
-                        }
-                        if !root.compact: Slider {
-                            width: 110px;
+                        if !root.compact && (root.shares.length > 1 || (root.shares.length == 1 && !root.sharing)): Slider {
+                            width: 96px;
                             minimum: 96;
                             maximum: 320;
                             value <=> root.tile-width;

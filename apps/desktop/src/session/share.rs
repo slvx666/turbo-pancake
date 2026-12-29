@@ -2,6 +2,7 @@
 //! about it, adaptation to the uplink and the restart after a failure.
 
 use super::*;
+use turbo_pancake_media_transport::video::VideoPacketizer;
 
 /// How often a share that stopped on its own is started again: a few attempts with a
 /// growing delay inside a time window, so a pipeline that cannot run (monitor gone, no
@@ -37,13 +38,39 @@ impl Core {
             }
         }
         let route = self.share_route.clone();
+        let self_watch = self.self_share_watch.clone();
+        let viewer_route = self.viewer_route.clone();
+        let mut self_packetizer = VideoPacketizer::default();
+        let mut self_seq = 0u64;
         let deliver = Box::new(move |f: turbo_pancake_media_video::EncodedFrame| {
+            let timestamp = rtp_time(f.timestamp);
+            // Local self-preview: feed our own encoded high layer directly into the
+            // local Viewer (zero second capture, zero server roundtrip).
+            if self_watch.load(Ordering::Relaxed)
+                && let Some(tx) = viewer_route.lock().unwrap().as_ref()
+            {
+                let parts = self_packetizer.packetize(&f.data);
+                let n = parts.len();
+                for (i, payload) in parts.into_iter().enumerate() {
+                    let _ = tx.try_send(VideoIn {
+                        ssrc: SELF_SHARE_SSRC,
+                        seq: self_seq,
+                        timestamp,
+                        marker: i + 1 == n,
+                        payload,
+                        arrival: Instant::now(),
+                        preview: false,
+                        camera: false,
+                    });
+                    self_seq += 1;
+                }
+            }
             let route = route.lock().unwrap();
             let Some(tx) = route.as_ref() else {
                 return false;
             };
             tx.try_send(VideoOut {
-                timestamp: rtp_time(f.timestamp),
+                timestamp,
                 data: f.data,
             })
             .is_ok()
@@ -93,6 +120,11 @@ impl Core {
         self.share_retry = None;
         if let Some(s) = self.share.take() {
             s.share.stop();
+            if self.watching.as_deref() == Some(SELF_SHARE) {
+                self.unwatch();
+                self.subscribe();
+                self.sync_previews();
+            }
             self.sync_system_audio();
             self.announce_share();
         }
@@ -269,6 +301,7 @@ impl Core {
 #[cfg(test)]
 mod restart_tests {
     use super::*;
+    use turbo_pancake_media_transport::video::VideoPacketizer;
 
     #[test]
     fn a_few_attempts_per_window_with_growing_delay() {

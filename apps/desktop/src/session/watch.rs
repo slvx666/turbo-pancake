@@ -11,6 +11,13 @@ impl Core {
             self.sync_previews();
             return;
         };
+        let is_self = peer == SELF_SHARE;
+        if is_self && self.share.is_none() {
+            self.unwatch();
+            self.subscribe();
+            self.sync_previews();
+            return;
+        }
         if self.viewer.is_none() {
             match Viewer::start(
                 self.picture.clone(),
@@ -30,14 +37,19 @@ impl Core {
         if self.watching.as_ref() != Some(&peer) {
             self.layer = None;
         }
+        self.self_share_watch.store(is_self, Ordering::Relaxed);
         self.watching = Some(peer);
         self.sync_watch();
+        if is_self && let Some(s) = &self.share {
+            s.share.request_keyframe();
+        }
         self.subscribe();
         self.sync_previews();
     }
 
     /// Stops watching: the viewer thread ends and the picture goes away.
     pub(super) fn unwatch(&mut self) {
+        self.self_share_watch.store(false, Ordering::Relaxed);
         self.watching = None;
         self.layer = None;
         if let Some(old) = self.watched_audio.take()
@@ -57,6 +69,21 @@ impl Core {
 
     /// Points the call thread's video filter and the viewer at the watched share's stream.
     pub(super) fn sync_watch(&mut self) {
+        if self.watching.as_deref() == Some(SELF_SHARE) {
+            if self.watched_ssrc.swap(0, Ordering::Relaxed) != 0
+                && let Some(v) = &self.viewer
+            {
+                v.reset();
+            }
+            *self.keyframes.lock().unwrap() = None;
+            if let Some(old) = self.watched_audio.take()
+                && let Some(a) = &self.audio
+            {
+                a.accepted.lock().unwrap().remove(&old);
+                let _ = a.engine.remove_peer(PeerId::from(old));
+            }
+            return;
+        }
         let track = self
             .watching
             .as_ref()
@@ -99,7 +126,10 @@ impl Core {
         let (Some(room), true) = (self.joined.clone(), self.media.is_some()) else {
             return;
         };
-        let peer_id = self.watching.clone().unwrap_or_default();
+        let peer_id = match self.watching.as_deref() {
+            None | Some(SELF_SHARE) => String::new(),
+            Some(p) => p.to_owned(),
+        };
         let layer = match self.watch_layer {
             WatchLayer::Auto => v1::ScreenLayer::Auto,
             WatchLayer::High => v1::ScreenLayer::High,
